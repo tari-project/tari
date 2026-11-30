@@ -260,14 +260,27 @@ impl ReorgPool {
     /// block. Check if any of the transactions in the ReorgPool has inputs that was spent by the provided
     /// published block.
     fn discard_double_spends(&mut self, published_block: &Block) {
-        let mut to_remove = Vec::new();
-        for (id, tx) in &self.tx_by_key {
-            for input in tx.body.inputs() {
-                if published_block.body.inputs().contains(input) {
-                    to_remove.push(*id);
-                }
-            }
+        let spent_outputs: HashSet<_> = published_block
+            .body
+            .inputs()
+            .iter()
+            .map(|input| input.output_hash())
+            .collect();
+        if spent_outputs.is_empty() {
+            return;
         }
+
+        let to_remove: Vec<_> = self
+            .tx_by_key
+            .iter()
+            .filter_map(|(id, tx)| {
+                tx.body
+                    .inputs()
+                    .iter()
+                    .any(|input| spent_outputs.contains(&input.output_hash()))
+                    .then_some(*id)
+            })
+            .collect();
 
         for id in to_remove {
             self.remove(id);
@@ -687,6 +700,43 @@ mod test {
         assert_eq!(removed_txs, vec![tx_agg]);
         assert!(!reorg_pool.has_tx_with_excess_sig(&k1_sig));
         assert!(!reorg_pool.has_tx_with_excess_sig(&k2_sig));
+        assert!(reorg_pool.txs_by_signature.is_empty());
+        assert!(kernel_set_index_is_consistent(&reorg_pool));
+    }
+
+    #[tokio::test]
+    async fn discard_double_spends_matches_competing_spend_by_output_hash() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let consensus = BaseNodeConsensusManagerBuilder::new(Network::LocalNet).build().unwrap();
+        let tx1 = tx!(MicroMinotari(10_000), fee: MicroMinotari(10), lock: 4000, inputs: 1, outputs: 1, &key_manager)
+            .expect("Failed to get tx")
+            .0;
+        let tx2 = tx!(MicroMinotari(10_000), fee: MicroMinotari(20), lock: 3000, inputs: 1, outputs: 1, &key_manager)
+            .expect("Failed to get tx")
+            .0;
+
+        let mut competing_input = tx1.body.inputs()[0].clone();
+        competing_input.script_signature = tx2.body.inputs()[0].script_signature.clone();
+        assert_ne!(competing_input.canonical_hash(), tx1.body.inputs()[0].canonical_hash());
+        assert_eq!(competing_input.output_hash(), tx1.body.inputs()[0].output_hash());
+
+        let tx_competing = Arc::new(Transaction::new(
+            vec![competing_input],
+            tx2.body.outputs().clone(),
+            tx2.body.kernels().clone(),
+            tx2.offset.clone(),
+            tx2.script_offset.clone(),
+        ));
+
+        let mut reorg_pool = ReorgPool::new(ReorgPoolConfig { expiry_height: 10 });
+        reorg_pool.insert(1, tx_competing.clone());
+        assert!(reorg_pool.has_transaction(&tx_competing));
+
+        let added_block = create_orphan_block(2, vec![tx1], &consensus).into();
+        reorg_pool.remove_reorged_txs_and_discard_double_spends(&[], &[added_block]);
+
+        assert_eq!(reorg_pool.len(), 0);
+        assert!(!reorg_pool.has_transaction(&tx_competing));
         assert!(reorg_pool.txs_by_signature.is_empty());
         assert!(kernel_set_index_is_consistent(&reorg_pool));
     }
