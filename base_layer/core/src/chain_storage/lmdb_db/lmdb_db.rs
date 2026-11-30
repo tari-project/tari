@@ -4553,22 +4553,31 @@ impl BlockchainBackend for LMDBDatabase {
             "Orphan block storage limit of {orphan_storage_capacity} reached, performing cleanup of {num_over_limit} entries."
         );
 
-        let mut orphans;
+        let mut orphans = Vec::with_capacity(orphan_count);
 
         {
             let read_txn = self.read_transaction()?;
 
-            orphans = lmdb_filter_map_values(&read_txn, &self.orphans_db, |block: Block| {
+            for (height, block_hash) in lmdb_filter_map_values(&read_txn, &self.orphans_db, |block: Block| {
                 Some((block.header.height, block.hash()))
-            })?;
+            })? {
+                let is_linked =
+                    lmdb_exists_typed(&read_txn, &self.orphan_header_accumulated_data_db, block_hash.as_slice())? ||
+                        lmdb_exists_typed(
+                            &read_txn,
+                            &self.orphan_header_accumulated_data_v2_db,
+                            block_hash.as_slice(),
+                        )?;
+                orphans.push((height, is_linked, block_hash));
+            }
         }
 
-        // Sort the orphans by age, oldest first
-        orphans.sort_by_key(|a| a.0);
+        // Evict orphans at or below the horizon first, then unlinked orphans before linked ones, oldest first
+        orphans.sort_by_key(|&(height, is_linked, _)| (height > horizon_height, is_linked, height));
         // Each orphan goes with everything built on it, children first, so no chain is left without its parent
         let mut evicted = HashSet::new();
         let mut txn = DbTransaction::new();
-        for (height, block_hash) in orphans {
+        for (height, _is_linked, block_hash) in orphans {
             if evicted.contains(&block_hash) {
                 continue;
             }

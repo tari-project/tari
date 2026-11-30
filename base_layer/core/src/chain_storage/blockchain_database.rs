@@ -5406,112 +5406,118 @@ fn find_orphan_descendant_tips_of<T: BlockchainBackend>(
     // Linking a linked child fails, and only a main chain block can have one: an orphan's children link together
     skip_linked_children: bool,
 ) -> Result<(), ChainStorageError> {
-    let children = db.fetch_orphan_children_of(*prev_chain_header.hash())?;
-    debug!(
-        target: LOG_TARGET,
-        "Found {} children of orphan {} ({})",
-        children.len(),
-        prev_chain_header.height(),
-        prev_chain_header.hash()
-    );
+    let mut to_visit = VecDeque::new();
+    to_visit.push_back((
+        prev_chain_header,
+        prev_timestamps,
+        (vm_key_height, vm_key),
+        skip_linked_children,
+    ));
 
-    for child in children {
-        // A child whose accumulated data cannot be read, such as one with an unknown version, is treated as unlinked
-        // so that header validation rejects it rather than every walk failing on it
-        if skip_linked_children && matches!(db.fetch_orphan_chain_block(child.hash()), Ok(Some(_))) {
-            continue;
-        }
+    while let Some((parent_chain_header, parent_timestamps, (parent_vm_key_height, parent_vm_key), skip_linked)) =
+        to_visit.pop_front()
+    {
+        let children = db.fetch_orphan_children_of(*parent_chain_header.hash())?;
         debug!(
             target: LOG_TARGET,
-            "Validating header #{} ({}), descendant of #{} ({})",
-            child.header.height,
-            child.hash(),
-            prev_chain_header.height(),
-            prev_chain_header.hash(),
+            "Found {} children of orphan {} ({})",
+            children.len(),
+            parent_chain_header.height(),
+            parent_chain_header.hash()
         );
 
-        // we need to validate the header here because it may never have been validated.
-        // The VM key is looked up along this orphan chain when the child starts a new key epoch. A child at the wrong
-        // height keeps the key it has, it fails `check_height` anyway.
-        let mut child_vm_key = (vm_key_height, vm_key);
-        let child_vm_key_height = tari_rx_vm_key_height(child.header.height);
-        if child_vm_key_height != vm_key_height && child.header.height == prev_chain_header.height().saturating_add(1) {
-            let (key, _) = get_vm_key_for_candidate_header(db, child.header.clone())?;
-            child_vm_key = (child_vm_key_height, key);
+        for child in children {
+            // A child whose accumulated data cannot be read, such as one with an unknown version, is treated as unlinked
+            // so that header validation rejects it rather than every walk failing on it
+            if skip_linked && matches!(db.fetch_orphan_chain_block(child.hash()), Ok(Some(_))) {
+                continue;
+            }
+            debug!(
+                target: LOG_TARGET,
+                "Validating header #{} ({}), descendant of #{} ({})",
+                child.header.height,
+                child.hash(),
+                parent_chain_header.height(),
+                parent_chain_header.hash(),
+            );
+
+            // we need to validate the header here because it may never have been validated.
+            // The VM key is looked up along this orphan chain when the child starts a new key epoch. A child at the wrong
+            // height keeps the key it has, it fails `check_height` anyway.
+            let mut child_vm_key = (parent_vm_key_height, parent_vm_key);
+            let child_vm_key_height = tari_rx_vm_key_height(child.header.height);
+            if child_vm_key_height != parent_vm_key_height &&
+                child.header.height == parent_chain_header.height().saturating_add(1)
+            {
+                let (key, _) = get_vm_key_for_candidate_header(db, child.header.clone())?;
+                child_vm_key = (child_vm_key_height, key);
+            }
+            match validator.validate(
+                db,
+                &child.header,
+                parent_chain_header.header(),
+                &parent_timestamps,
+                None,
+                // As in `insert_orphan_and_find_new_tips`: no pending seeds for the orphan chain, so the seed age rule
+                // is deliberately best effort on this path and fails open, with body validation as the backstop.
+                HeaderChainContext::candidate_chain(child_vm_key.1, fork_height, None),
+            ) {
+                Ok(validated) => {
+                    let achieved_target = validated.achieved_target;
+                    // Append the child timestamp - a RollingVec ensures that the number of timestamps can never be more
+                    // than the median timestamp window size.
+                    let mut prev_timestamps_for_children = parent_timestamps.clone();
+                    prev_timestamps_for_children.push(child.header.timestamp);
+
+                    let child_hash = child.hash();
+                    let accum_data =
+                        BlockHeaderAccumulatedDataBuilder::from_previous(parent_chain_header.accumulated_data())
+                            .with_hash(child_hash)
+                            .with_achieved_target_difficulty(achieved_target)
+                            .with_total_kernel_offset(child.header.total_kernel_offset.clone())
+                            .build(rules.consensus_constants(child.header.height))?;
+
+                    let chain_header = ChainHeader::try_construct(child.header, accum_data).ok_or_else(|| {
+                        ChainStorageError::InvalidOperation(format!(
+                            "Attempt to create mismatched ChainHeader with hash {child_hash}"
+                        ))
+                    })?;
+
+                    // Set/overwrite accumulated data for this orphan block
+                    let mut txn = DbTransaction::new();
+                    txn.set_accumulated_data_for_orphan(
+                        chain_header.header().version,
+                        chain_header.accumulated_data().clone(),
+                    )
+                    // A main chain parent is not a tip
+                    .remove_orphan_chain_tip_if_exists(*parent_chain_header.hash())
+                    .insert_orphan_chain_tip(child_hash, chain_header.accumulated_data().total_accumulated_difficulty);
+                    db.write(txn)?;
+                    to_visit.push_back((chain_header, prev_timestamps_for_children, child_vm_key, false));
+                },
+                Err(e) => {
+                    let failure = classify_header_failure(&e);
+                    warn!(
+                        target: LOG_TARGET,
+                        "Orphan {} has a header that failed validation ({failure:?}): {e:?}",
+                        child.hash(),
+                    );
+                    let mut txn = DbTransaction::new();
+                    match failure {
+                        HeaderFailure::LocalFault => return Err(e.into()),
+                        HeaderFailure::NotAttributable => {
+                            txn.delete_orphan(child.hash());
+                        },
+                        HeaderFailure::Invalid => {
+                            for hash in orphan_subtree_hashes(db, child.hash())?.iter().rev() {
+                                txn.delete_orphan(*hash);
+                            }
+                        },
+                    }
+                    db.write(txn)?;
+                },
+            };
         }
-        match validator.validate(
-            db,
-            &child.header,
-            prev_chain_header.header(),
-            &prev_timestamps,
-            None,
-            // As in `insert_orphan_and_find_new_tips`: no pending seeds for the orphan chain, so the seed age rule
-            // is deliberately best effort on this path and fails open, with body validation as the backstop.
-            HeaderChainContext::candidate_chain(child_vm_key.1, fork_height, None),
-        ) {
-            Ok(validated) => {
-                let achieved_target = validated.achieved_target;
-                // Append the child timestamp - a RollingVec ensures that the number of timestamps can never be more
-                // than the median timestamp window size.
-                let mut prev_timestamps_for_children = prev_timestamps.clone();
-                prev_timestamps_for_children.push(child.header.timestamp);
-
-                let child_hash = child.hash();
-                let accum_data = BlockHeaderAccumulatedDataBuilder::from_previous(prev_chain_header.accumulated_data())
-                    .with_hash(child_hash)
-                    .with_achieved_target_difficulty(achieved_target)
-                    .with_total_kernel_offset(child.header.total_kernel_offset.clone())
-                    .build(rules.consensus_constants(child.header.height))?;
-
-                let chain_header = ChainHeader::try_construct(child.header, accum_data).ok_or_else(|| {
-                    ChainStorageError::InvalidOperation(format!(
-                        "Attempt to create mismatched ChainHeader with hash {child_hash}"
-                    ))
-                })?;
-
-                // Set/overwrite accumulated data for this orphan block
-                let mut txn = DbTransaction::new();
-                txn.set_accumulated_data_for_orphan(
-                    chain_header.header().version,
-                    chain_header.accumulated_data().clone(),
-                )
-                // A main chain parent is not a tip
-                .remove_orphan_chain_tip_if_exists(*prev_chain_header.hash())
-                .insert_orphan_chain_tip(child_hash, chain_header.accumulated_data().total_accumulated_difficulty);
-                db.write(txn)?;
-                find_orphan_descendant_tips_of(
-                    db,
-                    chain_header,
-                    prev_timestamps_for_children,
-                    validator,
-                    rules,
-                    child_vm_key,
-                    fork_height,
-                    false,
-                )?;
-            },
-            Err(e) => {
-                let failure = classify_header_failure(&e);
-                warn!(
-                    target: LOG_TARGET,
-                    "Orphan {} has a header that failed validation ({failure:?}): {e:?}",
-                    child.hash(),
-                );
-                let mut txn = DbTransaction::new();
-                match failure {
-                    HeaderFailure::LocalFault => return Err(e.into()),
-                    HeaderFailure::NotAttributable => {
-                        txn.delete_orphan(child.hash());
-                    },
-                    HeaderFailure::Invalid => {
-                        for hash in orphan_subtree_hashes(db, child.hash())?.iter().rev() {
-                            txn.delete_orphan(*hash);
-                        }
-                    },
-                }
-                db.write(txn)?;
-            },
-        };
     }
     Ok(())
 }
@@ -9848,6 +9854,20 @@ mod test {
                 panic!("expected a reorg to F2, got {}", outcome.result);
             };
             assert_eq!(hashes(&added), vec![*f1.hash(), *f2.hash()]);
+        }
+
+        /// Unlinked orphans are evicted before linked ones, even when they claim a greater height
+        #[tokio::test]
+        async fn unlinked_orphans_are_evicted_before_linked_ones() {
+            let h = Harness::new();
+            let (f1, _x, x2) = with_a_fork_and_ours(&h, 1);
+            h.add(&f1).result.assert_orphaned();
+            h.add(&x2).result.assert_orphaned();
+
+            h.db.db_write_access().unwrap().delete_oldest_orphans(0, 1).unwrap();
+
+            assert!(h.is_orphan(&f1));
+            assert!(!h.is_orphan(&x2));
         }
 
         /// The strongest tip Z2 has lost its parent Z1. Trying it drops it, and the next tip V is tried.
