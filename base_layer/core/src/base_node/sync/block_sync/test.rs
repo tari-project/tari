@@ -882,13 +882,18 @@ async fn slow_peers_are_retried_with_increased_max_latency_without_being_banned(
     )
     .await;
 
+    let peer_a_id = peer_a.node_id().clone();
+    let peer_b_id = peer_b.node_id().clone();
+
     // Round 1 exceeds `initial_max_sync_latency` (1ms) on both peers after 5 blocks each (reaching height 10);
-    // backoff raises `max_latency` by 2s without banning either peer, and Round 2 streams the final 5 blocks to 15.
+    // backoff raises `max_latency` by 2s without banning either peer, and Round 2 streams the final 5 blocks to 15
+    // on `peer_a`. Only `peer_a` avoids its deferred short ban; `peer_b` is still short-banned.
     let config = BlockchainSyncConfig {
         initial_max_sync_latency: Duration::from_millis(1),
         max_latency_increase: Duration::from_secs(2),
         ..Default::default()
     };
+    let short_ban_period = config.short_ban_period;
     let mut sync_peers = vec![peer_a, peer_b];
     let mut attempts_without_block = HashMap::new();
     let mut synchronizer = BlockSynchronizer::new(
@@ -902,11 +907,21 @@ async fn slow_peers_are_retried_with_increased_max_latency_without_being_banned(
     synchronizer.synchronize().await.unwrap();
 
     assert_eq!(db.get_height().unwrap(), 15);
-    assert!(banned_peers(connectivity, &connectivity_mock).await.is_empty());
-    assert_eq!(sync_peers.len(), 2);
+    assert_eq!(sync_peers.len(), 1);
+    assert_eq!(sync_peers.first().map(SyncPeer::node_id), Some(&peer_a_id));
     for peer in &sync_peers {
         assert!(!peer.connection().unwrap().is_strong());
     }
+    let banned = banned_peers(connectivity, &connectivity_mock).await;
+    let [(banned_peer, ban_duration, ban_reason)] = banned.as_slice() else {
+        panic!("expected unretried round-1 slow peer to receive a short ban, got {banned:?}");
+    };
+    assert_eq!(*banned_peer, peer_b_id);
+    assert_eq!(*ban_duration, short_ban_period);
+    assert!(
+        ban_reason.contains("exceeded maximum permitted sync latency"),
+        "{ban_reason}"
+    );
 }
 
 #[tokio::test]
@@ -1064,12 +1079,99 @@ async fn slow_peer_is_short_banned_when_fast_peer_completes_round() {
 
     assert_eq!(db.get_height().unwrap(), 12);
     assert_eq!(sync_peers.len(), 1);
-    assert_eq!(sync_peers[0].node_id(), &fast_id);
+    assert_eq!(sync_peers.first().map(SyncPeer::node_id), Some(&fast_id));
     let banned = banned_peers(connectivity, &connectivity_mock).await;
     let [(banned_peer, ban_duration, ban_reason)] = banned.as_slice() else {
         panic!("expected slow peer to receive a short ban when fast peer finished round, got {banned:?}");
     };
     assert_eq!(*banned_peer, slow_id);
+    assert_eq!(*ban_duration, short_ban_period);
+    assert!(
+        ban_reason.contains("exceeded maximum permitted sync latency"),
+        "{ban_reason}"
+    );
+}
+
+#[tokio::test]
+async fn slow_peer_that_drops_in_retry_round_is_still_short_banned_when_other_peer_completes() {
+    let (db, chain_blocks) = chain_headers_ahead_of_blocks(15);
+    let genesis_hash = db.fetch_chain_header(0).unwrap().hash().to_vec();
+    let tip_claim = claim_for(chain_blocks.last().unwrap());
+    let (connectivity, connectivity_mock) = create_connectivity_mock();
+    let connectivity_mock = connectivity_mock.spawn();
+
+    let (peer_m, _server_m) = connect_streaming_peer(
+        &connectivity_mock,
+        StreamingChainPeer {
+            genesis_hash: genesis_hash.clone(),
+            chain: chain_blocks.clone(),
+            per_block_delay: Duration::from_millis(20),
+        },
+        tip_claim.clone(),
+    )
+    .await;
+    let (peer_b, _server_b) = connect_streaming_peer(
+        &connectivity_mock,
+        StreamingChainPeer {
+            genesis_hash,
+            chain: chain_blocks,
+            per_block_delay: Duration::from_millis(20),
+        },
+        tip_claim,
+    )
+    .await;
+    let peer_m_id = peer_m.node_id().clone();
+    let peer_b_id = peer_b.node_id().clone();
+    let mut peer_m_conn = connectivity
+        .dial_peer(peer_m_id.clone(), tari_comms::RefKind::Weak)
+        .await
+        .unwrap();
+
+    let config = BlockchainSyncConfig {
+        initial_max_sync_latency: Duration::from_millis(1),
+        max_latency_increase: Duration::from_secs(2),
+        ..Default::default()
+    };
+    let short_ban_period = config.short_ban_period;
+    let mut sync_peers = vec![peer_m, peer_b];
+    let mut attempts_without_block = HashMap::new();
+    let mut synchronizer = BlockSynchronizer::new(
+        config,
+        db.clone().into(),
+        connectivity.clone(),
+        &mut sync_peers,
+        Arc::new(MockValidator::new(true)),
+        &mut attempts_without_block,
+    );
+    let (m_done_tx, m_done_rx) = tokio::sync::oneshot::channel();
+    let m_done_tx = std::sync::Mutex::new(Some(m_done_tx));
+    synchronizer.on_progress(move |block, _tip_height, _peer| {
+        if block.height() != 5 {
+            return;
+        }
+        if let Some(tx) = m_done_tx.lock().unwrap().take() {
+            tx.send(()).ok();
+        }
+    });
+    let drop_peer_m = async {
+        m_done_rx.await.unwrap();
+        connectivity_mock.remove_active_connection(&peer_m_id).await;
+        peer_m_conn
+            .disconnect(tari_comms::Minimized::No, "round-2 drop")
+            .await
+            .unwrap();
+    };
+    let (sync_res, ()) = tokio::join!(synchronizer.synchronize(), drop_peer_m);
+    sync_res.unwrap();
+
+    assert_eq!(db.get_height().unwrap(), 15);
+    assert_eq!(sync_peers.len(), 1);
+    assert_eq!(sync_peers.first().map(SyncPeer::node_id), Some(&peer_b_id));
+    let banned = banned_peers(connectivity, &connectivity_mock).await;
+    let [(banned_peer, ban_duration, ban_reason)] = banned.as_slice() else {
+        panic!("expected dropped round-1 slow peer to receive a short ban, got {banned:?}");
+    };
+    assert_eq!(*banned_peer, peer_m_id);
     assert_eq!(*ban_duration, short_ban_period);
     assert!(
         ban_reason.contains("exceeded maximum permitted sync latency"),

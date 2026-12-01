@@ -234,7 +234,6 @@ impl<'a, B: BlockchainBackend + 'static> BlockSynchronizer<'a, B> {
 
     #[allow(clippy::too_many_lines)]
     async fn attempt_block_sync(&mut self, max_latency: Duration) -> Result<(), BlockSyncError> {
-        self.deferred_slow_peers.clear();
         let mut sync_peer_node_ids = self.sync_peers.iter().map(|p| p.node_id()).cloned().collect::<Vec<_>>();
         // Peers whose recent attempts ended without a block go last
         prune_recent_outcomes(self.attempts_without_block);
@@ -359,9 +358,9 @@ impl<'a, B: BlockchainBackend + 'static> BlockSynchronizer<'a, B> {
             );
             match self.synchronize_blocks(sync_peer, client, max_latency).await {
                 Ok(_) => {
-                    // Short-ban peers that exceeded `max_latency` earlier in this round once another peer finishes it;
-                    // peers that were slow in a previous backoff round are not banned because `deferred_slow_peers` is
-                    // cleared at the start of each `attempt_block_sync`.
+                    // Only a peer that itself completes the sync at the raised latency limit avoids its deferred
+                    // short ban; any other peer that exceeded `max_latency` during this sync is short-banned now.
+                    self.deferred_slow_peers.retain(|(id, _)| *id != node_id);
                     self.ban_deferred_slow_peers().await;
                     self.attempts_without_block.remove(&node_id);
                     return Ok(());
@@ -372,7 +371,9 @@ impl<'a, B: BlockchainBackend + 'static> BlockSynchronizer<'a, B> {
                         self.attempts_without_block.remove(&node_id);
                     }
                     latency_counter = latency_counter.saturating_add(1);
-                    self.deferred_slow_peers.push((node_id, err));
+                    if !self.deferred_slow_peers.iter().any(|(id, _)| *id == node_id) {
+                        self.deferred_slow_peers.push((node_id, err));
+                    }
                 },
                 Err(err) => {
                     self.ban_sync_peer(&node_id, &err).await;
