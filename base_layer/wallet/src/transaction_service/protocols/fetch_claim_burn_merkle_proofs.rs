@@ -921,6 +921,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retries_after_mismatched_output_hash_and_stores_valid_proof() {
+        let (_dir, wallet_db, tx_db) = setup_dbs();
+        let fixture = build_burn_fixture(6, OutputType::Burn, 65);
+        insert_confirmed_burn(&tx_db, &fixture);
+
+        let other_fixture = build_burn_fixture(7, OutputType::Burn, 65);
+        let client = MockBaseNodeClient::default();
+        client.push_proof_response(fixture.commitment.clone(), Ok(other_fixture.burn_output_proof));
+        client.push_proof_response(fixture.commitment.clone(), Ok(fixture.burn_output_proof.clone()));
+        let connectivity = MockConnectivity::new(client.clone());
+
+        let (event_tx, mut event_rx) = broadcast::channel(8);
+        let in_flight = Arc::new(Mutex::new(HashSet::new()));
+        let mut guard = InFlightBurnProofsGuard::try_acquire(&in_flight, [fixture.output_hash]).unwrap();
+        execute_with_retries_and_delay(&tx_db, &connectivity, &event_tx, &mut guard, Duration::ZERO).await;
+
+        assert_eq!(client.proof_call_count(&fixture.commitment), 2);
+        let stored = tx_db.fetch_burn_proof(&fixture.output_hash).unwrap().unwrap();
+        assert_eq!(stored.burn_output_proof, Some(fixture.burn_output_proof));
+        assert_eq!(wallet_db.get_all_burn_proofs().unwrap().len(), 1);
+        assert!(event_rx.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn retries_only_failed_burn_and_stores_both_proofs() {
+        let (_dir, wallet_db, tx_db) = setup_dbs();
+        let burn_a = build_burn_fixture(12, OutputType::Burn, 110);
+        let burn_b = build_burn_fixture(13, OutputType::Burn, 111);
+
+        insert_confirmed_burn(&tx_db, &burn_a);
+        insert_confirmed_burn(&tx_db, &burn_b);
+
+        let client = MockBaseNodeClient::default();
+        client.push_proof_response(burn_a.commitment.clone(), Ok(burn_a.burn_output_proof.clone()));
+        client.push_proof_response(burn_b.commitment.clone(), Err("temporary rpc failure"));
+        client.push_proof_response(burn_b.commitment.clone(), Ok(burn_b.burn_output_proof.clone()));
+        let connectivity = MockConnectivity::new(client.clone());
+
+        let (event_tx, _event_rx) = broadcast::channel(8);
+        let in_flight = Arc::new(Mutex::new(HashSet::new()));
+        let mut guard =
+            InFlightBurnProofsGuard::try_acquire(&in_flight, [burn_a.output_hash, burn_b.output_hash]).unwrap();
+        execute_with_retries_and_delay(&tx_db, &connectivity, &event_tx, &mut guard, Duration::ZERO).await;
+
+        assert_eq!(client.proof_call_count(&burn_a.commitment), 1);
+        assert_eq!(client.proof_call_count(&burn_b.commitment), 2);
+        let stored_a = tx_db.fetch_burn_proof(&burn_a.output_hash).unwrap().unwrap();
+        let stored_b = tx_db.fetch_burn_proof(&burn_b.output_hash).unwrap().unwrap();
+        assert_eq!(stored_a.burn_output_proof, Some(burn_a.burn_output_proof));
+        assert_eq!(stored_b.burn_output_proof, Some(burn_b.burn_output_proof));
+        assert_eq!(wallet_db.get_all_burn_proofs().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn releases_completed_burn_from_in_flight_set_before_failing_burn_finishes_retries() {
         let (_dir, _wallet_db, tx_db) = setup_dbs();
         let burn_a = build_burn_fixture(10, OutputType::Burn, 101);
@@ -1049,10 +1103,8 @@ mod tests {
             .execute(&mut conn)
             .unwrap();
 
-        assert_eq!(
-            tx_db.fetch_confirmed_burns_without_output_proof().unwrap(),
-            vec![legacy_burn.output_hash]
-        );
+        let swept = tx_db.fetch_confirmed_burns_without_output_proof().unwrap();
+        assert_eq!(swept, vec![legacy_burn.output_hash]);
 
         tx_db
             .reject_completed_transaction(legacy_burn.tx_id, TxCancellationReason::UserCancelled, None)
