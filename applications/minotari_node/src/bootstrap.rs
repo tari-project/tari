@@ -178,6 +178,7 @@ where B: BlockchainBackend + 'static
                 LivenessConfig {
                     auto_ping_interval: Some(base_node_config.metadata_auto_ping_interval),
                     monitored_peers: total_monitored_ids,
+                    ban_duration: p2p_config.dht.ban_duration_short,
                     ..Default::default()
                 },
                 peer_message_subscriptions,

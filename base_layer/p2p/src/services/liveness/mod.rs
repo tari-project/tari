@@ -74,7 +74,7 @@ use tari_service_framework::{
 };
 use tokio::sync::broadcast;
 
-use self::{message::PingPongMessage, service::LivenessService};
+use self::{error::PingPongDecodeError, message::PingPongMessage, service::LivenessService};
 pub use crate::proto::liveness::MetadataKey;
 use crate::{
     comms_connector::{PeerMessage, TopicSubscriptionFactory},
@@ -94,9 +94,10 @@ pub const PING_PONG_MAX_DECODE_ITEMS: usize = 64;
 ///
 /// `PING_PONG_MAX_DECODE_ITEMS` bounds the number of `metadata` map entries, not the size of each `bytes` value: a
 /// single multi-megabyte entry carries only one item yet allocates that buffer and clones it onto the liveness event
-/// broadcast channel. An honest `PingPongMessage` with all defined metadata keys is under 256 bytes, so 4 KiB leaves
-/// ample headroom while rejecting oversized frames before prost allocates anything.
-pub const PING_PONG_MAX_PAYLOAD_BYTES: usize = 4096;
+/// broadcast channel. An honest `PingPongMessage` with all defined metadata keys is under 256 bytes, so 1 KiB leaves
+/// ample headroom while rejecting oversized frames before prost allocates anything. Raise this if a future metadata
+/// key needs more space.
+pub const MAX_PING_PONG_BODY_BYTES: usize = 1024;
 
 /// True if the message was encrypted, or signed by an identity other than the peer that delivered it. Honest nodes
 /// send Ping and Pong messages directly in clear text and only on their own behalf, so such a message was relayed on
@@ -109,11 +110,15 @@ fn is_relayed_or_encrypted(msg: &PeerMessage) -> bool {
             .is_some_and(|origin| *origin != msg.source_peer.public_key)
 }
 
-fn decode_inbound_ping_pong(msg: Arc<PeerMessage>) -> DomainMessage<Result<PingPongMessage, prost::DecodeError>> {
-    let inner = if msg.body.len() > PING_PONG_MAX_PAYLOAD_BYTES {
-        Err(prost::DecodeError::new("PingPong payload exceeds maximum byte size"))
+fn decode_inbound_ping_pong(msg: Arc<PeerMessage>) -> DomainMessage<Result<PingPongMessage, PingPongDecodeError>> {
+    let inner = if msg.body.len() > MAX_PING_PONG_BODY_BYTES {
+        Err(PingPongDecodeError::Oversize {
+            len: msg.body.len(),
+            max: MAX_PING_PONG_BODY_BYTES,
+        })
     } else {
         msg.decode_message_with_max_items(PING_PONG_MAX_DECODE_ITEMS)
+            .map_err(PingPongDecodeError::from)
     };
     DomainMessage {
         source_peer: msg.source_peer.clone(),
@@ -142,7 +147,7 @@ impl LivenessInitializer {
     }
 
     /// Get a stream of inbound PingPong messages
-    fn ping_stream(&self) -> impl Stream<Item = DomainMessage<Result<PingPongMessage, prost::DecodeError>>> + use<> {
+    fn ping_stream(&self) -> impl Stream<Item = DomainMessage<Result<PingPongMessage, PingPongDecodeError>>> + use<> {
         self.inbound_message_subscription_factory
             .get_subscription(TariMessageType::PingPong, "Liveness")
             .filter(|msg| {
@@ -293,17 +298,19 @@ mod decode_budget_test {
             connector
                 .call(make_decrypted(flags, origin, vec![
                     0xff;
-                    PING_PONG_MAX_PAYLOAD_BYTES
+                    MAX_PING_PONG_BODY_BYTES
                         .saturating_add(1)
                 ]))
                 .await
                 .unwrap();
         }
 
-        // An oversized clear-text direct frame is yielded as a DecodeError without allocating a multi-KB metadata map,
-        // so LivenessService bans the direct sender.
+        // An oversized clear-text direct frame is yielded as an Oversize error without allocating a multi-KB metadata
+        // map, so LivenessService bans the direct sender.
         let oversized_direct = ping_with_metadata([(MetadataKey::ChainMetadata as i32, vec![7u8; 8192])].into());
-        assert!(oversized_direct.len() > PING_PONG_MAX_PAYLOAD_BYTES);
+        let oversized_len = oversized_direct.len();
+        assert_eq!(MAX_PING_PONG_BODY_BYTES, 1024);
+        assert!(oversized_len > MAX_PING_PONG_BODY_BYTES);
         connector
             .call(make_decrypted(DhtMessageFlags::NONE, None, oversized_direct))
             .await
@@ -313,7 +320,20 @@ mod decode_budget_test {
             .await
             .expect("direct message did not arrive")
             .expect("stream ended");
-        assert!(first.inner.is_err(), "oversized direct PingPong should fail decode");
+        assert!(matches!(first.inner,
+            Err(PingPongDecodeError::Oversize { len, max })
+                if len == oversized_len && max == MAX_PING_PONG_BODY_BYTES
+        ));
+
+        connector
+            .call(make_decrypted(DhtMessageFlags::NONE, None, vec![0xff]))
+            .await
+            .unwrap();
+        let malformed = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("malformed direct message did not arrive")
+            .expect("stream ended");
+        assert!(matches!(malformed.inner, Err(PingPongDecodeError::Decode(_))));
 
         // Honest direct clear-text messages (unsigned or signed by `source_peer`) pass through cleanly.
         let valid_body = ping_with_metadata([(MetadataKey::ChainMetadata as i32, vec![1u8; 64])].into());
