@@ -54,6 +54,7 @@ use super::{
 #[cfg(feature = "metrics")]
 use crate::connection_manager::metrics;
 use crate::{
+    Minimized,
     backoff::Backoff,
     connection_manager::{
         common::{self, ValidatedPeerIdentityExchange},
@@ -140,6 +141,14 @@ pub(crate) enum DialerRequest {
     NotifyNewInboundConnection(Box<PeerConnection>),
 }
 
+type DialReplyTx = oneshot::Sender<Result<PeerConnection, ConnectionManagerError>>;
+
+struct ActiveDial {
+    id: u64,
+    cancel_signal: Shutdown,
+    reply_txs: Vec<DialReplyTx>,
+}
+
 /// Responsible for dialing peers on the given transport.
 pub struct Dialer<TTransport, TBackoff> {
     config: ConnectionManagerConfig,
@@ -149,10 +158,11 @@ pub struct Dialer<TTransport, TBackoff> {
     noise_config: NoiseConfig,
     backoff: Arc<TBackoff>,
     request_rx: mpsc::Receiver<DialerRequest>,
-    cancel_signals: HashMap<NodeId, Shutdown>,
+    active_dials: HashMap<NodeId, ActiveDial>,
+    cancelled_dials: HashMap<u64, Vec<DialReplyTx>>,
+    next_dial_id: u64,
     conn_man_notifier: mpsc::Sender<ConnectionManagerEvent>,
     shutdown: Option<ShutdownSignal>,
-    pending_dial_requests: HashMap<NodeId, Vec<oneshot::Sender<Result<PeerConnection, ConnectionManagerError>>>>,
     our_supported_protocols: Arc<Vec<ProtocolId>>,
 }
 
@@ -181,10 +191,11 @@ where
             noise_config,
             backoff: Arc::new(backoff),
             request_rx,
-            cancel_signals: Default::default(),
+            active_dials: Default::default(),
+            cancelled_dials: Default::default(),
+            next_dial_id: 0,
             conn_man_notifier,
             shutdown: Some(shutdown),
-            pending_dial_requests: Default::default(),
             our_supported_protocols: Arc::new(Vec::new()),
         }
     }
@@ -246,30 +257,38 @@ where
     }
 
     fn cancel_dial(&mut self, peer_id: &NodeId) {
-        if let Some(s) = self.cancel_signals.remove(peer_id) {
-            s.trigger();
+        if let Some(active) = self.active_dials.remove(peer_id) {
+            active.cancel_signal.trigger();
+            self.cancelled_dials.insert(active.id, active.reply_txs);
         }
     }
 
     fn resolve_pending_dials(&mut self, conn: PeerConnection) {
         let peer = conn.peer_node_id().clone();
-        self.reply_to_pending_requests(&peer, Ok(conn));
-        self.cancel_dial(&peer);
-    }
-
-    fn is_pending_dial(&self, node_id: &NodeId) -> bool {
-        self.cancel_signals.contains_key(node_id)
+        if let Some(active) = self.active_dials.remove(&peer) {
+            Self::send_dial_replies(&peer, active.reply_txs, Ok(conn));
+            active.cancel_signal.trigger();
+        }
     }
 
     fn cancel_all_dials(&mut self) {
         debug!(
             target: LOG_TARGET,
             "Cancelling {} pending dial(s)",
-            self.cancel_signals.len()
+            self.active_dials.len()
         );
-        self.cancel_signals.drain().for_each(|(_, signal)| {
-            signal.trigger();
-        })
+        self.active_dials.drain().for_each(|(_, active)| {
+            active.cancel_signal.trigger();
+        });
+        self.cancelled_dials.clear();
+    }
+
+    fn disconnect_superseded_connection(mut conn: PeerConnection) {
+        tokio::spawn(async move {
+            let _result = conn
+                .disconnect_silent(Minimized::Yes, "Dialer superseded connection")
+                .await;
+        });
     }
 
     async fn handle_dial_result(
@@ -278,6 +297,41 @@ where
         dial_result: Result<(PeerConnection, ValidatedPeerIdentityExchange), ConnectionManagerError>,
     ) {
         let node_id = dial_state.peer().node_id.clone();
+        let is_current_active = self
+            .active_dials
+            .get(&node_id)
+            .is_some_and(|active| active.id == dial_state.id());
+
+        if !is_current_active {
+            if let Some(reply_txs) = self.cancelled_dials.remove(&dial_state.id()) {
+                let err = match dial_result {
+                    Ok((conn, _)) => {
+                        Self::disconnect_superseded_connection(conn);
+                        ConnectionManagerError::DialCancelled
+                    },
+                    Err(err) => err,
+                };
+                debug!(
+                    target: LOG_TARGET,
+                    "Cancelled dial to peer '{node_id}' finished with '{err:?}'"
+                );
+                self.notify_connection_manager(ConnectionManagerEvent::PeerConnectFailed(node_id.clone(), err.clone()))
+                    .await;
+                Self::send_dial_replies(&node_id, reply_txs, Err(err));
+            } else if let Ok((conn, _)) = dial_result {
+                // Resolved by an inbound connection (or shutdown) before the outbound upgrade noticed cancellation.
+                Self::disconnect_superseded_connection(conn);
+            } else {
+                // Already resolved by an inbound connection or shutdown; nothing left to report.
+            }
+            return;
+        }
+
+        let active = self
+            .active_dials
+            .remove(&node_id)
+            .expect("verified active dial matches dial_state.id()");
+
         #[cfg(feature = "metrics")]
         metrics::pending_connections(ConnectionDirection::Outbound).inc();
 
@@ -291,6 +345,7 @@ where
                         peer_identity_claim: peer_identity.claim.clone(),
                     },
                 );
+                peer.features = peer_identity.claim.features;
                 peer.supported_protocols = peer_identity.metadata.supported_protocols;
                 peer.user_agent = peer_identity.metadata.user_agent;
 
@@ -298,14 +353,7 @@ where
                 self.notify_connection_manager(ConnectionManagerEvent::PeerConnected(conn.clone().into()))
                     .await;
 
-                if dial_state.send_reply(Ok(conn.clone())).is_err() {
-                    warn!(
-                        target: LOG_TARGET,
-                        "Reply oneshot was closed before dial response for peer '{node_id}' was sent"
-                    );
-                }
-
-                self.reply_to_pending_requests(&node_id, Ok(conn));
+                Self::send_dial_replies(&node_id, active.reply_txs, Ok(conn));
             },
             Err(err) => {
                 debug!(
@@ -315,13 +363,7 @@ where
                 self.notify_connection_manager(ConnectionManagerEvent::PeerConnectFailed(node_id.clone(), err.clone()))
                     .await;
 
-                if dial_state.send_reply(Err(err.clone())).is_err() {
-                    warn!(
-                        target: LOG_TARGET,
-                        "Reply oneshot was closed before dial response for peer '{node_id}' was sent"
-                    );
-                }
-                self.reply_to_pending_requests(&node_id, Err(err));
+                Self::send_dial_replies(&node_id, active.reply_txs, Err(err));
             },
         }
 
@@ -338,9 +380,6 @@ where
             Ok(Ok(_)) => {},
             Ok(Err(e)) => {
                 error!(target: LOG_TARGET, "Could not update peer data: {e}");
-                let _ = dial_state
-                    .send_reply(Err(ConnectionManagerError::PeerManagerError(e)))
-                    .map_err(|e| error!(target: LOG_TARGET, "Could not send reply to dial request: {e:?}"));
             },
             Err(_) => {
                 warn!(
@@ -353,8 +392,6 @@ where
 
         #[cfg(feature = "metrics")]
         metrics::pending_connections(ConnectionDirection::Outbound).dec();
-
-        self.cancel_dial(&node_id);
     }
 
     /// Publish an event to the ConnectionManager without parking the dialer indefinitely.
@@ -398,25 +435,20 @@ where
         }
     }
 
-    fn reply_to_pending_requests(
-        &mut self,
+    fn send_dial_replies(
         peer_node_id: &NodeId,
+        reply_oneshots: Vec<DialReplyTx>,
         result: Result<PeerConnection, ConnectionManagerError>,
     ) {
-        self.pending_dial_requests
-            .remove(peer_node_id)
-            .and_then(|reply_oneshots| {
-                reply_oneshots.into_iter().for_each(|tx| {
-                    log_if_error_fmt!(
-                        level: debug,
-                        target: LOG_TARGET,
-                        tx.send(result.clone()),
-                        "Failed to send dial result for peer '{}' (requester no longer waiting)",
-                        peer_node_id.short_str()
-                    );
-                });
-                Option::<()>::None
-            });
+        for tx in reply_oneshots {
+            log_if_error_fmt!(
+                level: debug,
+                target: LOG_TARGET,
+                tx.send(result.clone()),
+                "Failed to send dial result for peer '{}' (requester no longer waiting)",
+                peer_node_id.short_str()
+            );
+        }
     }
 
     fn handle_dial_peer_request(
@@ -425,26 +457,35 @@ where
         peer: Box<Peer>,
         reply_tx: Option<oneshot::Sender<Result<PeerConnection, ConnectionManagerError>>>,
     ) {
-        if self.is_pending_dial(&peer.node_id) {
+        if let Some(active) = self.active_dials.get_mut(&peer.node_id) {
             debug!(
                 target: LOG_TARGET,
                 "Dial to peer '{}' already pending - adding to wait queue", peer.node_id
             );
             if let Some(reply_tx) = reply_tx {
-                let entry = self.pending_dial_requests.entry(peer.node_id).or_default();
-                entry.push(reply_tx);
+                active.reply_txs.push(reply_tx);
             }
             return;
         }
 
+        self.next_dial_id = self.next_dial_id.wrapping_add(1);
+        let dial_id = self.next_dial_id;
         let transport = self.transport.clone();
         let dial_cancel = Shutdown::new();
         let cancel_signal = dial_cancel.to_signal();
-        self.cancel_signals.insert(peer.node_id.clone(), dial_cancel);
+        let mut reply_txs = Vec::new();
+        if let Some(reply_tx) = reply_tx {
+            reply_txs.push(reply_tx);
+        }
+        self.active_dials.insert(peer.node_id.clone(), ActiveDial {
+            id: dial_id,
+            cancel_signal: dial_cancel,
+            reply_txs,
+        });
 
         let backoff = Arc::clone(&self.backoff);
 
-        let dial_state = DialState::new(peer, reply_tx, cancel_signal);
+        let dial_state = DialState::new(dial_id, peer, cancel_signal);
         let node_identity = Arc::clone(&self.node_identity);
         let conn_man_notifier = self.conn_man_notifier.clone();
         let supported_protocols = self.our_supported_protocols.clone();
@@ -518,18 +559,33 @@ where
         cancel_signal: ShutdownSignal,
     ) -> Result<(PeerConnection, ValidatedPeerIdentityExchange), ConnectionManagerError> {
         static CONNECTION_DIRECTION: ConnectionDirection = ConnectionDirection::Outbound;
+        if cancel_signal.is_triggered() {
+            return Err(ConnectionManagerError::DialCancelled);
+        }
+
+        let peer_node_id = NodeId::from_public_key(&authenticated_public_key);
+        let ban_check = tokio::select! {
+            res = time::timeout(PEER_LOOKUP_TIMEOUT, peer_manager.is_peer_banned(&peer_node_id)) => res,
+            _ = cancel_signal.clone() => return Err(ConnectionManagerError::DialCancelled),
+        };
+        if let Ok(Ok(true)) = ban_check {
+            return Err(ConnectionManagerError::PeerBanned);
+        }
+
         debug!(
             target: LOG_TARGET,
             "Starting peer identity exchange for peer with public key '{authenticated_public_key}'"
         );
 
-        let peer_identity_result = common::perform_identity_exchange(
-            &mut socket,
-            node_identity,
-            &*our_supported_protocols,
-            config.network_info.clone(),
-        )
-        .await;
+        let peer_identity_result = tokio::select! {
+            res = common::perform_identity_exchange(
+                &mut socket,
+                node_identity,
+                &*our_supported_protocols,
+                config.network_info.clone(),
+            ) => res,
+            _ = cancel_signal.clone() => return Err(ConnectionManagerError::DialCancelled),
+        };
 
         let peer_identity = match peer_identity_result {
             // We gave up waiting on a peer we dialled, which may be our own slow link: not the peer's offence

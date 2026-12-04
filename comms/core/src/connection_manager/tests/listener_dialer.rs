@@ -703,3 +703,281 @@ async fn outbound_identity_timeout_does_not_ban() {
     timeout(Duration::from_secs(5), dialer_fut).await.unwrap().unwrap();
     stalled_peer.abort();
 }
+
+#[tokio::test]
+async fn inbound_connection_resolves_primary_pending_dial_and_preserves_subsequent_dial() {
+    use crate::test_utils::mocks::create_dummy_peer_connection_with_direction;
+
+    let (event_tx, _event_rx) = mpsc::channel(10);
+    let shutdown = Shutdown::new();
+
+    let node_identity_local = build_node_identity(PeerFeatures::COMMUNICATION_NODE);
+    let peer_manager_local = build_peer_manager(&node_identity_local.to_peer()).unwrap();
+    let (request_tx, request_rx) = mpsc::channel(10);
+    let dialer = Dialer::new(
+        ConnectionManagerConfig::default(),
+        node_identity_local.clone(),
+        peer_manager_local.clone(),
+        MemoryTransport,
+        NoiseConfig::new(node_identity_local.clone()),
+        // Long backoff keeps the primary dial pending while the inbound notification arrives.
+        ConstantBackoff::new(Duration::from_secs(30)),
+        request_rx,
+        event_tx.clone(),
+        shutdown.to_signal(),
+    );
+    let dialer_fut = tokio::spawn(dialer.run());
+
+    let remote_identity = build_node_identity(PeerFeatures::COMMUNICATION_NODE);
+    let mut remote_peer = remote_identity.to_peer();
+    remote_peer.addresses = MultiaddressesWithStats::from_addresses_with_source(
+        vec!["/memory/59999".parse().unwrap()],
+        &PeerAddressSource::Config,
+    );
+
+    // Single primary caller dials `remote_peer`; no secondary waiter is queued.
+    let (primary_tx, primary_rx) = oneshot::channel();
+    request_tx
+        .send(DialerRequest::Dial(Box::new(remote_peer.clone()), Some(primary_tx)))
+        .await
+        .unwrap();
+
+    // `remote_peer` connects inbound while our primary dial is still pending.
+    let (inbound_conn, _inbound_requests) =
+        create_dummy_peer_connection_with_direction(remote_identity.node_id().clone(), ConnectionDirection::Inbound);
+    request_tx
+        .send(DialerRequest::NotifyNewInboundConnection(Box::new(
+            inbound_conn.clone(),
+        )))
+        .await
+        .unwrap();
+
+    let resolved = timeout(Duration::from_secs(5), primary_rx)
+        .await
+        .expect("primary dial caller timed out")
+        .expect("primary dial reply channel dropped")
+        .expect("inbound connection must resolve the primary pending dial with Ok(conn)");
+    assert_eq!(resolved.peer_node_id(), remote_identity.node_id());
+    assert!(resolved.direction().is_inbound());
+
+    // Also verify both primary and queued secondary callers resolve when a second dial queues behind the first.
+    let (first_tx, first_rx) = oneshot::channel();
+    let (second_tx, second_rx) = oneshot::channel();
+    request_tx
+        .send(DialerRequest::Dial(Box::new(remote_peer.clone()), Some(first_tx)))
+        .await
+        .unwrap();
+    request_tx
+        .send(DialerRequest::Dial(Box::new(remote_peer), Some(second_tx)))
+        .await
+        .unwrap();
+    request_tx
+        .send(DialerRequest::NotifyNewInboundConnection(Box::new(inbound_conn)))
+        .await
+        .unwrap();
+    assert!(
+        timeout(Duration::from_secs(5), first_rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        timeout(Duration::from_secs(5), second_rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_ok()
+    );
+
+    shutdown.trigger();
+    timeout(Duration::from_secs(5), dialer_fut).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn outbound_dial_refuses_peer_banned_before_socket_upgrade() {
+    let (event_tx, _event_rx) = mpsc::channel(10);
+    let shutdown = Shutdown::new();
+
+    let remote_identity = build_node_identity(PeerFeatures::COMMUNICATION_NODE);
+    let listener = PeerListener::new(
+        Default::default(),
+        "/memory/0".parse().unwrap(),
+        MemoryTransport,
+        NoiseConfig::new(remote_identity.clone()),
+        event_tx.clone(),
+        build_peer_manager(&remote_identity.to_peer()).unwrap(),
+        remote_identity.clone(),
+        shutdown.to_signal(),
+    );
+    let addr = listener.listen().await.unwrap();
+
+    let local_identity = build_node_identity(PeerFeatures::COMMUNICATION_NODE);
+    let local_pm = build_peer_manager(&local_identity.to_peer()).unwrap();
+    let (request_tx, request_rx) = mpsc::channel(10);
+    let dialer = Dialer::new(
+        ConnectionManagerConfig::default(),
+        local_identity.clone(),
+        local_pm.clone(),
+        MemoryTransport,
+        NoiseConfig::new(local_identity),
+        // Short backoff so we can ban the peer in `local_pm` while the dial is already queued in `Dialer`.
+        ConstantBackoff::new(Duration::from_millis(80)),
+        request_rx,
+        event_tx,
+        shutdown.to_signal(),
+    );
+    let dialer_fut = tokio::spawn(dialer.run());
+
+    let mut remote_peer = remote_identity.to_peer();
+    remote_peer.addresses = MultiaddressesWithStats::from_addresses_with_source(vec![addr], &PeerAddressSource::Config);
+    local_pm.add_or_update_peer(remote_peer.clone()).await.unwrap();
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    request_tx
+        .send(DialerRequest::Dial(Box::new(remote_peer), Some(reply_tx)))
+        .await
+        .unwrap();
+
+    // Ban lands in `local_pm` while the dial is already in flight inside `Dialer`.
+    local_pm
+        .ban_peer(
+            remote_identity.public_key(),
+            Duration::from_secs(600),
+            "banned mid-dial".to_string(),
+        )
+        .await
+        .unwrap();
+
+    let err = timeout(Duration::from_secs(5), reply_rx)
+        .await
+        .expect("dial timed out")
+        .unwrap()
+        .unwrap_err();
+    unpack_enum!(ConnectionManagerError::PeerBanned = err);
+
+    shutdown.trigger();
+    timeout(Duration::from_secs(5), dialer_fut).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_identity_upgrade_aborts_promptly_without_cancelling_new_dial_and_updates_features() {
+    let (event_tx, _event_rx) = mpsc::channel(10);
+    let shutdown = Shutdown::new();
+
+    let remote_identity = build_node_identity(PeerFeatures::COMMUNICATION_NODE);
+    let remote_noise = NoiseConfig::new(remote_identity.clone());
+    // Stalled endpoint completes Noise so the first dial enters `perform_identity_exchange`, then stalls.
+    let (mut stalled_listener, stalled_addr) = MemoryTransport.listen(&"/memory/0".parse().unwrap()).await.unwrap();
+    let stalled_task = tokio::spawn(async move {
+        if let Some(Ok((mut socket, _))) = stalled_listener.next().await {
+            let mut wire_byte = [0u8; 1];
+            socket.read_exact(&mut wire_byte).await.unwrap();
+            let mut noise_sock = remote_noise
+                .upgrade_socket(socket, ConnectionDirection::Inbound)
+                .await
+                .unwrap();
+            let mut buf = [0u8; 64];
+            while noise_sock.read(&mut buf).await.unwrap_or(0) > 0 {}
+        }
+    });
+
+    // Healthy listener for the same `remote_identity` used by the immediate re-dial.
+    let real_listener = PeerListener::new(
+        Default::default(),
+        "/memory/0".parse().unwrap(),
+        MemoryTransport,
+        NoiseConfig::new(remote_identity.clone()),
+        event_tx.clone(),
+        build_peer_manager(&remote_identity.to_peer()).unwrap(),
+        remote_identity.clone(),
+        shutdown.to_signal(),
+    );
+    let real_addr = real_listener.listen().await.unwrap();
+
+    let local_identity = build_node_identity(PeerFeatures::COMMUNICATION_NODE);
+    let local_pm = build_peer_manager(&local_identity.to_peer()).unwrap();
+    let (request_tx, request_rx) = mpsc::channel(10);
+    let dialer = Dialer::new(
+        ConnectionManagerConfig::default(),
+        local_identity.clone(),
+        local_pm.clone(),
+        MemoryTransport,
+        NoiseConfig::new(local_identity),
+        ConstantBackoff::new(Duration::from_millis(10)),
+        request_rx,
+        event_tx,
+        shutdown.to_signal(),
+    );
+    let dialer_fut = tokio::spawn(dialer.run());
+
+    let mut stalled_peer = remote_identity.to_peer();
+    stalled_peer.features = PeerFeatures::COMMUNICATION_CLIENT;
+    stalled_peer.addresses =
+        MultiaddressesWithStats::from_addresses_with_source(vec![stalled_addr], &PeerAddressSource::Config);
+    local_pm.add_or_update_peer(stalled_peer.clone()).await.unwrap();
+
+    let (first_tx, first_rx) = oneshot::channel();
+    request_tx
+        .send(DialerRequest::Dial(Box::new(stalled_peer), Some(first_tx)))
+        .await
+        .unwrap();
+
+    // Give the first dial a moment to complete Noise and block in `perform_identity_exchange`.
+    time::sleep(Duration::from_millis(150)).await;
+
+    // Cancel the stalled dial and immediately issue a fresh dial to `real_addr`.
+    request_tx
+        .send(DialerRequest::CancelPendingDial(remote_identity.node_id().clone()))
+        .await
+        .unwrap();
+
+    let mut fresh_peer = remote_identity.to_peer();
+    fresh_peer.features = PeerFeatures::COMMUNICATION_CLIENT;
+    fresh_peer.addresses =
+        MultiaddressesWithStats::from_addresses_with_source(vec![real_addr], &PeerAddressSource::Config);
+    let (second_tx, second_rx) = oneshot::channel();
+    request_tx
+        .send(DialerRequest::Dial(Box::new(fresh_peer), Some(second_tx)))
+        .await
+        .unwrap();
+
+    // First dial must abort promptly (< 1s, not waiting out the full identity timeout) with DialCancelled.
+    let first_err = timeout(Duration::from_secs(1), first_rx)
+        .await
+        .expect("cancelled identity exchange did not abort promptly")
+        .unwrap()
+        .unwrap_err();
+    unpack_enum!(ConnectionManagerError::DialCancelled = first_err);
+
+    // Second dial must succeed without being clobbered by the first dial's teardown, and persist `COMMUNICATION_NODE`.
+    let conn = timeout(Duration::from_secs(5), second_rx)
+        .await
+        .expect("re-dial timed out")
+        .unwrap()
+        .expect("re-dial was erroneously cancelled by stale dial teardown");
+    assert_eq!(conn.peer_features(), PeerFeatures::COMMUNICATION_NODE);
+
+    let mut updated_features = None;
+    for _ in 0..50 {
+        let stored = local_pm
+            .find_by_node_id(remote_identity.node_id())
+            .await
+            .unwrap()
+            .unwrap();
+        if stored.features == PeerFeatures::COMMUNICATION_NODE {
+            updated_features = Some(stored.features);
+            break;
+        }
+        time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        updated_features,
+        Some(PeerFeatures::COMMUNICATION_NODE),
+        "outbound dial write-back must update peer.features from the verified handshake claim"
+    );
+
+    shutdown.trigger();
+    timeout(Duration::from_secs(5), dialer_fut).await.unwrap().unwrap();
+    stalled_task.abort();
+}

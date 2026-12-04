@@ -24,6 +24,7 @@ use std::{
     fmt,
     sync::{
         Arc,
+        Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -139,7 +140,7 @@ impl ConnectivityManager {
             ban_persist_retry_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_BAN_PERSIST_RETRIES)),
             last_peer_garbage_collection: None,
             peer_garbage_collection_running: Arc::new(AtomicBool::new(false)),
-            recent_bans: HashMap::new(),
+            recent_bans: Arc::new(Mutex::new(HashMap::new())),
         }
         .spawn()
     }
@@ -207,7 +208,7 @@ struct ConnectivityManagerActor {
     peer_garbage_collection_running: Arc<AtomicBool>,
     /// Bans made by this actor, held in memory so that dials and new connections can be checked against them
     /// without the peer database. See [`RecentBan`].
-    recent_bans: HashMap<NodeId, RecentBan>,
+    recent_bans: Arc<Mutex<HashMap<NodeId, RecentBan>>>,
 }
 
 /// A ban this actor made, until it expires or is lifted. A dial to a peer we are already connected to is answered
@@ -426,12 +427,23 @@ impl ConnectivityManagerActor {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn handle_dial_peer(
         &mut self,
         node_id: NodeId,
         ref_kind: RefKind,
         mut reply_tx: Option<oneshot::Sender<Result<PeerConnection, ConnectionManagerError>>>,
     ) {
+        if self.is_recently_banned(&node_id) {
+            if let Some(conn) = self.pool.get_connection(&node_id) {
+                spawn_disconnect(conn.clone(), "ConnectivityManagerActor dial to banned peer");
+            }
+            if let Some(reply) = reply_tx {
+                let _result = reply.send(Err(ConnectionManagerError::PeerBanned));
+            }
+            return;
+        }
+
         if self.answer_dial_from_pool(&node_id, ref_kind, &mut reply_tx) {
             return;
         }
@@ -525,31 +537,42 @@ impl ConnectivityManagerActor {
                     },
                 }
 
-                // When the caller wants a Strong handle but the dial is happening asynchronously
-                // (no existing pooled connection), wrap their reply_tx so the connection returned
-                // by the lower-level ConnectionManager — which is always Weak — is upgraded to a
-                // Strong clone before delivery. For Weak (or fire-and-forget None) we pass the
-                // reply through unchanged.
-                let wrapped_reply_tx = match (reply_tx, ref_kind) {
-                    (Some(outer_tx), RefKind::Strong) => {
-                        let (inner_tx, inner_rx) = oneshot::channel::<Result<PeerConnection, ConnectionManagerError>>();
-                        tokio::spawn(async move {
-                            match inner_rx.await {
-                                Ok(Ok(conn)) => {
-                                    let _result = outer_tx.send(Ok(conn.clone_strong()));
-                                },
-                                Ok(Err(err)) => {
-                                    let _result = outer_tx.send(Err(err));
-                                },
-                                Err(_) => {
-                                    // dial actor dropped reply — propagate by dropping outer_tx
-                                },
-                            }
-                        });
-                        Some(inner_tx)
-                    },
-                    (other, _) => other,
-                };
+                // Wrap explicit caller reply channels so that:
+                // 1. Strong dials upgrade the lower-level Weak handle to Strong before delivery.
+                // 2. Any dial whose target was banned while the dial was in flight refuses delivery with `PeerBanned`
+                //    (disconnecting any raced connection) rather than handing out a banned peer.
+                let wrapped_reply_tx = reply_tx.map(|outer_tx| {
+                    let (inner_tx, inner_rx) = oneshot::channel::<Result<PeerConnection, ConnectionManagerError>>();
+                    let recent_bans = Arc::clone(&self.recent_bans);
+                    let peer_manager = self.peer_manager.clone();
+                    let dialed_node_id = node_id.clone();
+                    tokio::spawn(async move {
+                        let Ok(dial_res) = inner_rx.await else {
+                            return;
+                        };
+                        let banned_in_flight = recent_bans
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&dialed_node_id)
+                            .is_some_and(|ban| ban.is_active(&peer_manager, &dialed_node_id));
+                        match dial_res {
+                            Ok(conn) if banned_in_flight => {
+                                spawn_disconnect(conn, "ConnectivityManagerActor in-flight dial completed after ban");
+                                let _result = outer_tx.send(Err(ConnectionManagerError::PeerBanned));
+                            },
+                            Ok(conn) => {
+                                let _result = outer_tx.send(Ok(conn.clone_with(ref_kind)));
+                            },
+                            Err(ConnectionManagerError::DialCancelled) if banned_in_flight => {
+                                let _result = outer_tx.send(Err(ConnectionManagerError::PeerBanned));
+                            },
+                            Err(err) => {
+                                let _result = outer_tx.send(Err(err));
+                            },
+                        }
+                    });
+                    inner_tx
+                });
 
                 // Non-blocking: this runs inside the actor's `select!` handler, so awaiting space on
                 // the connection manager's request channel would park the whole ConnectivityManager
@@ -1086,6 +1109,20 @@ impl ConnectivityManagerActor {
             _ => {},
         }
 
+        if let PeerConnectFailed(node_id, err) = event &&
+            !matches!(err, ConnectionManagerError::PeerBanned) &&
+            !self.is_recently_banned(node_id) &&
+            self.pool
+                .get(node_id)
+                .is_some_and(super::connection_pool::PeerConnectionState::is_connected)
+        {
+            debug!(
+                target: LOG_TARGET,
+                "Ignoring PeerConnectFailed({node_id}, {err:?}) event because an active connection already exists"
+            );
+            return Ok(());
+        }
+
         let (node_id, mut new_status, connection) = match event {
             PeerDisconnected(_, node_id, minimized) => (node_id, ConnectionStatus::Disconnected(*minimized), None),
             PeerConnected(conn) => (conn.peer_node_id(), ConnectionStatus::Connected, Some(conn.clone())),
@@ -1115,21 +1152,16 @@ impl ConnectivityManagerActor {
                 (node_id, ConnectionStatus::Failed, None)
             },
             PeerConnectFailed(node_id, ConnectionManagerError::DialCancelled) => {
-                if let Some(conn) = self.pool.get_connection(node_id) &&
-                    conn.is_connected() &&
-                    conn.direction().is_inbound()
-                {
-                    debug!(
-                        target: LOG_TARGET,
-                        "Ignoring DialCancelled({node_id}) event because an inbound connection already exists"
-                    );
-
-                    return Ok(());
-                }
                 debug!(
                     target: LOG_TARGET,
                     "Dial was cancelled before connection completed to peer '{node_id}'"
                 );
+                (node_id, ConnectionStatus::Failed, None)
+            },
+            PeerConnectFailed(node_id, ConnectionManagerError::PeerBanned) => {
+                if let Some(conn) = self.pool.get_connection(node_id) {
+                    spawn_disconnect(conn.clone(), "ConnectivityManagerActor peer banned during dial");
+                }
                 (node_id, ConnectionStatus::Failed, None)
             },
             PeerConnectFailed(node_id, err) => {
@@ -1225,6 +1257,8 @@ impl ConnectivityManagerActor {
     /// Whether this actor banned `node_id` and the ban is still in force (see [`RecentBan`])
     fn is_recently_banned(&self, node_id: &NodeId) -> bool {
         self.recent_bans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .get(node_id)
             .is_some_and(|ban| ban.is_active(&self.peer_manager, node_id))
     }
@@ -1233,6 +1267,8 @@ impl ConnectivityManagerActor {
     fn prune_recent_bans(&mut self) {
         let peer_manager = Arc::clone(&self.peer_manager);
         self.recent_bans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .retain(|node_id, ban| ban.is_active(&peer_manager, node_id));
     }
 
@@ -1484,10 +1520,15 @@ impl ConnectivityManagerActor {
         let generation = self.peer_manager.ban_generation(node_id);
         // Recorded first, so a dial or new connection to this peer is refused from now on, whether or not the ban
         // reaches the peer database or the disconnect below goes through
-        self.recent_bans.insert(node_id.clone(), RecentBan {
-            until: Instant::now().checked_add(duration),
-            generation,
-        });
+        self.recent_bans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(node_id.clone(), RecentBan {
+                until: Instant::now().checked_add(duration),
+                generation,
+            });
+        // Cancel any in-flight outbound dial to this peer immediately rather than letting it run through Noise/Yamux.
+        let _result = self.connection_manager.try_send_cancel_dial(node_id.clone());
         let ban_result = self
             .peer_manager
             .ban_peer_by_node_id(node_id, duration, reason.clone())
@@ -2145,7 +2186,7 @@ mod speculative_dial_circuit_breaker_tests {
             ban_persist_retry_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_BAN_PERSIST_RETRIES)),
             last_peer_garbage_collection: None,
             peer_garbage_collection_running: Arc::new(AtomicBool::new(false)),
-            recent_bans: HashMap::new(),
+            recent_bans: Arc::new(Mutex::new(HashMap::new())),
         };
 
         (actor, cm_rx, shutdown)
@@ -2397,7 +2438,7 @@ mod speculative_dial_circuit_breaker_tests {
             .expect("an unbanned, connected peer must be handed out");
         assert_eq!(conn.peer_node_id(), &node_id);
         actor.prune_recent_bans();
-        assert!(actor.recent_bans.is_empty());
+        assert!(actor.recent_bans.lock().unwrap().is_empty());
     }
 
     /// Ban generations are never reused: a ban recorded at some generation is lifted by a later unban even if the
@@ -2439,6 +2480,140 @@ mod speculative_dial_circuit_breaker_tests {
             .unwrap()
             .expect("an unbanned, connected peer must be handed out");
         assert_eq!(conn.peer_node_id(), &node_id);
+    }
+
+    #[tokio::test]
+    async fn stale_peer_connect_failed_does_not_clobber_active_connection_in_pool() {
+        let this_peer = create_test_peer(false, PeerFeatures::COMMUNICATION_NODE);
+        let peer_manager = build_peer_manager(&this_peer).unwrap();
+        let target_peer = create_test_peer(false, PeerFeatures::COMMUNICATION_NODE);
+        let node_id = target_peer.node_id.clone();
+        peer_manager.add_or_update_peer(target_peer.clone()).await.unwrap();
+
+        let (mut actor, _cm_rx, _shutdown) = setup(peer_manager);
+        let mut events_rx = actor.event_tx.subscribe();
+        let (conn, mut conn_requests) = connection_with_a_stuck_actor(&target_peer);
+        actor
+            .handle_connection_manager_event(&ConnectionManagerEvent::PeerConnected(Box::new(conn)))
+            .await
+            .unwrap();
+        assert!(actor.pool.get(&node_id).unwrap().is_connected());
+        while events_rx.try_recv().is_ok() {}
+
+        for err in [
+            ConnectionManagerError::ConnectFailedMaximumAttemptsReached,
+            ConnectionManagerError::NoiseHandshakeError("stale address handshake failed".to_string()),
+            ConnectionManagerError::DialCancelled,
+        ] {
+            actor
+                .handle_connection_manager_event(&ConnectionManagerEvent::PeerConnectFailed(node_id.clone(), err))
+                .await
+                .unwrap();
+
+            assert!(
+                actor.pool.get(&node_id).unwrap().is_connected(),
+                "active pooled connection must stay Connected when a concurrent dial attempt fails"
+            );
+            assert!(
+                conn_requests.try_recv().is_err(),
+                "stale PeerConnectFailed must not disconnect an established connection"
+            );
+            assert_eq!(
+                actor.connection_stats.get(&node_id).map_or(0, |s| s.failed_attempts()),
+                0,
+                "stale PeerConnectFailed on an already-connected peer must not record circuit-breaker failures"
+            );
+            assert!(
+                events_rx.try_recv().is_err(),
+                "stale PeerConnectFailed on an already-connected peer must not publish \
+                 ConnectivityEvent::PeerConnectFailed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unpersisted_recent_ban_refuses_disconnected_dial_and_cancels_in_flight_dial() {
+        let this_peer = create_test_peer(false, PeerFeatures::COMMUNICATION_NODE);
+        let peer_manager = build_peer_manager(&this_peer).unwrap();
+        let target_peer = create_test_peer(false, PeerFeatures::COMMUNICATION_NODE);
+        let node_id = target_peer.node_id.clone();
+        peer_manager.add_or_update_peer(target_peer.clone()).await.unwrap();
+
+        let (mut actor, mut cm_rx, _shutdown) = setup(peer_manager.clone());
+
+        // 1) Start an explicit Weak dial so a `DialPeer` request is in flight at the ConnectionManager/Dialer.
+        let (in_flight_tx, in_flight_rx) = oneshot::channel();
+        actor
+            .handle_dial_peer(node_id.clone(), RefKind::Weak, Some(in_flight_tx))
+            .await;
+        let cm_dial_reply_tx = match cm_rx.try_recv() {
+            Ok(ConnectionManagerRequest::DialPeer {
+                node_id: dialed,
+                reply_tx: Some(tx),
+            }) => {
+                assert_eq!(dialed, node_id);
+                tx
+            },
+            other => panic!("expected DialPeer request with reply_tx, got {other:?}"),
+        };
+
+        // 2) Ban the peer while that dial is still in flight.
+        actor
+            .ban_peer(&node_id, Duration::from_secs(60 * 60), "mid-dial offence".to_string())
+            .await
+            .unwrap();
+
+        // `ban_peer` must proactively issue `CancelDial` to stop the in-flight dial.
+        match cm_rx.try_recv() {
+            Ok(ConnectionManagerRequest::CancelDial(cancelled)) => assert_eq!(cancelled, node_id),
+            other => panic!("ban_peer must send CancelDial for an in-flight dial, got {other:?}"),
+        }
+
+        // Even if the dialer raced and answered `Ok(conn)` just before `CancelDial` arrived, the caller must receive
+        // `Err(PeerBanned)` and the connection must be disconnected.
+        let (raced_conn, mut raced_conn_requests) = connection_with_a_stuck_actor(&target_peer);
+        cm_dial_reply_tx.send(Ok(raced_conn)).unwrap();
+        match in_flight_rx.await.unwrap() {
+            Err(ConnectionManagerError::PeerBanned) => {},
+            other => panic!("an in-flight dial completing after ban_peer must return Err(PeerBanned), got {other:?}"),
+        }
+        let disconnect_req = tokio::time::timeout(Duration::from_secs(5), raced_conn_requests.recv())
+            .await
+            .expect("banned raced connection was not asked to disconnect")
+            .unwrap();
+        assert!(matches!(
+            disconnect_req,
+            crate::connection_manager::PeerConnectionRequest::Disconnect(..)
+        ));
+
+        // 3) Simulate a session-only `RecentBan` whose database write has not landed yet (`is_peer_banned == false`)
+        //    and with NO connection in `actor.pool`: a fresh dial must still be refused immediately from `recent_bans`.
+        let unpersisted_peer = create_test_peer(false, PeerFeatures::COMMUNICATION_NODE);
+        let unpersisted_id = unpersisted_peer.node_id.clone();
+        peer_manager.add_or_update_peer(unpersisted_peer).await.unwrap();
+        let generation = peer_manager.ban_generation(&unpersisted_id);
+        actor
+            .recent_bans
+            .lock()
+            .unwrap()
+            .insert(unpersisted_id.clone(), RecentBan {
+                until: Some(Instant::now() + Duration::from_secs(600)),
+                generation,
+            });
+        assert!(!peer_manager.is_peer_banned(&unpersisted_id).await.unwrap());
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        actor
+            .handle_dial_peer(unpersisted_id, RefKind::Weak, Some(reply_tx))
+            .await;
+        match reply_rx.await.unwrap() {
+            Err(ConnectionManagerError::PeerBanned) => {},
+            other => panic!("unpersisted RecentBan must refuse a disconnected dial, got {other:?}"),
+        }
+        assert!(
+            cm_rx.try_recv().is_err(),
+            "unpersisted RecentBan must not forward DialPeer to ConnectionManager"
+        );
     }
 }
 
