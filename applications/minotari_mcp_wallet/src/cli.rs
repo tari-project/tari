@@ -58,7 +58,7 @@ pub struct Cli {
     #[clap(long, env = "MINOTARI_WALLET_MCP_TIMEOUT", default_value = "60")]
     pub mcp_timeout: u64,
 
-    /// Rate limit: maximum requests per minute per client
+    /// Rate limit: maximum requests per minute per process
     #[clap(long, env = "MINOTARI_WALLET_MCP_RATE_LIMIT", default_value = "30")]
     pub mcp_rate_limit: u32,
 
@@ -91,10 +91,24 @@ pub struct Cli {
     #[clap(long, env = "MINOTARI_WALLET_MCP_MAX_FEE_PER_GRAM", default_value_t = DEFAULT_MAX_FEE_PER_GRAM)]
     pub mcp_max_fee_per_gram: u64,
 
+    /// Wallet gRPC Basic auth username. The password is read from the MINOTARI_WALLET_GRPC_PASSWORD environment
+    /// variable or from --wallet-grpc-password-file.
+    #[clap(long, env = "MINOTARI_WALLET_GRPC_USERNAME")]
+    pub wallet_grpc_username: Option<String>,
+
+    /// File holding the wallet gRPC Basic auth password (should be readable only by its owner)
+    #[clap(long, env = "MINOTARI_WALLET_GRPC_PASSWORD_FILE")]
+    pub wallet_grpc_password_file: Option<PathBuf>,
+
     // Wallet-specific flags for auto-launch (prefixed to avoid conflicts)
-    /// Wallet: Password for the console wallet
-    #[clap(long, env = "MINOTARI_MCP_WALLET_PASSWORD", hide_env_values = true)]
+    /// Deprecated: supply the password via MINOTARI_MCP_WALLET_PASSWORD or --wallet-password-file instead
+    #[clap(long, hide = true)]
     pub wallet_password: Option<SafePassword>,
+
+    /// Wallet: File holding the password for the console wallet (should be readable only by its owner).
+    /// The password can also be read from the MINOTARI_MCP_WALLET_PASSWORD environment variable.
+    #[clap(long, env = "MINOTARI_MCP_WALLET_PASSWORD_FILE")]
+    pub wallet_password_file: Option<PathBuf>,
 
     /// Wallet: Force wallet recovery
     #[clap(long, env = "MINOTARI_MCP_WALLET_RECOVERY")]
@@ -182,6 +196,10 @@ impl Cli {
             return Err("MCP rate limit must be greater than 0".into());
         }
 
+        if self.wallet_password.is_some() {
+            log::warn!("--wallet-password is deprecated; use MINOTARI_MCP_WALLET_PASSWORD or --wallet-password-file");
+        }
+
         if self.mcp_control_enabled {
             log::warn!("WALLET MCP control operations are ENABLED - this allows AI agents to spend funds");
             log::warn!("Only enable control operations in fully trusted environments");
@@ -216,11 +234,7 @@ impl Cli {
             args.push(log_config.to_string_lossy().to_string());
         }
 
-        // Add wallet-specific flags
-        if let Some(ref password) = self.wallet_password {
-            args.push("--password".to_string());
-            args.push(String::from_utf8_lossy(password.reveal()).to_string());
-        }
+        // Add wallet-specific flags (passwords must be passed via MINOTARI_WALLET_PASSWORD env, not argv)
         if self.wallet_recovery {
             args.push("--recovery".to_string());
         }
@@ -280,25 +294,6 @@ impl CliConfigExtractor for Cli {
         let config = self.extract_launch_config();
         let mut builder = WalletArgumentBuilder::wallet_args_only(config);
 
-        // Add wallet-specific flags based on CLI arguments
-        if self.wallet_grpc_enabled {
-            builder = builder.enable_grpc();
-        }
-
-        if let Some(ref alt_addr) = self.wallet_alt_grpc_address {
-            builder = builder.with_grpc_address(alt_addr.clone());
-        }
-
-        if self.wallet_non_interactive {
-            builder = builder.non_interactive();
-        }
-
-        if let Some(ref password) = self.wallet_password {
-            // Convert SafePassword to String (be careful with this in production)
-            let password_str = String::from_utf8_lossy(password.reveal()).to_string();
-            builder = builder.with_password(password_str);
-        }
-
         if self.wallet_recovery {
             builder = builder.force_recovery();
         }
@@ -308,5 +303,84 @@ impl CliConfigExtractor for Cli {
         }
 
         builder.build()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, sync::Once};
+
+    use clap::CommandFactory;
+    use log::{Level, LevelFilter, Log, Metadata, Record};
+
+    use super::*;
+    use crate::config::WalletMcpConfig;
+
+    struct ThreadLocalLogger;
+
+    thread_local! {
+        static CAPTURED_LOGS: RefCell<Vec<(Level, String)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    impl Log for ThreadLocalLogger {
+        fn enabled(&self, _metadata: &Metadata) -> bool {
+            true
+        }
+
+        fn log(&self, record: &Record) {
+            CAPTURED_LOGS.with(|logs| {
+                logs.borrow_mut().push((record.level(), record.args().to_string()));
+            });
+        }
+
+        fn flush(&self) {}
+    }
+
+    static LOGGER_INIT: Once = Once::new();
+    static LOGGER: ThreadLocalLogger = ThreadLocalLogger;
+
+    fn with_captured_logs<F, R>(f: F) -> (R, Vec<(Level, String)>)
+    where F: FnOnce() -> R {
+        LOGGER_INIT.call_once(|| {
+            let _unused = log::set_logger(&LOGGER);
+            log::set_max_level(LevelFilter::Warn);
+        });
+        CAPTURED_LOGS.with(|logs| logs.borrow_mut().clear());
+        let result = f();
+        let captured = CAPTURED_LOGS.with(|logs| logs.borrow().clone());
+        (result, captured)
+    }
+
+    #[test]
+    fn secrets_cannot_be_passed_on_the_command_line() {
+        assert!(Cli::try_parse_from(["minotari_mcp_wallet", "--wallet-grpc-password", "secret"]).is_err());
+
+        let mut cmd = Cli::command();
+        let help = cmd.render_long_help().to_string();
+        let help_without_file = help.replace("--wallet-password-file", "");
+        assert!(!help_without_file.contains("--wallet-password"), "{help}");
+
+        let cli = Cli::try_parse_from(["minotari_mcp_wallet", "--wallet-password", "secret"]).unwrap();
+        let (res, logs) = with_captured_logs(|| WalletMcpConfig::load_with_env(&cli, |_| None));
+        let cfg = res.unwrap();
+        let pw = cfg.wallet_grpc.wallet_password.unwrap();
+        assert_eq!(pw.reveal().as_slice(), b"secret");
+        let warn_logs: Vec<&String> = logs
+            .iter()
+            .filter_map(|(lvl, msg)| (*lvl == Level::Warn).then_some(msg))
+            .collect();
+        assert_eq!(warn_logs.len(), 1, "expected one warn log, got: {warn_logs:?}");
+        let warn_msg = warn_logs.first().unwrap();
+        assert!(warn_msg.contains("--wallet-password"), "{warn_msg}");
+        assert!(warn_msg.contains("MINOTARI_MCP_WALLET_PASSWORD"), "{warn_msg}");
+        assert!(warn_msg.contains("--wallet-password-file"), "{warn_msg}");
+        assert!(!warn_msg.contains("secret"), "{warn_msg}");
+    }
+
+    #[test]
+    fn require_confirmation_is_visible_in_help() {
+        let mut cmd = Cli::command();
+        let help = cmd.render_long_help().to_string();
+        assert!(help.contains("--require-confirmation"), "{help}");
     }
 }
