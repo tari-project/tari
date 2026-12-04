@@ -114,6 +114,8 @@ impl HeaderSyncState {
             Err(e) => return StateEvent::FatalError(format!("{e}")),
         }
 
+        shared.set_state_info(StateInfo::HeaderSync(None));
+
         let mut chain_changes = std::mem::take(&mut shared.header_sync_chain_changes);
         let mut synchronizer = HeaderSynchronizer::new(
             shared.config.blockchain_sync_config.clone(),
@@ -169,6 +171,7 @@ impl HeaderSyncState {
         let result = synchronizer.synchronize().await;
         drop(synchronizer);
         shared.header_sync_chain_changes = chain_changes;
+        shared.info = shared.status_event_sender.borrow().state_info.clone();
         match result {
             Ok((sync_peer, sync_result)) => {
                 info!(
@@ -188,12 +191,7 @@ impl HeaderSyncState {
                 StateEvent::HeadersSynchronized(sync_peer, sync_result)
             },
             Err(err) => {
-                let _ignore = shared.status_event_sender.send(StatusInfo {
-                    bootstrapped,
-                    state_info: StateInfo::SyncFailed("HeaderSyncFailed".to_string()),
-                    randomx_vm_cnt,
-                    randomx_vm_flags,
-                });
+                shared.set_state_info(StateInfo::SyncFailed("HeaderSyncFailed".to_string()));
                 match err {
                     BlockHeaderSyncError::ChainResetToGenesis { removed } => {
                         warn!(

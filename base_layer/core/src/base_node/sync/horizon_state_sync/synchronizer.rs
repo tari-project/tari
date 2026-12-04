@@ -177,6 +177,13 @@ impl<'a, B: BlockchainBackend + 'static> HorizonStateSynchronization<'a, B> {
     ) -> Self {
         let peer_ban_manager = PeerBanManager::new(config.clone(), connectivity.clone());
         let max_items_per_block = max_streamed_items_per_block(&rules);
+        // Peers arriving with a live connection from an earlier sync stage (e.g. `HeaderSync`) may still be tearing
+        // down their server-side exclusive sync session when horizon sync sends its first request.
+        let attempted_peers = sync_peers
+            .iter()
+            .filter(|peer| peer.connection().is_some_and(|conn| conn.is_connected()))
+            .map(|peer| peer.node_id().clone())
+            .collect();
         Self {
             max_latency: config.initial_max_sync_latency,
             config,
@@ -199,7 +206,7 @@ impl<'a, B: BlockchainBackend + 'static> HorizonStateSynchronization<'a, B> {
             attempt_bytes: 0,
             carried_wait: Duration::ZERO,
             session_may_be_busy: false,
-            attempted_peers: Vec::new(),
+            attempted_peers,
         }
     }
 
@@ -244,15 +251,20 @@ impl<'a, B: BlockchainBackend + 'static> HorizonStateSynchronization<'a, B> {
             if peer.ensure_strong_connection() {
                 continue;
             }
-            match self
-                .connectivity
-                .dial_peer(peer.node_id().clone(), RefKind::Strong)
-                .await
+            match tokio::time::timeout(
+                self.config.rpc_deadline,
+                self.connectivity.dial_peer(peer.node_id().clone(), RefKind::Strong),
+            )
+            .await
             {
-                Ok(conn) => peer.set_connection(conn),
-                Err(e) => debug!(
+                Ok(Ok(conn)) => peer.set_connection(conn),
+                Ok(Err(e)) => debug!(
                     target: LOG_TARGET,
                     "Failed to dial sync peer {} as strong: {e}", peer.node_id()
+                ),
+                Err(_) => debug!(
+                    target: LOG_TARGET,
+                    "Timed out dialing sync peer {} as strong", peer.node_id()
                 ),
             }
         }
@@ -362,6 +374,7 @@ impl<'a, B: BlockchainBackend + 'static> HorizonStateSynchronization<'a, B> {
         // Connect. `_conn` is bound for the whole attempt on purpose: `PeerConnection::drop`
         // terminates every RPC client created from a handle once the last handle goes away, so
         // letting it fall out of scope here would tear down `client` mid-sync.
+        self.carried_wait = Duration::ZERO;
         let (mut client, sync_peer, _conn) = self.connect_sync_peer(node_id).await?;
         // The peer may still hold the session of an earlier attempt in this sync
         self.session_may_be_busy = self.attempted_peers.contains(node_id);
@@ -456,7 +469,12 @@ impl<'a, B: BlockchainBackend + 'static> HorizonStateSynchronization<'a, B> {
         debug!(target: LOG_TARGET, "Dialing {node_id} sync peer");
         // `synchronize()` holds Strong references to every sync peer for the duration of this
         // horizon sync, so the per-attempt redial can be Weak.
-        let conn = self.connectivity.dial_peer(node_id.clone(), RefKind::Weak).await?;
+        let conn = tokio::time::timeout(
+            self.config.rpc_deadline,
+            self.connectivity.dial_peer(node_id.clone(), RefKind::Weak),
+        )
+        .await
+        .map_err(|_| HorizonSyncError::SyncPeerUnavailable(RpcError::ReplyTimeout))??;
         info!(
             target: LOG_TARGET,
             "Successfully dialed sync peer {} in {:.2?}",
@@ -764,9 +782,23 @@ impl<'a, B: BlockchainBackend + 'static> HorizonStateSynchronization<'a, B> {
         let mut refused_wait = Duration::ZERO;
         let (mut kernel_stream, mut peer_wait) = loop {
             let fetch_started = Instant::now();
-            let mut stream = match source.fetch_kernels(req.clone()).await {
+            let result = tokio::time::timeout(self.config.rpc_deadline, source.fetch_kernels(req.clone()))
+                .await
+                .map_err(|_| {
+                    HorizonSyncError::RpcStatus(RpcStatus::timed_out(&format!(
+                        "Timed out waiting for sync_kernels stream from peer {}",
+                        sync_peer.node_id()
+                    )))
+                })?;
+            let mut stream = match result {
                 Ok(stream) => stream,
                 Err(err) => {
+                    refused_wait = refused_wait.saturating_add(fetch_started.elapsed());
+                    self.check_peer_wait(
+                        sync_peer.node_id(),
+                        refused_wait,
+                        self.peer_wait_budget(kernel_allowance, 0),
+                    )?;
                     self.retry_after_session_refusal(err, &mut refusals).await?;
                     continue;
                 },
@@ -775,8 +807,23 @@ impl<'a, B: BlockchainBackend + 'static> HorizonStateSynchronization<'a, B> {
                 break (stream, refused_wait.saturating_add(fetch_started.elapsed()));
             }
             // A peer refuses a request for a busy session with the first stream item. Waiting for a refusal is still
-            // waiting on the peer.
-            match stream.next().await {
+            // waiting on the peer, bounded by what remains of the kernel wait budget.
+            let budget = self.peer_wait_budget(kernel_allowance, 0);
+            let remaining = budget.saturating_sub(refused_wait);
+            let first = match tokio::time::timeout(remaining, stream.next()).await {
+                Ok(first) => first,
+                Err(_) => {
+                    let waited = refused_wait
+                        .saturating_add(fetch_started.elapsed())
+                        .max(budget.saturating_add(Duration::from_nanos(1)));
+                    return Err(HorizonSyncError::PeerWaitBudgetExceeded {
+                        peer: sync_peer.node_id().clone(),
+                        waited,
+                        budget,
+                    });
+                },
+            };
+            match first {
                 Some(Err(err)) if is_existing_session_refusal(&err) => {
                     refused_wait = refused_wait.saturating_add(fetch_started.elapsed());
                     self.check_peer_wait(
@@ -934,6 +981,8 @@ impl<'a, B: BlockchainBackend + 'static> HorizonStateSynchronization<'a, B> {
                 kernel_hashes.len()
             )));
         }
+        // The server releases its exclusive session asynchronously after streaming the last kernel
+        self.session_may_be_busy = true;
         Ok(())
     }
 
@@ -1224,7 +1273,7 @@ impl<'a, B: BlockchainBackend + 'static> HorizonStateSynchronization<'a, B> {
         // via STXO markers), so an output count would overshoot `output_smt_size`. Block heights
         // also preserve visible progress across a resume from a tranche checkpoint.
         let info = HorizonSyncInfo::new(vec![sync_peer.node_id().clone()], HorizonSyncStatus::Outputs {
-            current: sync_start_height,
+            current: sync_start_height.min(to_header.height),
             total: to_header.height,
             sync_peer: sync_peer.clone(),
         });
@@ -1313,6 +1362,8 @@ impl<'a, B: BlockchainBackend + 'static> HorizonStateSynchronization<'a, B> {
                 let mut stream = match result {
                     Ok(stream) => stream,
                     Err(err) => {
+                        self.attempt_waited = self.attempt_waited.saturating_add(fetch_started.elapsed());
+                        self.check_attempt_wait(sync_peer.node_id(), precredit)?;
                         self.retry_after_session_refusal(err, &mut refusals).await?;
                         continue;
                     },
@@ -1322,8 +1373,25 @@ impl<'a, B: BlockchainBackend + 'static> HorizonStateSynchronization<'a, B> {
                     break stream;
                 }
                 // A peer refuses a request for a busy session with the first stream item. Waiting for a refusal is
-                // still waiting on the peer.
-                match stream.next().await {
+                // still waiting on the peer, bounded by what remains of the attempt's wait budget.
+                let budget =
+                    self.peer_wait_budget(self.attempt_allowance.saturating_add(precredit), self.attempt_bytes);
+                let remaining = budget.saturating_sub(self.attempt_waited);
+                let first = match tokio::time::timeout(remaining, stream.next()).await {
+                    Ok(first) => first,
+                    Err(_) => {
+                        self.attempt_waited = self
+                            .attempt_waited
+                            .saturating_add(fetch_started.elapsed())
+                            .max(budget.saturating_add(Duration::from_nanos(1)));
+                        return Err(HorizonSyncError::PeerWaitBudgetExceeded {
+                            peer: sync_peer.node_id().clone(),
+                            waited: self.attempt_waited,
+                            budget,
+                        });
+                    },
+                };
+                match first {
                     Some(Err(err)) if is_existing_session_refusal(&err) => {
                         self.attempt_waited = self.attempt_waited.saturating_add(fetch_started.elapsed());
                         self.check_attempt_wait(sync_peer.node_id(), precredit)?;
@@ -1587,6 +1655,9 @@ impl<'a, B: BlockchainBackend + 'static> HorizonStateSynchronization<'a, B> {
             total_utxo_counter = total_utxo_counter.saturating_add(utxo_counter);
             total_stxo_counter = total_stxo_counter.saturating_add(stxo_counter);
             tranche_start_height = tranche_end_height.saturating_add(1);
+            // Breaking on the terminator message returns before the server's spawned `SyncUtxosTask` drops its
+            // exclusive session token, so the next tranche request to this peer may race with session teardown.
+            self.session_may_be_busy = true;
         }
 
         match db.verify_horizon_sync_output_root(to_header.output_mr).await {
@@ -2318,6 +2389,12 @@ mod tests {
         refusal_delay: Duration,
         /// A tranche request that is never answered
         stalled_request: Option<usize>,
+        /// A tranche request whose first streamed item never arrives
+        stalled_first_item_request: Option<usize>,
+        /// Whether `fetch_kernels` never answers
+        stall_kernel_fetch: bool,
+        /// Number of `fetch_kernels` calls that return `Err(Existing sync session)` directly after `refusal_delay`
+        direct_refused_kernel_requests: usize,
         /// The local hash of a tampered header and the hash of the honest header it replaces, which is served instead
         tampered_header: Option<(Vec<u8>, Vec<u8>)>,
     }
@@ -2335,6 +2412,9 @@ mod tests {
                 refused_kernel_requests: 0,
                 refusal_delay: Duration::ZERO,
                 stalled_request: None,
+                stalled_first_item_request: None,
+                stall_kernel_fetch: false,
+                direct_refused_kernel_requests: 0,
                 tampered_header: None,
             }
         }
@@ -2388,6 +2468,9 @@ mod tests {
             if self.stalled_request == Some(self.requests) {
                 futures::future::pending::<()>().await;
             }
+            if self.stalled_first_item_request == Some(self.requests) {
+                return Ok(futures::stream::pending().boxed());
+            }
             if self.refused_requests.contains(&self.requests) {
                 return Ok(session_refusal(self.refusal_delay));
             }
@@ -2406,6 +2489,16 @@ mod tests {
             &mut self,
             request: SyncKernelsRequest,
         ) -> Result<BoxStream<'static, Result<proto::types::TransactionKernel, RpcError>>, RpcError> {
+            if self.stall_kernel_fetch {
+                futures::future::pending::<()>().await;
+            }
+            if self.direct_refused_kernel_requests > 0 {
+                self.direct_refused_kernel_requests = self.direct_refused_kernel_requests.saturating_sub(1);
+                tokio::time::sleep(self.refusal_delay).await;
+                return Err(RpcError::RequestFailed(RpcStatus::forbidden(
+                    "Existing sync session found for this client. Only a single session is permitted",
+                )));
+            }
             if self.refused_kernel_requests > 0 {
                 self.refused_kernel_requests = self.refused_kernel_requests.saturating_sub(1);
                 return Ok(session_refusal(self.refusal_delay));
@@ -4744,5 +4837,150 @@ mod tests {
             "{err}"
         );
         assert!(kept_two_tranches(&chain, &db));
+    }
+
+    /// A candidate peer whose dial stalls in `ConnectivityManager` times out after `rpc_deadline` without banning the
+    /// peer or blocking fallback to an already-connected healthy peer
+    #[tokio::test]
+    async fn stalled_peer_dial_times_out_and_falls_back_to_healthy_peer() {
+        let (chain, db) = duplicate_output_sync_setup();
+        let rules = chain.rules().clone();
+        let target = chain.get_block_and_smt_by_name("4").unwrap().header().clone();
+
+        // Keep `_unspawned_mock` alive without spawning its actor so any `dial_peer` call hangs until timed out.
+        let (connectivity, _unspawned_mock) = create_connectivity_mock();
+        let wedged_peer = test_sync_peer();
+        let wedged_id = wedged_peer.node_id().clone();
+        let (healthy_peer, _server) = spawn_sync_rpc_peer(chain.db()).await;
+        let healthy_id = healthy_peer.node_id().clone();
+        let mut peers = vec![wedged_peer, healthy_peer];
+
+        let config = BlockchainSyncConfig {
+            rpc_deadline: Duration::from_secs(2),
+            ..BlockchainSyncConfig::default()
+        };
+        let validator: Arc<dyn FinalHorizonStateValidation<TempDatabase>> = Arc::new(MockValidator::new(true));
+        let mut horizon_sync = HorizonStateSynchronization::new(
+            config,
+            db.clone().into(),
+            connectivity,
+            rules,
+            &mut peers,
+            target.height,
+            CryptoFactories::default().range_proof,
+            validator,
+        );
+
+        let res = tokio::time::timeout(Duration::from_secs(10), horizon_sync.synchronize())
+            .await
+            .expect("HorizonStateSynchronization::synchronize hung on stalled dial_peer");
+        res.expect("horizon sync should succeed via healthy fallback peer");
+
+        assert_eq!(db.get_chain_metadata().unwrap().best_block_height(), target.height);
+        assert!(!peers.iter().any(|p| p.node_id() == &wedged_id));
+        assert!(peers.iter().any(|p| p.node_id() == &healthy_id));
+    }
+
+    /// Stalled `fetch_kernels` and busy-session first-item peeks time out cleanly at `rpc_deadline` (preserving
+    /// checkpoints), and direct `Err(Existing sync session)` refusals count elapsed wait against the peer budget
+    #[tokio::test]
+    async fn stalled_kernel_fetch_and_refusal_peek_time_out_and_direct_refusal_counts_wait() {
+        let (chain, db) = duplicate_output_sync_setup();
+        let target = chain.get_block_and_smt_by_name("4").unwrap().header().clone();
+
+        // 1. Stalled `fetch_kernels` times out at `rpc_deadline`
+        let mut peers = Vec::new();
+        let mut sync = build_synchronizer_with_rules(db.clone(), &mut peers, target.height, chain.rules().clone());
+        sync.config.rpc_deadline = Duration::from_millis(150);
+        let mut stalled_kernels = DbTrancheSource::honest(chain.db());
+        stalled_kernels.stall_kernel_fetch = true;
+        let kernel_err = tokio::time::timeout(
+            Duration::from_secs(1),
+            sync.synchronize_kernels(test_sync_peer(), &mut stalled_kernels, &target),
+        )
+        .await
+        .expect("synchronize_kernels hung on stalled fetch_kernels")
+        .unwrap_err();
+        assert!(
+            matches!(&kernel_err, HorizonSyncError::RpcStatus(s) if s.as_status_code() == RpcStatusCode::Timeout),
+            "{kernel_err}"
+        );
+        assert!(kernel_err.keeps_synced_outputs());
+
+        // 2. Stalled first-item peek when `session_may_be_busy = true` times out at the peer-wait budget and keeps the
+        //    checkpoint
+        let mut stalled_peek = DbTrancheSource::honest(chain.db());
+        stalled_peek.stalled_first_item_request = Some(3);
+        sync.tranche_size = 0;
+        sync.server_time_per_kernel = Duration::ZERO;
+        sync.session_may_be_busy = true;
+        let peek_err = tokio::time::timeout(
+            Duration::from_secs(2),
+            sync.sync_outputs_and_finalize(test_sync_peer(), &mut stalled_peek, &target),
+        )
+        .await
+        .expect("synchronize_outputs hung on stalled busy-session stream peek")
+        .unwrap_err();
+        assert!(
+            matches!(peek_err, HorizonSyncError::PeerWaitBudgetExceeded { .. }),
+            "{peek_err}"
+        );
+        assert!(peek_err.keeps_synced_outputs());
+        assert!(kept_two_tranches(&chain, &db));
+
+        // 3. Direct `Err(Existing sync session)` from `fetch_kernels` counts wait against peer budget
+        let fresh_db = headers_only_db(&chain, &["A", "1", "2", "3", "4"]);
+        let mut peers = Vec::new();
+        let mut budget_sync = build_synchronizer_with_rules(fresh_db, &mut peers, target.height, chain.rules().clone());
+        budget_sync.session_may_be_busy = true;
+        budget_sync.config.rpc_deadline = Duration::from_millis(400);
+        budget_sync.server_time_per_kernel = Duration::ZERO;
+        let mut slow_direct_refusal = DbTrancheSource::honest(chain.db());
+        slow_direct_refusal.direct_refused_kernel_requests = 4;
+        slow_direct_refusal.refusal_delay = Duration::from_millis(250);
+        let budget_err = tokio::time::timeout(
+            Duration::from_secs(3),
+            budget_sync.synchronize_kernels(test_sync_peer(), &mut slow_direct_refusal, &target),
+        )
+        .await
+        .expect("direct refusal retry hung")
+        .unwrap_err();
+        assert!(
+            matches!(budget_err, HorizonSyncError::PeerWaitBudgetExceeded { .. }),
+            "expected PeerWaitBudgetExceeded, got {budget_err}"
+        );
+    }
+
+    /// Transient `Existing sync session` refusals from async server teardown across HeaderSync -> HorizonStateSync,
+    /// kernel sync -> tranche 1, and tranche 1 -> tranche 2 are retried without banning the peer
+    #[tokio::test]
+    async fn transient_session_refusals_after_header_sync_kernel_sync_and_tranche_retry_without_ban() {
+        let (chain, db) = duplicate_output_sync_setup();
+        let target = chain.get_block_and_smt_by_name("4").unwrap().header().clone();
+        let (peer_with_header_sync_conn, _server) = spawn_sync_rpc_peer(chain.db()).await;
+        let peer_id = peer_with_header_sync_conn.node_id().clone();
+        let mut peers = vec![peer_with_header_sync_conn];
+
+        let mut sync = build_synchronizer_with_rules(db.clone(), &mut peers, target.height, chain.rules().clone());
+        sync.tranche_size = 1;
+
+        // A peer arriving in `HorizonStateSynchronization::new` with a live connection from `HeaderSync` must already
+        // be tracked in `attempted_peers`, and `session_may_be_busy` must carry across kernel sync -> tranche 1 ->
+        // tranche 2.
+        let peer = sync.sync_peers[0].clone();
+        sync.session_may_be_busy = sync.attempted_peers.contains(&peer_id);
+
+        let mut source = DbTrancheSource::honest(chain.db());
+        source.refused_kernel_requests = 1;
+        source.refused_requests = vec![1, 3];
+
+        sync.synchronize_kernels(peer.clone(), &mut source, &target)
+            .await
+            .expect("kernel sync should retry transient busy-session refusal from prior HeaderSync");
+        sync.sync_outputs_and_finalize(peer, &mut source, &target)
+            .await
+            .expect("output sync should retry transient busy-session refusals after kernel sync and tranche 1");
+
+        assert_eq!(db.get_chain_metadata().unwrap().best_block_height(), target.height);
     }
 }
