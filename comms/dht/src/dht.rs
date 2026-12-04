@@ -2103,4 +2103,62 @@ mod test {
         assert!(banned_peers(&mock_state).await.is_empty());
         assert_eq!(spy.call_count(), 0);
     }
+
+    /// An encrypted envelope addressed to a 32-byte off-curve destination key is rejected on ingress rather than
+    /// cached and propagated across the DHT, without banning the relay and counting in the relay's forwarded series.
+    #[tokio::test]
+    async fn a_destination_key_that_is_not_a_point_is_dropped_without_forwarding_or_banning_relay() {
+        let attacker = make_node_identity();
+        let relay = make_node_identity();
+        let shutdown = Shutdown::new();
+
+        let (connectivity, mock) = create_connectivity_mock();
+        let mock_state = mock.spawn();
+        let (oms_requester, oms_mock) = create_outbound_service_mock();
+        let oms_mock_state = oms_mock.get_state();
+        task::spawn(oms_mock.run());
+        let dht = Dht::builder()
+            .with_config(DhtConfig {
+                flood_ban_max_msg_count: FLOOD_TEST_MAX_COUNT,
+                ..DhtConfig::default_local_test()
+            })
+            .with_outbound_sender(oms_requester.get_mpsc_sender())
+            .build(
+                make_node_identity(),
+                {
+                    let pm = build_peer_manager();
+                    pm.add_or_update_peer(relay.to_peer()).await.unwrap();
+                    pm
+                },
+                connectivity,
+                shutdown.to_signal(),
+            )
+            .await
+            .unwrap();
+        let spy = service_spy();
+        let mut service = dht.inbound_middleware_layer().layer(spy.to_service());
+
+        let not_a_point = CommsPublicKey::from_canonical_bytes(&[0xffu8; 32]).unwrap();
+        assert!(not_a_point.to_public_key().is_err());
+        let (_, ephemeral_pk) = CommsPublicKey::random_keypair(&mut rand::rng());
+        let envelope = signed_envelope(
+            &attacker,
+            DhtMessageType::None,
+            NodeDestination::PublicKey(Box::new(not_a_point)),
+            Some(ephemeral_pk),
+            vec![1u8; 64],
+        );
+
+        assert!(
+            service
+                .call(make_comms_inbound_message(&relay, envelope.to_encoded_bytes().into()))
+                .await
+                .is_err()
+        );
+
+        assert!(banned_peers(&mock_state).await.is_empty());
+        assert_eq!(oms_mock_state.call_count().await, 0);
+        assert_eq!(spy.call_count(), 0);
+        assert_eq!(series_counts(&dht, &relay).await, (0, 1));
+    }
 }
