@@ -564,9 +564,19 @@ where
                 );
             }
 
-            // Outputs not found anywhere are marked invalid
+            // Outputs not found anywhere are marked invalid, except in-preparation short-term encumbered outputs
+            // (whose transaction has not been confirmed or broadcast yet) and cancelled inbound outputs (which must
+            // keep `CancelledInbound` so they can still be distinguished and reinstated).
             let unmined_and_invalid: Vec<_> = unmined
                 .iter()
+                .filter(|uo| {
+                    !matches!(
+                        uo.status,
+                        OutputStatus::ShortTermEncumberedToBeReceived |
+                            OutputStatus::ShortTermEncumberedToBeSpent |
+                            OutputStatus::CancelledInbound
+                    )
+                })
                 .map(|uo| {
                     info!(
                         target: LOG_TARGET,
@@ -690,9 +700,7 @@ where
                     last_mined_output.commitment.to_hex(),
                     self.operation_id
                 );
-                self.db
-                    .set_outputs_to_unmined_and_invalid(vec![last_mined_output.hash])
-                    .for_protocol(self.operation_id)?;
+                self.reset_reorged_mined_output(&last_mined_output)?;
                 continue;
             };
             if i64::try_from(mined_height).is_err() {
@@ -703,9 +711,7 @@ where
                     mined_height,
                     self.operation_id
                 );
-                self.db
-                    .set_outputs_to_unmined_and_invalid(vec![last_mined_output.hash])
-                    .for_protocol(self.operation_id)?;
+                self.reset_reorged_mined_output(&last_mined_output)?;
                 continue;
             }
             let block_at_height = self
@@ -729,11 +735,28 @@ where
                 last_mined_output.commitment.to_hex(),
                 self.operation_id
             );
-            self.db
-                .set_outputs_to_unmined_and_invalid(vec![last_mined_output.hash])
-                .for_protocol(self.operation_id)?;
+            self.reset_reorged_mined_output(&last_mined_output)?;
         }
         Ok(last_mined_header)
+    }
+
+    /// Clear stale mined metadata on an output whose block was reorged out (or malformed), preserving any active
+    /// outbound spend reservation (`EncumberedToBeSpent` / `ShortTermEncumberedToBeSpent`) so
+    /// `update_unconfirmed_outputs` can refresh its canonical mined metadata or keep it reserved in the mempool
+    /// without unlocking it for a double spend.
+    fn reset_reorged_mined_output(&self, output: &DbWalletOutput) -> Result<(), OutputManagerProtocolError> {
+        if matches!(
+            output.status,
+            OutputStatus::EncumberedToBeSpent | OutputStatus::ShortTermEncumberedToBeSpent
+        ) {
+            self.db
+                .clear_mined_output_metadata(vec![output.hash])
+                .for_protocol(self.operation_id)
+        } else {
+            self.db
+                .set_outputs_to_unmined_and_invalid(vec![output.hash])
+                .for_protocol(self.operation_id)
+        }
     }
 
     async fn get_base_node_block_at_height(
@@ -1833,5 +1856,128 @@ mod test {
         assert_eq!(untouched_short_term.status, OutputStatus::ShortTermEncumberedToBeSpent);
         assert_eq!(untouched_short_term.mined_height, Some(5));
         assert_eq!(untouched_short_term.mined_in_block, Some(stale_fork5));
+    }
+
+    #[tokio::test]
+    async fn txo_validation_preserves_outbound_reservations_short_term_change_and_cancelled_inbound() {
+        let harness = TestHarness::new().await;
+        let block5 = FixedHash::from([0x05; 32]);
+        let stale_tip20 = FixedHash::from([0xF2; 32]);
+        let canonical_tip20 = FixedHash::from([0x20; 32]);
+        let spend_block21 = FixedHash::from([0x21; 32]);
+        harness.client.insert_canonical_block(5, block5);
+        harness.client.set_tip(20, canonical_tip20);
+        harness.set_last_scanned_height(21, spend_block21);
+
+        // 1. Unmined outbound reservations (e.g. chained spend whose parent just mined, or cancel-then-spend where
+        //    `cancel_transaction_outputs` cleared `mined_height`): must acquire mined metadata without unlocking
+        //    `EncumberedToBeSpent` / `ShortTermEncumberedToBeSpent`.
+        let chained_reserved = harness.insert_output(3_000, OutputStatus::EncumberedToBeSpent, None, None);
+        let short_term_reserved = harness.insert_output(3_500, OutputStatus::ShortTermEncumberedToBeSpent, None, None);
+        harness
+            .client
+            .set_mined_output(chained_reserved.hash, 5, block5, 1_700_000_500);
+        harness
+            .client
+            .set_mined_output(short_term_reserved.hash, 5, block5, 1_700_000_500);
+
+        // 2. Tip reorg on the highest-height mined output (`get_last_mined_output`) while it is reserved for an
+        //    outbound spend: one re-mined on the canonical fork, and one whose parent returned to the mempool.
+        let tip_reorg_remined =
+            harness.insert_output(4_000, OutputStatus::EncumberedToBeSpent, Some((20, stale_tip20)), None);
+        let tip_reorg_mempool =
+            harness.insert_output(4_500, OutputStatus::EncumberedToBeSpent, Some((20, stale_tip20)), None);
+        harness
+            .client
+            .set_mined_output(tip_reorg_remined.hash, 20, canonical_tip20, 1_700_002_000);
+
+        // 3. Unmined `ShortTermEncumberedToBeReceived` (in-preparation change before `confirm_encumbered_outputs`) and
+        //    `CancelledInbound` must not be clobbered to `Invalid` by `update_unconfirmed_outputs`.
+        let short_term_change = harness.insert_output(1_200, OutputStatus::ShortTermEncumberedToBeReceived, None, None);
+        let cancelled_inbound = harness.insert_output(1_500, OutputStatus::CancelledInbound, None, None);
+
+        {
+            let mut state = harness.client.state.lock().unwrap();
+            let mined_utxos: Vec<MinedUtxoInfo> =
+                [chained_reserved.hash, short_term_reserved.hash, tip_reorg_remined.hash]
+                    .iter()
+                    .filter_map(|h| state.mined_utxos.get(h).cloned())
+                    .collect();
+            state.mined_response_queue.push_back(GetUtxosMinedInfoResponse {
+                utxos: mined_utxos,
+                best_block_hash: canonical_tip20.to_vec(),
+                best_block_height: 20,
+                mempool_utxos: vec![tip_reorg_mempool.hash.to_vec()],
+            });
+        }
+
+        harness.make_task(40).execute().await.unwrap();
+
+        let refreshed_chained = harness.stored_output(&chained_reserved.commitment);
+        assert_eq!(refreshed_chained.status, OutputStatus::EncumberedToBeSpent);
+        assert_eq!(refreshed_chained.mined_height, Some(5));
+        assert_eq!(refreshed_chained.mined_in_block, Some(block5));
+
+        let refreshed_short_term = harness.stored_output(&short_term_reserved.commitment);
+        assert_eq!(refreshed_short_term.status, OutputStatus::ShortTermEncumberedToBeSpent);
+        assert_eq!(refreshed_short_term.mined_height, Some(5));
+        assert_eq!(refreshed_short_term.mined_in_block, Some(block5));
+
+        let refreshed_remined = harness.stored_output(&tip_reorg_remined.commitment);
+        assert_eq!(refreshed_remined.status, OutputStatus::EncumberedToBeSpent);
+        assert_eq!(refreshed_remined.mined_height, Some(20));
+        assert_eq!(refreshed_remined.mined_in_block, Some(canonical_tip20));
+
+        let kept_mempool = harness.stored_output(&tip_reorg_mempool.commitment);
+        assert_eq!(kept_mempool.status, OutputStatus::EncumberedToBeSpent);
+        assert_eq!(kept_mempool.mined_height, None);
+
+        assert_eq!(
+            harness.stored_output(&short_term_change.commitment).status,
+            OutputStatus::ShortTermEncumberedToBeReceived
+        );
+        assert_eq!(
+            harness.stored_output(&cancelled_inbound.commitment).status,
+            OutputStatus::CancelledInbound
+        );
+
+        // Once the outbound transactions spending `chained_reserved` and `tip_reorg_remined` are mined at height 21,
+        // the next TXO validation run marks them `SpentMinedUnconfirmed` at tip 21, and `Spent` once confirmed (tip
+        // 24).
+        harness.client.insert_canonical_block(21, spend_block21);
+        harness.client.set_tip(21, spend_block21);
+        {
+            let mut state = harness.client.state.lock().unwrap();
+            state
+                .spent_utxos
+                .insert(chained_reserved.hash, (21, spend_block21.to_vec()));
+            state
+                .spent_utxos
+                .insert(tip_reorg_remined.hash, (21, spend_block21.to_vec()));
+        }
+
+        harness.make_task(41).execute().await.unwrap();
+        assert_eq!(
+            harness.stored_output(&chained_reserved.commitment).status,
+            OutputStatus::SpentMinedUnconfirmed
+        );
+        assert_eq!(
+            harness.stored_output(&tip_reorg_remined.commitment).status,
+            OutputStatus::SpentMinedUnconfirmed
+        );
+
+        let block24 = FixedHash::from([0x24; 32]);
+        harness.client.insert_canonical_block(24, block24);
+        harness.client.set_tip(24, block24);
+        harness.set_last_scanned_height(24, block24);
+        harness.make_task(42).execute().await.unwrap();
+        assert_eq!(
+            harness.stored_output(&chained_reserved.commitment).status,
+            OutputStatus::Spent
+        );
+        assert_eq!(
+            harness.stored_output(&tip_reorg_remined.commitment).status,
+            OutputStatus::Spent
+        );
     }
 }

@@ -93,6 +93,8 @@ pub trait OutputManagerBackend: Send + Sync + Clone {
     ) -> Result<(), OutputManagerStorageError>;
     /// Perform a batch update of the outputs' unmined and invalid state
     fn set_outputs_to_unmined_and_invalid(&self, hashes: Vec<FixedHash>) -> Result<(), OutputManagerStorageError>;
+    /// Clear mined and spent block metadata for the given outputs while keeping their current status intact.
+    fn clear_mined_output_metadata(&self, hashes: Vec<FixedHash>) -> Result<(), OutputManagerStorageError>;
     /// Fetch kernel signature (nonce, key) for a completed transaction by tx_id.
     /// Used to verify mempool presence of encumbered outputs' parent transactions.
     fn fetch_kernel_signature_for_tx(

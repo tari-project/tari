@@ -559,6 +559,10 @@ where T: OutputManagerBackend + 'static
         Ok(())
     }
 
+    pub fn clear_mined_output_metadata(&self, hashes: Vec<FixedHash>) -> Result<(), OutputManagerStorageError> {
+        self.db.clear_mined_output_metadata(hashes)
+    }
+
     pub fn fetch_kernel_signature_for_tx(
         &self,
         tx_id: TxId,

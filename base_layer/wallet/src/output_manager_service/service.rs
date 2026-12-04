@@ -103,7 +103,10 @@ use tari_transaction_key_manager::legacy_key_manager::{
     wallet_types::FeeType,
 };
 use tari_utilities::{ByteArray, hex::Hex};
-use tokio::{sync::Mutex, time::Instant};
+use tokio::{
+    sync::{Mutex, Semaphore},
+    time::Instant,
+};
 
 use crate::{
     base_node_service::handle::{BaseNodeEvent, BaseNodeServiceHandle},
@@ -173,6 +176,8 @@ pub struct OutputManagerService<TBackend, TWalletConnectivity, TKeyManagerInterf
     >,
     base_node_service: BaseNodeServiceHandle,
     validation_in_progress: Arc<Mutex<()>>,
+    /// Bounds queued `RevalidateTxos` requests to at most one while a prior validation holds `validation_in_progress`.
+    revalidation_pending: Arc<Semaphore>,
     /// Where the one-off commitment mask migration records completion. `None` skips the migration.
     migration_flag_store: Option<Arc<dyn MigrationFlagStore>>,
     /// Where the migration cancels transactions coupled to outputs with a wrong value. `None` leaves them untouched.
@@ -231,6 +236,7 @@ where
             request_stream: Some(request_stream),
             base_node_service,
             validation_in_progress: Arc::new(Mutex::new(())),
+            revalidation_pending: Arc::new(Semaphore::new(1)),
             migration_flag_store: None,
             invalid_output_tx_sink: None,
         })
@@ -784,9 +790,53 @@ where
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     fn validate_outputs(&mut self) -> Result<u64, OutputManagerError> {
+        self.spawn_validation_task(false)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn spawn_validation_task(&mut self, revalidate_all: bool) -> Result<u64, OutputManagerError> {
         let id = rand::rng().next_u64();
+        let revalidation_permit = if revalidate_all {
+            match self.revalidation_pending.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    if let Err(e) = self
+                        .resources
+                        .event_publisher
+                        .send(Arc::new(OutputManagerEvent::TxoValidationAlreadyBusy(id)))
+                    {
+                        debug!(
+                            target: LOG_TARGET,
+                            "Error sending event because there are no subscribers: {e:?}"
+                        );
+                    }
+                    debug!(
+                        target: LOG_TARGET,
+                        "Full TXO Revalidation (Id: {id}) requested while a previous revalidation is already pending, \
+                         ignored"
+                    );
+                    return Ok(id);
+                },
+            }
+        } else {
+            None
+        };
+
+        // When `validation_in_progress` is already free during a full revalidation, reset the DB synchronously under
+        // the acquired lock so any storage error is returned directly to the caller without a gap before execution.
+        let acquired_guard = if revalidate_all {
+            match self.validation_in_progress.clone().try_lock_owned() {
+                Ok(guard) => {
+                    self.resources.db.set_outputs_to_be_revalidated()?;
+                    Some(guard)
+                },
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
         let txo_validation = TxoValidationTask::new(
             id,
             self.resources.db.clone(),
@@ -799,24 +849,65 @@ where
         let mut shutdown = self.resources.shutdown_signal.clone();
         let event_publisher = self.resources.event_publisher.clone();
         let validation_in_progress = self.validation_in_progress.clone();
+        let db = self.resources.db.clone();
         let mut utxo_scanner_service_event_stream = self.resources.utxo_scanner_handle.get_event_receiver();
         let mut num_resets = 0usize;
         tokio::spawn(async move {
-            // Note: We do not want the validation task to be queued
-            let mut _lock = match validation_in_progress.try_lock() {
-                Ok(val) => val,
-                _ => {
-                    if let Err(e) = event_publisher.send(Arc::new(OutputManagerEvent::TxoValidationAlreadyBusy(id))) {
-                        debug!(
+            let _revalidation_permit = revalidation_permit;
+            let _lock = match acquired_guard {
+                Some(guard) => guard,
+                None if revalidate_all => {
+                    // Wait for the in-flight validation to finish before resetting output metadata for revalidation,
+                    // racing against shutdown so the task never holds the shutdown drain.
+                    let guard = tokio::select! {
+                        biased;
+                        _ = shutdown.wait() => {
+                            debug!(
+                                target: LOG_TARGET,
+                                "TXO Revalidation Protocol (Id: {id}) shutting down while waiting for active validation"
+                            );
+                            return;
+                        },
+                        guard = validation_in_progress.lock_owned() => guard,
+                    };
+                    if let Err(e) = db.set_outputs_to_be_revalidated() {
+                        warn!(
                             target: LOG_TARGET,
-                            "Error sending event because there are no subscribers: {e:?}"
+                            "Error resetting outputs for TXO Revalidation Protocol (Id: {id}): {e}"
                         );
+                        if let Err(send_err) =
+                            event_publisher.send(Arc::new(OutputManagerEvent::TxoValidationInternalFailure(id)))
+                        {
+                            debug!(
+                                target: LOG_TARGET,
+                                "Error sending event because there are no subscribers: {send_err:?}"
+                            );
+                        }
+                        return;
                     }
-                    debug!(
-                        target: LOG_TARGET,
-                        "UTXO Validation Protocol (Id: {id}) spawned while a previous protocol was busy, ignored"
-                    );
-                    return;
+                    guard
+                },
+                None => {
+                    // Note: We do not want periodic validation tasks to be queued
+                    match validation_in_progress.try_lock_owned() {
+                        Ok(guard) => guard,
+                        Err(_) => {
+                            if let Err(e) =
+                                event_publisher.send(Arc::new(OutputManagerEvent::TxoValidationAlreadyBusy(id)))
+                            {
+                                debug!(
+                                    target: LOG_TARGET,
+                                    "Error sending event because there are no subscribers: {e:?}"
+                                );
+                            }
+                            debug!(
+                                target: LOG_TARGET,
+                                "UTXO Validation Protocol (Id: {id}) spawned while a previous protocol was busy, \
+                                 ignored"
+                            );
+                            return;
+                        },
+                    }
                 },
             };
             'outer: loop {
@@ -959,8 +1050,7 @@ where
     }
 
     fn revalidate_outputs(&mut self) -> Result<u64, OutputManagerError> {
-        self.resources.db.set_outputs_to_be_revalidated()?;
-        self.validate_outputs()
+        self.spawn_validation_task(true)
     }
 
     /// Add a key manager recoverable output to the outputs table and mark it as `Unspent`.

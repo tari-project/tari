@@ -4226,3 +4226,201 @@ async fn test_scrape_wallet_batches_and_empty_wallet() {
     assert_ne!(chunked_batches[1].0, chunked_batches[2].0);
     assert_ne!(chunked_batches[0].0, chunked_batches[2].0);
 }
+
+#[tokio::test]
+async fn test_revalidate_all_outputs_preserves_reservations_and_cancelled_inbound() {
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let backend = OutputManagerSqliteDatabase::new(connection.clone());
+    let db = OutputManagerDatabase::new(backend.clone());
+    let mut oms = setup_output_manager_service(backend, true).await;
+    let key_manager = oms.key_manager_handle.clone();
+
+    let mut headers = HashMap::new();
+    for height in [1u64, 2] {
+        let mut header = tari_node_components::blocks::BlockHeader::new(1);
+        header.height = height;
+        headers.insert(height, header);
+    }
+    let block1 = Some(headers[&1].hash().to_vec());
+    let block2 = Some(headers[&2].hash().to_vec());
+    oms.base_node_mock.set_blocks(headers).await.unwrap();
+    let mined1 = Some((1i64, block1.clone()));
+
+    let add = |value, status, mined, spent| {
+        add_output_with_state(&connection, &db, &key_manager, value, false, status, mined, spent)
+    };
+    let unspent_ok = add(5_000, OutputStatus::Unspent, mined1.clone(), None);
+    let falsely_spent = add(6_000, OutputStatus::Spent, mined1.clone(), Some((2, block2.clone())));
+    let reserved_spend = add(7_000, OutputStatus::EncumberedToBeSpent, mined1, None);
+    let cancelled_inbound = add(8_000, OutputStatus::CancelledInbound, None, None);
+    {
+        let mut conn = connection.get_pooled_connection().unwrap();
+        diesel::update(outputs::table.filter(outputs::commitment.eq(reserved_spend.commitment.to_vec())))
+            .set(outputs::spent_in_tx_id.eq(Some(77i64)))
+            .execute(&mut conn)
+            .unwrap();
+        diesel::update(outputs::table.filter(outputs::commitment.eq(cancelled_inbound.commitment.to_vec())))
+            .set(outputs::received_in_tx_id.eq(Some(88i64)))
+            .execute(&mut conn)
+            .unwrap();
+    }
+
+    oms.base_node_mock
+        .set_mined_utxos(
+            [&unspent_ok, &falsely_spent, &reserved_spend]
+                .iter()
+                .map(|kmo| MinedUtxoInfo {
+                    utxo_hash: kmo.hash.to_vec(),
+                    mined_in_hash: block1.clone().unwrap(),
+                    mined_in_height: 1,
+                    mined_in_timestamp: 0,
+                })
+                .collect(),
+            100,
+        )
+        .await;
+
+    let mut events = oms.output_manager_handle.get_event_stream();
+    let revalidate_id = oms.output_manager_handle.revalidate_all_outputs().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let OutputManagerEvent::TxoValidationSuccess(done) = &*events.recv().await.unwrap() &&
+                *done == revalidate_id
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("Timed out waiting for revalidate_all_outputs");
+
+    assert_eq!(stored_status(&connection, &unspent_ok), OutputStatus::Unspent);
+    assert_eq!(stored_status(&connection, &falsely_spent), OutputStatus::Unspent);
+    assert_eq!(
+        stored_status(&connection, &reserved_spend),
+        OutputStatus::EncumberedToBeSpent
+    );
+    assert_eq!(
+        stored_status(&connection, &cancelled_inbound),
+        OutputStatus::CancelledInbound
+    );
+
+    let balance = oms.output_manager_handle.get_balance().await.unwrap();
+    assert_eq!(balance.available_balance, MicroMinotari::from(5_000 + 6_000));
+    assert_eq!(balance.pending_outgoing_balance, MicroMinotari::from(7_000));
+
+    oms.output_manager_handle
+        .reinstate_cancelled_inbound_transaction_outputs(TxId::from(88u64))
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_status(&connection, &cancelled_inbound),
+        OutputStatus::EncumberedToBeReceived
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_revalidate_all_outputs_queues_behind_active_validation_without_dropping() {
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let backend = OutputManagerSqliteDatabase::new(connection.clone());
+    let db = OutputManagerDatabase::new(backend.clone());
+    let mut oms = setup_output_manager_service(backend, true).await;
+    let key_manager = oms.key_manager_handle.clone();
+
+    let mut header1 = tari_node_components::blocks::BlockHeader::new(1);
+    header1.height = 1;
+    let block1 = Some(header1.hash().to_vec());
+    oms.base_node_mock
+        .set_blocks(HashMap::from([(1, header1)]))
+        .await
+        .unwrap();
+
+    let unspent_ok = add_output_with_state(
+        &connection,
+        &db,
+        &key_manager,
+        5_000,
+        false,
+        OutputStatus::Unspent,
+        Some((1, block1.clone())),
+        None,
+    );
+    let trigger_unconfirmed = add_output_with_state(
+        &connection,
+        &db,
+        &key_manager,
+        1_000,
+        false,
+        OutputStatus::UnspentMinedUnconfirmed,
+        None,
+        None,
+    );
+    oms.base_node_mock
+        .set_mined_utxos(
+            [&unspent_ok, &trigger_unconfirmed]
+                .iter()
+                .map(|kmo| MinedUtxoInfo {
+                    utxo_hash: kmo.hash.to_vec(),
+                    mined_in_hash: block1.clone().unwrap(),
+                    mined_in_height: 1,
+                    mined_in_timestamp: 0,
+                })
+                .collect(),
+            100,
+        )
+        .await;
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+    let release_rx = std::sync::Mutex::new(Some(release_rx));
+    oms.base_node_mock
+        .set_on_mined_info_query(Arc::new(move || {
+            let maybe_tx = entered_tx.lock().unwrap().take();
+            if let Some(tx) = maybe_tx {
+                let _ignore = tx.send(());
+                if let Some(rx) = release_rx.lock().unwrap().take() {
+                    let _ignore = rx.recv_timeout(Duration::from_secs(10));
+                }
+            }
+        }))
+        .await;
+
+    let mut events = oms.output_manager_handle.get_event_stream();
+    let first_id = oms.output_manager_handle.validate_txos().await.unwrap();
+    entered_rx.await.unwrap();
+
+    // Queue one revalidation while `first_id` holds `validation_in_progress`; a second concurrent revalidation
+    // request while one is already queued must report `TxoValidationAlreadyBusy` without corrupting state.
+    let revalidate_id = oms.output_manager_handle.revalidate_all_outputs().await.unwrap();
+    let duplicate_id = oms.output_manager_handle.revalidate_all_outputs().await.unwrap();
+    let _ignore = release_tx.send(());
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (mut saw_first, mut saw_revalidate, mut saw_duplicate_busy) = (false, false, false);
+        while !(saw_first && saw_revalidate && saw_duplicate_busy) {
+            match &*events.recv().await.unwrap() {
+                OutputManagerEvent::TxoValidationSuccess(done) if *done == first_id => saw_first = true,
+                OutputManagerEvent::TxoValidationSuccess(done) if *done == revalidate_id => saw_revalidate = true,
+                OutputManagerEvent::TxoValidationAlreadyBusy(done) if *done == duplicate_id => {
+                    saw_duplicate_busy = true;
+                },
+                OutputManagerEvent::TxoValidationAlreadyBusy(done) |
+                OutputManagerEvent::TxoValidationCommunicationFailure(done) |
+                OutputManagerEvent::TxoValidationInternalFailure(done)
+                    if *done == revalidate_id =>
+                {
+                    panic!("Expected revalidate_all_outputs ({revalidate_id}) to succeed");
+                },
+                _ => {},
+            }
+        }
+    })
+    .await
+    .expect("Timed out waiting for active validation and queued revalidation");
+
+    assert_eq!(stored_status(&connection, &unspent_ok), OutputStatus::Unspent);
+    assert_eq!(stored_status(&connection, &trigger_unconfirmed), OutputStatus::Unspent);
+    let balance = oms.output_manager_handle.get_balance().await.unwrap();
+    assert_eq!(balance.available_balance, MicroMinotari::from(6_000));
+}
