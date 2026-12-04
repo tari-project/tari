@@ -250,6 +250,34 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
 - **Where:** `base_layer/transaction_components` (`transaction_builder`, `multisig`), `base_layer/wallet`.
 - **Recorded:** 2026-11-25.
 
+### A-CLOCK-01: A base node's clock is within one future time limit of honest peers
+
+- **Assumption:** A base node measures the future time limit (FTL) for block timestamps from its own clock, and its
+  ban decisions for that check rely on the clock being no more than one FTL offset (540 s on mainnet) behind the
+  clocks of honest peers. Keeping the clock right is the operator's responsibility.
+- **What that means:** A block that is beyond the limit by at most one more FTL offset is put down to clock skew: it
+  is refused but not recorded as bad, a peer that relayed it once is not banned, and a sync peer that served its
+  header is banned for the short period only. A node whose clock is further behind than that refuses blocks the network
+  accepts, issues the long ban to the peers that send them, and falls out of sync until its clock is corrected.
+- **Not covered:** A peer must not be able to change a node's view of the time. A block that is refused and not
+  recorded as bad must not be resent without cost. A timestamp further ahead than the margin keeps the long ban.
+  Inside the margin the node remembers the refused hash until the timestamp is within the limit (at most one FTL
+  offset): in that time a copy from any peer is dropped before the proof of work check, reconciliation and
+  `add_block`. The memory is bounded (32 hashes, 64 senders each), and its bounds are part of this entry:
+  - Nothing is evicted. A hash is only forgotten once its timestamp is within the limit.
+  - While 32 hashes are held, a further block within the margin is not remembered. It is dropped after the
+    minimum-difficulty proof of work check, without being validated and without a ban, however often it is sent. Each
+    copy costs the node that check; a block below the minimum difficulty keeps the long ban. This includes a block
+    whose parent the node does not hold, which would otherwise have been kept as an orphan.
+  - Resends are only tracked for the first 64 senders of a hash. One of them that sends the hash a second time gets
+    the short ban. A later sender is not remembered and is never banned for resending; its copies are dropped before
+    the proof of work check like any other.
+
+  The check itself is not relaxed: a block beyond the limit on the local clock is never accepted.
+- **Where:** `base_layer/core` (`validation/header`, `base_node/comms_interface`, `base_node/sync/header_sync`),
+  `base_layer/transaction_components` (`ConsensusConstants::ftl`, `ftl_clock_skew_limit`).
+- **Recorded:** 2026-11-24, pull request #8383.
+
 ## Withdrawn entries
 
 None.
