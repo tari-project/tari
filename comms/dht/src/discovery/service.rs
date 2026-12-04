@@ -561,6 +561,7 @@ mod test {
     async fn initiate_peer_discovery_skips_closed_reply_channel() {
         let (outbound_requester, outbound_mock) = create_outbound_service_mock();
         let oms_mock_state = outbound_mock.get_state();
+        task::spawn(outbound_mock.run());
         let (_sender, receiver) = mpsc::channel(10);
         let (dht, _mock) = create_dht_actor_mock();
         let mut service = DhtDiscoveryService::new(
