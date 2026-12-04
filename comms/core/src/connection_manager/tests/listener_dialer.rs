@@ -981,3 +981,206 @@ async fn cancelled_identity_upgrade_aborts_promptly_without_cancelling_new_dial_
     timeout(Duration::from_secs(5), dialer_fut).await.unwrap().unwrap();
     stalled_task.abort();
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn outbound_dial_older_handshake_claim_does_not_downgrade_stored_peer_features() {
+    use chrono::Utc;
+    use tari_crypto::keys::SecretKey;
+
+    use crate::{
+        peer_manager::{IdentitySignature, NodeIdentity, PeerFlags, PeerIdentityClaim},
+        types::{CommsPublicKey, CommsSecretKey},
+    };
+
+    let (event_tx, _event_rx) = mpsc::channel(10);
+    let shutdown = Shutdown::new();
+
+    let now = Utc::now();
+    let older_ts = now.checked_sub_signed(chrono::TimeDelta::hours(1)).unwrap();
+
+    let remote_secret = CommsSecretKey::random(&mut rand::rng());
+    let remote_pk = CommsPublicKey::from_secret_key(&remote_secret);
+    let remote_node_id = NodeId::from_key(&remote_pk);
+
+    // Remote listener presents an older signed claim advertising COMMUNICATION_CLIENT on a stale address.
+    let stale_claimed_addr: Multiaddr = "/ip4/23.23.23.24/tcp/18189".parse().unwrap();
+    let stale_claimed_addrs = vec![stale_claimed_addr.clone()];
+    let older_sig = IdentitySignature::sign_new(
+        &remote_secret,
+        PeerFeatures::COMMUNICATION_CLIENT,
+        &stale_claimed_addrs,
+        older_ts,
+    );
+    let stale_remote_identity = std::sync::Arc::new(NodeIdentity::with_signature_unchecked(
+        remote_secret.clone(),
+        stale_claimed_addrs,
+        PeerFeatures::COMMUNICATION_CLIENT,
+        Some(older_sig),
+    ));
+
+    let listener = PeerListener::new(
+        Default::default(),
+        "/memory/0".parse().unwrap(),
+        MemoryTransport,
+        NoiseConfig::new(stale_remote_identity.clone()),
+        event_tx.clone(),
+        build_peer_manager(&stale_remote_identity.to_peer()).unwrap(),
+        stale_remote_identity,
+        shutdown.to_signal(),
+    );
+    let listen_addr = listener.listen().await.unwrap();
+
+    // Local PeerManager already holds a strictly newer signed claim for the same peer advertising COMMUNICATION_NODE.
+    let newer_addrs = vec![listen_addr.clone()];
+    let newer_claim = PeerIdentityClaim {
+        addresses: newer_addrs.clone(),
+        features: PeerFeatures::COMMUNICATION_NODE,
+        signature: IdentitySignature::sign_new(&remote_secret, PeerFeatures::COMMUNICATION_NODE, &newer_addrs, now),
+    };
+    let stored_peer = Peer::new(
+        remote_pk,
+        remote_node_id.clone(),
+        MultiaddressesWithStats::from_addresses_with_source(newer_addrs, &PeerAddressSource::FromDiscovery {
+            peer_identity_claim: newer_claim,
+        }),
+        PeerFlags::SEED,
+        PeerFeatures::COMMUNICATION_NODE,
+        vec![],
+        "tari/basenode/6.3.0".to_string(),
+    );
+
+    let local_identity = build_node_identity(PeerFeatures::COMMUNICATION_NODE);
+    let local_pm = build_peer_manager(&local_identity.to_peer()).unwrap();
+    local_pm.add_or_update_peer(stored_peer).await.unwrap();
+
+    let (request_tx, request_rx) = mpsc::channel(10);
+    let dialer = Dialer::new(
+        ConnectionManagerConfig::default(),
+        local_identity.clone(),
+        local_pm.clone(),
+        MemoryTransport,
+        NoiseConfig::new(local_identity),
+        ConstantBackoff::new(Duration::from_millis(10)),
+        request_rx,
+        event_tx.clone(),
+        shutdown.to_signal(),
+    );
+    let dialer_fut = tokio::spawn(dialer.run());
+
+    let peer_to_dial = local_pm.find_by_node_id(&remote_node_id).await.unwrap().unwrap();
+    let (reply_tx, reply_rx) = oneshot::channel();
+    request_tx
+        .send(DialerRequest::Dial(Box::new(peer_to_dial), Some(reply_tx)))
+        .await
+        .unwrap();
+
+    let conn = timeout(Duration::from_secs(5), reply_rx)
+        .await
+        .expect("outbound dial timed out")
+        .unwrap()
+        .expect("outbound dial failed");
+    assert_eq!(conn.peer_node_id(), &remote_node_id);
+
+    // Wait for `Dialer::handle_dial_result`'s write-back (`last_seen` becomes `Some` on the dialed address).
+    let mut persisted_after_dial = None;
+    for _ in 0..100 {
+        let candidate = local_pm.find_by_node_id(&remote_node_id).await.unwrap().unwrap();
+        if candidate.addresses.last_seen().is_some() {
+            persisted_after_dial = Some(candidate);
+            break;
+        }
+        time::sleep(Duration::from_millis(20)).await;
+    }
+    let persisted = persisted_after_dial.expect("dialer did not complete peer write-back");
+    assert_eq!(
+        persisted.features,
+        PeerFeatures::COMMUNICATION_NODE,
+        "older signed handshake claim must not downgrade stored COMMUNICATION_NODE features on write-back"
+    );
+    assert!(persisted.is_seed());
+    assert!(persisted.addresses.contains(&listen_addr));
+    assert!(!persisted.addresses.contains(&stale_claimed_addr));
+
+    // Conversely, when the remote peer presents a strictly newer signed claim, write-back updates `features`.
+    let newer_remote_secret = CommsSecretKey::random(&mut rand::rng());
+    let newer_remote_pk = CommsPublicKey::from_secret_key(&newer_remote_secret);
+    let newer_remote_node_id = NodeId::from_key(&newer_remote_pk);
+    let newer_handshake_addr: Multiaddr = "/ip4/23.23.23.25/tcp/18189".parse().unwrap();
+    let newer_handshake_addrs = vec![newer_handshake_addr.clone()];
+    let newer_handshake_sig = IdentitySignature::sign_new(
+        &newer_remote_secret,
+        PeerFeatures::COMMUNICATION_NODE,
+        &newer_handshake_addrs,
+        now,
+    );
+    let newer_remote_identity = std::sync::Arc::new(NodeIdentity::with_signature_unchecked(
+        newer_remote_secret.clone(),
+        newer_handshake_addrs,
+        PeerFeatures::COMMUNICATION_NODE,
+        Some(newer_handshake_sig),
+    ));
+    let newer_listener = PeerListener::new(
+        Default::default(),
+        "/memory/0".parse().unwrap(),
+        MemoryTransport,
+        NoiseConfig::new(newer_remote_identity.clone()),
+        event_tx,
+        build_peer_manager(&newer_remote_identity.to_peer()).unwrap(),
+        newer_remote_identity,
+        shutdown.to_signal(),
+    );
+    let newer_listen_addr = newer_listener.listen().await.unwrap();
+
+    let older_stored_addrs = vec![newer_listen_addr.clone()];
+    let older_stored_claim = PeerIdentityClaim {
+        addresses: older_stored_addrs.clone(),
+        features: PeerFeatures::COMMUNICATION_CLIENT,
+        signature: IdentitySignature::sign_new(
+            &newer_remote_secret,
+            PeerFeatures::COMMUNICATION_CLIENT,
+            &older_stored_addrs,
+            older_ts,
+        ),
+    };
+    let older_stored_peer = Peer::new(
+        newer_remote_pk,
+        newer_remote_node_id.clone(),
+        MultiaddressesWithStats::from_addresses_with_source(older_stored_addrs, &PeerAddressSource::FromDiscovery {
+            peer_identity_claim: older_stored_claim,
+        }),
+        PeerFlags::NONE,
+        PeerFeatures::COMMUNICATION_CLIENT,
+        vec![],
+        String::new(),
+    );
+    local_pm.add_or_update_peer(older_stored_peer).await.unwrap();
+
+    let older_peer_to_dial = local_pm.find_by_node_id(&newer_remote_node_id).await.unwrap().unwrap();
+    let (reply_tx2, reply_rx2) = oneshot::channel();
+    request_tx
+        .send(DialerRequest::Dial(Box::new(older_peer_to_dial), Some(reply_tx2)))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), reply_rx2)
+        .await
+        .expect("second outbound dial timed out")
+        .unwrap()
+        .expect("second outbound dial failed");
+
+    let mut upgraded_after_dial = None;
+    for _ in 0..100 {
+        let candidate = local_pm.find_by_node_id(&newer_remote_node_id).await.unwrap().unwrap();
+        if candidate.features == PeerFeatures::COMMUNICATION_NODE {
+            upgraded_after_dial = Some(candidate);
+            break;
+        }
+        time::sleep(Duration::from_millis(20)).await;
+    }
+    let upgraded = upgraded_after_dial.expect("newer signed handshake claim did not update stored features");
+    assert_eq!(upgraded.features, PeerFeatures::COMMUNICATION_NODE);
+    assert!(upgraded.addresses.contains(&newer_handshake_addr));
+
+    shutdown.trigger();
+    timeout(Duration::from_secs(5), dialer_fut).await.unwrap().unwrap();
+}

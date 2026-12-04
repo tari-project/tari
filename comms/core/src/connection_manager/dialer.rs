@@ -339,13 +339,19 @@ where
             Ok((conn, peer_identity)) => {
                 // try save the peer back to the peer manager
                 let peer = dial_state.peer_mut();
+                let claim_is_not_older = peer
+                    .addresses
+                    .newest_claim_updated_at()
+                    .is_none_or(|newest| peer_identity.claim.signature.updated_at() >= newest);
                 peer.update_addresses(
                     &peer_identity.permitted_addresses,
                     &PeerAddressSource::FromPeerConnection {
                         peer_identity_claim: peer_identity.claim.clone(),
                     },
                 );
-                peer.features = peer_identity.claim.features;
+                if claim_is_not_older {
+                    peer.features = peer_identity.claim.features;
+                }
                 peer.supported_protocols = peer_identity.metadata.supported_protocols;
                 peer.user_agent = peer_identity.metadata.user_agent;
 

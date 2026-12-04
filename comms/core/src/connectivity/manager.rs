@@ -550,25 +550,50 @@ impl ConnectivityManagerActor {
                         let Ok(dial_res) = inner_rx.await else {
                             return;
                         };
-                        let banned_in_flight = recent_bans
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .get(&dialed_node_id)
-                            .is_some_and(|ban| ban.is_active(&peer_manager, &dialed_node_id));
-                        match dial_res {
-                            Ok(conn) if banned_in_flight => {
-                                spawn_disconnect(conn, "ConnectivityManagerActor in-flight dial completed after ban");
-                                let _result = outer_tx.send(Err(ConnectionManagerError::PeerBanned));
-                            },
-                            Ok(conn) => {
-                                let _result = outer_tx.send(Ok(conn.clone_with(ref_kind)));
-                            },
-                            Err(ConnectionManagerError::DialCancelled) if banned_in_flight => {
-                                let _result = outer_tx.send(Err(ConnectionManagerError::PeerBanned));
-                            },
-                            Err(err) => {
-                                let _result = outer_tx.send(Err(err));
-                            },
+                        // Hold `recent_bans` across both the ban check and synchronous `outer_tx.send(Ok(..))` so a
+                        // concurrent `ban_peer` cannot insert a ban after the check and still allow `Ok(conn)` to be
+                        // handed out. If banned, extract `conn` and drop the guard before awaiting disconnect.
+                        let banned_delivery = {
+                            #[allow(clippy::significant_drop_tightening)]
+                            let recent_bans_guard = recent_bans.lock().unwrap_or_else(|e| e.into_inner());
+                            let banned_in_flight = recent_bans_guard
+                                .get(&dialed_node_id)
+                                .is_some_and(|ban| ban.is_active(&peer_manager, &dialed_node_id));
+                            let banned_delivery = match dial_res {
+                                Ok(conn) if banned_in_flight => Some((conn, outer_tx)),
+                                Ok(conn) => {
+                                    let _result = outer_tx.send(Ok(conn.clone_with(ref_kind)));
+                                    None
+                                },
+                                Err(ConnectionManagerError::DialCancelled) if banned_in_flight => {
+                                    let _result = outer_tx.send(Err(ConnectionManagerError::PeerBanned));
+                                    None
+                                },
+                                Err(err) => {
+                                    let _result = outer_tx.send(Err(err));
+                                    None
+                                },
+                            };
+                            drop(recent_bans_guard);
+                            banned_delivery
+                        };
+                        if let Some((mut conn, outer_tx)) = banned_delivery {
+                            if matches!(
+                                disconnect_with_timeout(
+                                    &mut conn,
+                                    Minimized::Yes,
+                                    None,
+                                    "ConnectivityManagerActor in-flight dial completed after ban",
+                                )
+                                .await,
+                                Err(PeerConnectionError::DisconnectTimeout)
+                            ) {
+                                spawn_disconnect(
+                                    conn,
+                                    "ConnectivityManagerActor in-flight dial completed after ban (retry)",
+                                );
+                            }
+                            let _result = outer_tx.send(Err(ConnectionManagerError::PeerBanned));
                         }
                     });
                     inner_tx
@@ -2614,6 +2639,116 @@ mod speculative_dial_circuit_breaker_tests {
             cm_rx.try_recv().is_err(),
             "unpersisted RecentBan must not forward DialPeer to ConnectionManager"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ban_racing_in_flight_dial_reply_is_linearizable_with_delivery() {
+        use std::sync::Barrier;
+
+        use crate::test_utils::mocks::create_dummy_peer_connection;
+
+        let this_peer = create_test_peer(false, PeerFeatures::COMMUNICATION_NODE);
+        let peer_manager = build_peer_manager(&this_peer).unwrap();
+        let target_peer = create_test_peer(false, PeerFeatures::COMMUNICATION_NODE);
+        let node_id = target_peer.node_id.clone();
+        peer_manager.add_or_update_peer(target_peer).await.unwrap();
+
+        let (mut actor, mut cm_rx, _shutdown) = setup(peer_manager.clone());
+
+        for round in 0..2_000usize {
+            let generation = peer_manager.ban_generation(&node_id);
+            {
+                let mut bans = actor.recent_bans.lock().unwrap();
+                bans.clear();
+                if round & 1 == 1 {
+                    // Pre-populate a lifted ban entry so `RecentBan::is_active` also exercises generation lookup.
+                    bans.insert(node_id.clone(), RecentBan {
+                        until: Instant::now().checked_add(Duration::from_secs(600)),
+                        generation: generation.wrapping_add(1_000_000),
+                    });
+                }
+            }
+
+            let (outer_tx, mut outer_rx) = oneshot::channel();
+            actor
+                .handle_dial_peer(node_id.clone(), RefKind::Strong, Some(outer_tx))
+                .await;
+            let cm_dial_reply_tx = match cm_rx.try_recv() {
+                Ok(ConnectionManagerRequest::DialPeer {
+                    node_id: dialed,
+                    reply_tx: Some(tx),
+                }) => {
+                    assert_eq!(dialed, node_id);
+                    tx
+                },
+                other => panic!("expected DialPeer request with reply_tx, got {other:?}"),
+            };
+
+            let (raced_conn, mut conn_requests) = create_dummy_peer_connection(node_id.clone());
+            // Respond immediately to any Disconnect request so cleanup never waits for PEER_DISCONNECT_TIMEOUT.
+            tokio::spawn(async move {
+                while let Some(req) = conn_requests.recv().await {
+                    if let crate::connection_manager::PeerConnectionRequest::Disconnect(_, reply_tx, ..) = req {
+                        let _result = reply_tx.send(Ok(()));
+                        break;
+                    }
+                }
+            });
+
+            let barrier = Arc::new(Barrier::new(2));
+            let barrier_ban = Arc::clone(&barrier);
+            let recent_bans = Arc::clone(&actor.recent_bans);
+            let ban_node_id = node_id.clone();
+            let spin_iters = round & 127;
+
+            let ban_handle = tokio::task::spawn_blocking(move || {
+                barrier_ban.wait();
+                for _ in 0..spin_iters {
+                    std::hint::spin_loop();
+                }
+                let pre_ban_delivery = {
+                    let mut guard = recent_bans.lock().unwrap();
+                    let observed = outer_rx.try_recv();
+                    guard.insert(ban_node_id, RecentBan {
+                        until: Instant::now().checked_add(Duration::from_secs(600)),
+                        generation,
+                    });
+                    observed
+                };
+                (pre_ban_delivery, outer_rx)
+            });
+
+            let send_handle = tokio::task::spawn_blocking(move || {
+                barrier.wait();
+                let _result = cm_dial_reply_tx.send(Ok(raced_conn));
+            });
+
+            send_handle.await.unwrap();
+            let (pre_ban_delivery, outer_rx) = ban_handle.await.unwrap();
+
+            match pre_ban_delivery {
+                Ok(pre_res) => {
+                    assert!(
+                        pre_res.is_ok(),
+                        "delivery completed prior to ban insertion must be Ok(conn), got {pre_res:?}"
+                    );
+                },
+                Err(oneshot::error::TryRecvError::Empty) => {
+                    let post_res = tokio::time::timeout(Duration::from_secs(5), outer_rx)
+                        .await
+                        .expect("dial reply timed out after ban")
+                        .expect("dial reply channel dropped");
+                    assert!(
+                        matches!(post_res, Err(ConnectionManagerError::PeerBanned)),
+                        "linearizability violation on round {round}: RecentBan was active before outer_tx sent, yet \
+                         caller received {post_res:?}"
+                    );
+                },
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    panic!("outer_tx closed unexpectedly without sending a result");
+                },
+            }
+        }
     }
 }
 
