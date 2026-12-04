@@ -251,11 +251,14 @@ impl OutputManagerSqliteDatabase {
                 .join(", "),
         );
 
-        query.push_str(
+        query.push_str(&format!(
             " ON CONFLICT (commitment) DO UPDATE SET mined_height = excluded.mined_height, mined_in_block = \
-             excluded.mined_in_block, status = excluded.status, mined_timestamp = excluded.mined_timestamp, \
-             marked_deleted_at_height = NULL, marked_deleted_in_block = NULL, last_validation_timestamp = NULL",
-        );
+             excluded.mined_in_block, status = CASE WHEN outputs.status IN ({}, {}) THEN outputs.status ELSE \
+             excluded.status END, mined_timestamp = excluded.mined_timestamp, marked_deleted_at_height = NULL, \
+             marked_deleted_in_block = NULL, last_validation_timestamp = NULL",
+            OutputStatus::EncumberedToBeSpent as i32,
+            OutputStatus::ShortTermEncumberedToBeSpent as i32,
+        ));
         if let Some(revivable) = revivable {
             query.push_str(&format!(" WHERE outputs.status != {}", OutputStatus::Invalid as i32));
             if !revivable.is_empty() {
@@ -312,54 +315,78 @@ impl OutputManagerSqliteDatabase {
             .collect::<Vec<_>>();
 
         if !confirmed_hashes.is_empty() {
-            // Unguarded, every listed output may be updated whatever its status
-            let may_update_invalid: Vec<Vec<u8>> = revivable.map_or_else(
-                || confirmed_hashes.iter().map(|h| h.to_vec()).collect(),
-                |r| r.iter().map(|h| h.to_vec()).collect(),
-            );
-            let updated = diesel::update(
-                outputs::table
-                    .filter(outputs::hash.eq_any(confirmed_hashes.iter().map(|hash| hash.to_vec())))
-                    .filter(
-                        outputs::status
-                            .ne(OutputStatus::Invalid as i32)
-                            .or(outputs::hash.eq_any(may_update_invalid)),
-                    ),
-            )
-            .set((
-                outputs::marked_deleted_at_height.eq::<Option<i64>>(None),
-                outputs::marked_deleted_in_block.eq::<Option<Vec<u8>>>(None),
-                outputs::status.eq(OutputStatus::Unspent as i32),
-            ))
-            .execute(&mut conn)?;
-            // Unguarded callers expect every listed output to exist; guarded ones may skip Invalid rows
+            // Unguarded, every listed output may be updated whatever its status; guarded updates preserve active
+            // outbound spend reservations and only overwrite Invalid rows listed in `revivable`.
+            let updated = if let Some(r) = revivable {
+                let may_update_invalid: Vec<Vec<u8>> = r.iter().map(|h| h.to_vec()).collect();
+                diesel::update(
+                    outputs::table
+                        .filter(outputs::hash.eq_any(confirmed_hashes.iter().map(|hash| hash.to_vec())))
+                        .filter(outputs::status.ne(OutputStatus::EncumberedToBeSpent as i32))
+                        .filter(outputs::status.ne(OutputStatus::ShortTermEncumberedToBeSpent as i32))
+                        .filter(
+                            outputs::status
+                                .ne(OutputStatus::Invalid as i32)
+                                .or(outputs::hash.eq_any(may_update_invalid)),
+                        ),
+                )
+                .set((
+                    outputs::marked_deleted_at_height.eq::<Option<i64>>(None),
+                    outputs::marked_deleted_in_block.eq::<Option<Vec<u8>>>(None),
+                    outputs::status.eq(OutputStatus::Unspent as i32),
+                ))
+                .execute(&mut conn)?
+            } else {
+                diesel::update(
+                    outputs::table.filter(outputs::hash.eq_any(confirmed_hashes.iter().map(|hash| hash.to_vec()))),
+                )
+                .set((
+                    outputs::marked_deleted_at_height.eq::<Option<i64>>(None),
+                    outputs::marked_deleted_in_block.eq::<Option<Vec<u8>>>(None),
+                    outputs::status.eq(OutputStatus::Unspent as i32),
+                ))
+                .execute(&mut conn)?
+            };
+            // Unguarded callers expect every listed output to exist; guarded ones may skip Invalid or reserved rows
             if revivable.is_none() && updated != confirmed_hashes.len() {
                 return Err(DieselError::NotFound.into());
             }
         }
 
         if !unconfirmed_hashes.is_empty() {
-            // Unguarded, every listed output may be updated whatever its status
-            let may_update_invalid: Vec<Vec<u8>> = revivable.map_or_else(
-                || unconfirmed_hashes.iter().map(|h| h.to_vec()).collect(),
-                |r| r.iter().map(|h| h.to_vec()).collect(),
-            );
-            let updated = diesel::update(
-                outputs::table
-                    .filter(outputs::hash.eq_any(unconfirmed_hashes.iter().map(|hash| hash.to_vec())))
-                    .filter(
-                        outputs::status
-                            .ne(OutputStatus::Invalid as i32)
-                            .or(outputs::hash.eq_any(may_update_invalid)),
-                    ),
-            )
-            .set((
-                outputs::marked_deleted_at_height.eq::<Option<i64>>(None),
-                outputs::marked_deleted_in_block.eq::<Option<Vec<u8>>>(None),
-                outputs::status.eq(OutputStatus::UnspentMinedUnconfirmed as i32),
-            ))
-            .execute(&mut conn)?;
-            // Unguarded callers expect every listed output to exist; guarded ones may skip Invalid rows
+            // Unguarded, every listed output may be updated whatever its status; guarded updates preserve active
+            // outbound spend reservations and only overwrite Invalid rows listed in `revivable`.
+            let updated = if let Some(r) = revivable {
+                let may_update_invalid: Vec<Vec<u8>> = r.iter().map(|h| h.to_vec()).collect();
+                diesel::update(
+                    outputs::table
+                        .filter(outputs::hash.eq_any(unconfirmed_hashes.iter().map(|hash| hash.to_vec())))
+                        .filter(outputs::status.ne(OutputStatus::EncumberedToBeSpent as i32))
+                        .filter(outputs::status.ne(OutputStatus::ShortTermEncumberedToBeSpent as i32))
+                        .filter(
+                            outputs::status
+                                .ne(OutputStatus::Invalid as i32)
+                                .or(outputs::hash.eq_any(may_update_invalid)),
+                        ),
+                )
+                .set((
+                    outputs::marked_deleted_at_height.eq::<Option<i64>>(None),
+                    outputs::marked_deleted_in_block.eq::<Option<Vec<u8>>>(None),
+                    outputs::status.eq(OutputStatus::UnspentMinedUnconfirmed as i32),
+                ))
+                .execute(&mut conn)?
+            } else {
+                diesel::update(
+                    outputs::table.filter(outputs::hash.eq_any(unconfirmed_hashes.iter().map(|hash| hash.to_vec()))),
+                )
+                .set((
+                    outputs::marked_deleted_at_height.eq::<Option<i64>>(None),
+                    outputs::marked_deleted_in_block.eq::<Option<Vec<u8>>>(None),
+                    outputs::status.eq(OutputStatus::UnspentMinedUnconfirmed as i32),
+                ))
+                .execute(&mut conn)?
+            };
+            // Unguarded callers expect every listed output to exist; guarded ones may skip Invalid or reserved rows
             if revivable.is_none() && updated != unconfirmed_hashes.len() {
                 return Err(DieselError::NotFound.into());
             }
@@ -655,10 +682,23 @@ impl OutputManagerBackend for OutputManagerSqliteDatabase {
             );
         }
 
-        outputs
+        // Skip, rather than fail on, rows that cannot be decoded: a corrupt row reset to unconfirmed (e.g. during a
+        // full revalidation) would otherwise abort the entire validation pass.
+        Ok(outputs
             .into_iter()
-            .map(|o| o.to_db_wallet_output(key_manager))
-            .collect::<Result<Vec<_>, _>>()
+            .filter_map(|o| {
+                let (id, commitment) = (o.id, o.commitment.to_hex());
+                o.to_db_wallet_output(key_manager)
+                    .inspect_err(|e| {
+                        error!(
+                            target: LOG_TARGET,
+                            "Skipping unconfirmed output id={id} commitment {commitment} that cannot be decoded ({})",
+                            error_kind(e)
+                        );
+                    })
+                    .ok()
+            })
+            .collect())
     }
 
     fn write<KM: LegacyTransactionKeyManagerInterface>(
@@ -798,6 +838,36 @@ impl OutputManagerBackend for OutputManagerSqliteDatabase {
         Ok(())
     }
 
+    fn clear_mined_output_metadata(&self, hashes: Vec<FixedHash>) -> Result<(), OutputManagerStorageError> {
+        let start = Instant::now();
+        let mut conn = self.database_connection.get_pooled_connection()?;
+        let acquire_lock = start.elapsed();
+
+        diesel::update(outputs::table.filter(outputs::hash.eq_any(hashes.iter().map(|hash| hash.to_vec()))))
+            .set((
+                outputs::mined_height.eq::<Option<i64>>(None),
+                outputs::mined_in_block.eq::<Option<Vec<u8>>>(None),
+                outputs::mined_timestamp.eq::<Option<NaiveDateTime>>(None),
+                outputs::marked_deleted_at_height.eq::<Option<i64>>(None),
+                outputs::marked_deleted_in_block.eq::<Option<Vec<u8>>>(None),
+            ))
+            .execute(&mut conn)
+            .num_rows_affected_or_not_found(hashes.len())?;
+
+        if start.elapsed().as_millis() > 0 {
+            trace!(
+                target: LOG_TARGET,
+                "sqlite profile - clear_mined_output_metadata: lock {} + db_op {} = {} ms ({} outputs)",
+                acquire_lock.as_millis(),
+                start.elapsed().saturating_sub(acquire_lock).as_millis(),
+                start.elapsed().as_millis(),
+                hashes.len()
+            );
+        }
+
+        Ok(())
+    }
+
     fn fetch_kernel_signature_for_tx(
         &self,
         tx_id: TxId,
@@ -878,7 +948,21 @@ impl OutputManagerBackend for OutputManagerSqliteDatabase {
         let start = Instant::now();
         let mut conn = self.database_connection.get_pooled_connection()?;
         let acquire_lock = start.elapsed();
-        let result = diesel::update(outputs::table)
+        let encumbered_statuses = [
+            OutputStatus::EncumberedToBeReceived as i32,
+            OutputStatus::EncumberedToBeSpent as i32,
+            OutputStatus::ShortTermEncumberedToBeReceived as i32,
+            OutputStatus::ShortTermEncumberedToBeSpent as i32,
+        ];
+        let result = conn.transaction::<_, DieselError, _>(|conn| {
+            // Reset settled/invalid outputs to `Invalid` with cleared chain metadata and validation timestamps so the
+            // upcoming TXO validation pass re-evaluates them against the current base node. Leave `CancelledInbound`
+            // untouched so cancelled inbound transactions remain explicitly cancelled unless reinstated.
+            let reset_settled = diesel::update(
+                outputs::table
+                    .filter(outputs::status.ne_all(encumbered_statuses))
+                    .filter(outputs::status.ne(OutputStatus::CancelledInbound as i32)),
+            )
             .set((
                 outputs::mined_height.eq::<Option<i64>>(None),
                 outputs::mined_in_block.eq::<Option<Vec<u8>>>(None),
@@ -886,8 +970,24 @@ impl OutputManagerBackend for OutputManagerSqliteDatabase {
                 outputs::mined_timestamp.eq::<Option<NaiveDateTime>>(None),
                 outputs::marked_deleted_at_height.eq::<Option<i64>>(None),
                 outputs::marked_deleted_in_block.eq::<Option<Vec<u8>>>(None),
+                outputs::last_validation_timestamp.eq::<Option<NaiveDateTime>>(None),
             ))
-            .execute(&mut conn)?;
+            .execute(conn)?;
+
+            // Clear only cached chain metadata on encumbered outputs while keeping their inbound/outbound reservation
+            // statuses intact.
+            let reset_encumbered = diesel::update(outputs::table.filter(outputs::status.eq_any(encumbered_statuses)))
+                .set((
+                    outputs::mined_height.eq::<Option<i64>>(None),
+                    outputs::mined_in_block.eq::<Option<Vec<u8>>>(None),
+                    outputs::mined_timestamp.eq::<Option<NaiveDateTime>>(None),
+                    outputs::marked_deleted_at_height.eq::<Option<i64>>(None),
+                    outputs::marked_deleted_in_block.eq::<Option<Vec<u8>>>(None),
+                ))
+                .execute(conn)?;
+
+            Ok(reset_settled.saturating_add(reset_encumbered))
+        })?;
 
         trace!(target: LOG_TARGET, "rows updated: {result:?}");
         if start.elapsed().as_millis() > 0 {
