@@ -244,48 +244,32 @@ pub enum TransactionStage {
 mod test {
     use tari_common::{
         DefaultConfigLoader,
-        configuration::{ConfigOverrideProvider, Network},
-        load_configuration,
+        config::{Config, Environment, Map},
     };
     use tari_common_types::grpc_authentication::GrpcAuthentication;
 
     use super::WalletConfig;
 
-    struct NoOverrides;
-    impl ConfigOverrideProvider for NoOverrides {
-        fn get_config_property_overrides(&self, _network: &Network) -> Vec<(String, String)> {
-            Vec::new()
-        }
-    }
-
-    struct EnvGuard(&'static [&'static str]);
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            for key in self.0 {
-                // SAFETY: Scoped test cleanup for process environment variables.
-                unsafe {
-                    std::env::remove_var(key);
-                }
-            }
-        }
-    }
-
     #[test]
     fn env_vars_populate_wallet_grpc_basic_authentication() {
-        const USER_ENV: &str = "TARI_WALLET__GRPC_AUTHENTICATION__USERNAME";
-        const PASS_ENV: &str = "TARI_WALLET__GRPC_AUTHENTICATION__PASSWORD";
-        let _guard = EnvGuard(&[USER_ENV, PASS_ENV]);
-
-        // SAFETY: Test-scoped environment variables for WalletConfig loading.
-        unsafe {
-            std::env::set_var(USER_ENV, "mcp_wallet");
-            std::env::set_var(PASS_ENV, "per_run_secret_token");
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let config_path = dir.path().join("config.toml");
-        let network = Network::get_current_or_user_setting_or_default();
-        let cfg = load_configuration(&config_path, true, true, &NoOverrides, Some(network)).unwrap();
+        let mut env = Map::new();
+        env.insert(
+            "TARI_WALLET__GRPC_AUTHENTICATION__USERNAME".to_string(),
+            "mcp_wallet".to_string(),
+        );
+        env.insert(
+            "TARI_WALLET__GRPC_AUTHENTICATION__PASSWORD".to_string(),
+            "per_run_secret_token".to_string(),
+        );
+        let cfg = Config::builder()
+            .add_source(
+                Environment::with_prefix("TARI")
+                    .prefix_separator("_")
+                    .separator("__")
+                    .source(Some(env)),
+            )
+            .build()
+            .unwrap();
         let wallet_cfg = WalletConfig::load_from(&cfg).unwrap();
 
         match wallet_cfg.grpc_authentication {

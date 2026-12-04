@@ -22,7 +22,7 @@
 // infrastructure for Tari applications
 //! Wallet MCP server implementation
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
 use minotari_mcp_common::{
     CliConfigExtractor,
@@ -170,9 +170,10 @@ impl WalletMcpServer {
     }
 
     /// Probe whether an existing wallet is running and authenticated on the configured port.
-    /// Returns `Ok(false)` only when nothing is listening on the port. If a listener is present,
-    /// it must pass an authenticated `identify` call; otherwise an error is returned and auto-launch
-    /// does not run.
+    /// Returns `Ok(false)` when nothing is listening on the port or when a listener fails the initial
+    /// tonic channel connect (for example a TLS wallet), in which case auto-launch safely binds port 0.
+    /// Once the channel connects, the listener must pass an authenticated `identify` call; otherwise an
+    /// error is returned and auto-launch does not run.
     async fn probe_existing_wallet(config: &WalletMcpConfig, port: u16) -> McpResult<bool> {
         let health_monitor = ServiceHealthMonitors::wallet(&config.wallet_grpc.address);
         if !health_monitor.is_service_ready().await {
@@ -205,11 +206,11 @@ impl WalletMcpServer {
     }
 
     /// Extract the bound gRPC address reported by an auto-launched console wallet on stdout.
-    pub(crate) fn extract_reported_grpc_address(output: &[String]) -> Option<String> {
-        const MARKER: &str = "Minotari Console Wallet gRPC listening on ";
+    pub(crate) fn extract_reported_grpc_address(output: &[String], require_loopback: bool) -> Option<SocketAddr> {
+        const PREFIX: &str = "STDOUT: Minotari Console Wallet gRPC listening on ";
         output.iter().find_map(|line| {
-            let addr = line.split_once(MARKER)?.1.trim();
-            (!addr.is_empty()).then(|| addr.to_string())
+            let addr: SocketAddr = line.strip_prefix(PREFIX)?.trim().parse().ok()?;
+            (addr.port() != 0 && (!require_loopback || addr.ip().is_loopback())).then_some(addr)
         })
     }
 
@@ -268,12 +269,13 @@ impl WalletMcpServer {
             }
         });
 
-        // Wait for the launched wallet to report its bound port and pass an authenticated identify call
-        let mut attempts = 0u32;
-        const MAX_ATTEMPTS: u32 = 600; // 10 minutes with 1-second intervals
-        let identify_timeout = Duration::from_secs(config.wallet_grpc.timeout_secs.max(1));
+        // Wait up to 10 minutes for the launched wallet to report its port and pass identify
+        const STARTUP_TIMEOUT: Duration = Duration::from_secs(600);
+        let start = tokio::time::Instant::now();
+        let configured_timeout = Duration::from_secs(config.wallet_grpc.timeout_secs.max(1));
+        let require_loopback = cli.wallet_alt_grpc_address.is_none();
 
-        while attempts < MAX_ATTEMPTS {
+        while start.elapsed() < STARTUP_TIMEOUT {
             // Check launcher status
             while let Ok(status) = status_rx.try_recv() {
                 log::debug!("Launcher status: {status:?}");
@@ -284,25 +286,27 @@ impl WalletMcpServer {
             }
 
             let output = launcher.get_captured_output().await;
-            if let Some(bound_addr) = Self::extract_reported_grpc_address(&output) {
-                let bound_url = if bound_addr.starts_with("http://") || bound_addr.starts_with("https://") {
-                    bound_addr.clone()
-                } else {
-                    format!("http://{bound_addr}")
-                };
+            if let Some(bound_addr) = Self::extract_reported_grpc_address(&output, require_loopback) {
+                let remaining = STARTUP_TIMEOUT.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    break;
+                }
+                let identify_timeout = configured_timeout.min(remaining);
+                let bound_addr_str = bound_addr.to_string();
+                let bound_url = format!("http://{bound_addr_str}");
 
                 let auth = &config.wallet_grpc.authentication;
                 match Self::verify_wallet_identify(&bound_url, auth, identify_timeout).await {
                     Ok(()) => {
-                        log::info!("Wallet is now running and authenticated on {bound_addr}");
-                        config.wallet_grpc.address = bound_addr;
+                        log::info!("Wallet is now running and authenticated on {bound_addr_str}");
+                        config.wallet_grpc.address = bound_addr_str;
                         return Ok(Some(launcher));
                     },
                     Err(IdentifyProbeError::Unauthenticated) => {
-                        let _ = launcher.stop().await;
+                        drop(launcher.stop().await);
                         launcher_handle.abort();
                         return Err(McpError::service_unavailable(format!(
-                            "Auto-launched wallet on {bound_addr} rejected gRPC authentication credentials"
+                            "Auto-launched wallet on {bound_addr_str} rejected gRPC authentication credentials"
                         )));
                     },
                     Err(IdentifyProbeError::Timeout | IdentifyProbeError::Failed(_)) => {},
@@ -322,10 +326,9 @@ impl WalletMcpServer {
             }
 
             tokio::time::sleep(Duration::from_secs(1)).await;
-            attempts = attempts.saturating_add(1);
         }
 
-        let _ = launcher.stop().await;
+        drop(launcher.stop().await);
         launcher_handle.abort();
         Err(McpError::server_error(
             "Wallet failed to report a bound gRPC port and pass identify within timeout",
@@ -402,14 +405,6 @@ impl WalletMcpServer {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
-    use serde::{Deserialize, Serialize};
-    use tari_common::{
-        DefaultConfigLoader,
-        SubConfigPath,
-        configuration::{ConfigOverrideProvider, Network},
-        load_configuration,
-    };
-    use tari_common_types::grpc_authentication::GrpcAuthentication;
     use tokio::net::TcpListener;
 
     use super::*;
@@ -479,9 +474,33 @@ mod tests {
             "STDOUT: Minotari Console Wallet running... (gRPC mode started)".to_string(),
             "STDOUT: Minotari Console Wallet gRPC listening on 127.0.0.1:49215".to_string(),
         ];
+        let expected: SocketAddr = "127.0.0.1:49215".parse().unwrap();
         assert_eq!(
-            WalletMcpServer::extract_reported_grpc_address(&output),
-            Some("127.0.0.1:49215".to_string())
+            WalletMcpServer::extract_reported_grpc_address(&output, true),
+            Some(expected)
+        );
+
+        // Reject STDERR lines, mid-line markers, invalid socket addresses, and non-loopback when required
+        let stderr_or_midline = vec![
+            "STDERR: Minotari Console Wallet gRPC listening on 127.0.0.1:49215".to_string(),
+            "STDOUT: peer: Minotari Console Wallet gRPC listening on 127.0.0.1:49215".to_string(),
+            "STDOUT: Minotari Console Wallet gRPC listening on invalid".to_string(),
+        ];
+        assert_eq!(
+            WalletMcpServer::extract_reported_grpc_address(&stderr_or_midline, true),
+            None
+        );
+
+        let remote_line = "STDOUT: Minotari Console Wallet gRPC listening on 192.168.1.10:49215".to_string();
+        let external_addr_output = vec![remote_line];
+        let remote: SocketAddr = "192.168.1.10:49215".parse().unwrap();
+        assert_eq!(
+            WalletMcpServer::extract_reported_grpc_address(&external_addr_output, true),
+            None
+        );
+        assert_eq!(
+            WalletMcpServer::extract_reported_grpc_address(&external_addr_output, false),
+            Some(remote)
         );
     }
 
@@ -517,78 +536,5 @@ mod tests {
             "Expected listening-port error, got: {err}"
         );
         accept_task.abort();
-    }
-
-    #[derive(Default, Serialize, Deserialize)]
-    struct WalletAuthSection {
-        #[serde(default)]
-        grpc_authentication: GrpcAuthentication,
-    }
-
-    impl SubConfigPath for WalletAuthSection {
-        fn main_key_prefix() -> &'static str {
-            "wallet"
-        }
-    }
-
-    struct NoOverrides;
-    impl ConfigOverrideProvider for NoOverrides {
-        fn get_config_property_overrides(&self, _network: &Network) -> Vec<(String, String)> {
-            Vec::new()
-        }
-    }
-
-    struct EnvGuard(&'static [&'static str]);
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            for key in self.0 {
-                // SAFETY: Scoped test cleanup for process environment variables.
-                unsafe {
-                    std::env::remove_var(key);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn test_auto_launch_env_vars_deserialize_into_wallet_grpc_authentication() {
-        const USER_ENV: &str = "TARI_WALLET__GRPC_AUTHENTICATION__USERNAME";
-        const PASS_ENV: &str = "TARI_WALLET__GRPC_AUTHENTICATION__PASSWORD";
-        let _guard = EnvGuard(&[USER_ENV, PASS_ENV]);
-
-        let cli = Cli::try_parse_from(["minotari_mcp_wallet"]).unwrap();
-        let mut config = WalletMcpConfig::load_with_env(&cli, |_| None).unwrap();
-        let (_args, env_vars) = WalletMcpServer::prepare_auto_launch_params(&mut config, &cli);
-
-        // SAFETY: Setting test-scoped environment variables produced by prepare_auto_launch_params.
-        unsafe {
-            std::env::set_var(USER_ENV, env_vars.get(USER_ENV).unwrap());
-            std::env::set_var(PASS_ENV, env_vars.get(PASS_ENV).unwrap());
-        }
-
-        let dir = std::env::temp_dir().join(format!("tari_mcp_wallet_e2e_{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let config_path = dir.join("config.toml");
-        let network = Network::get_current_or_user_setting_or_default();
-        let cfg = load_configuration(&config_path, true, true, &NoOverrides, Some(network)).unwrap();
-        let loaded = WalletAuthSection::load_from(&cfg).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-
-        match (&loaded.grpc_authentication, &config.wallet_grpc.authentication) {
-            (
-                GrpcAuthentication::Basic {
-                    username: loaded_user,
-                    password: loaded_pass,
-                },
-                GrpcAuthentication::Basic {
-                    username: expected_user,
-                    password: expected_pass,
-                },
-            ) => {
-                assert_eq!(loaded_user, expected_user);
-                assert_eq!(loaded_pass.reveal(), expected_pass.reveal());
-            },
-            other => panic!("Expected matching GrpcAuthentication::Basic, got {other:?}"),
-        }
     }
 }

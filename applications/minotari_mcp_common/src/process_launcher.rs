@@ -174,8 +174,12 @@ impl ProcessLauncher {
             command.current_dir(working_dir);
         }
 
-        // Launch the process
-        log::debug!("About to spawn process: {command:?}");
+        // Launch the process (never log Command Debug, which includes secret env vars)
+        log::debug!(
+            "About to spawn process: {:?} with args: {:?}",
+            command.as_std().get_program(),
+            command.as_std().get_args()
+        );
         let mut child = command.spawn().map_err(|e| {
             log::error!(
                 "Failed to spawn process: {} (executable: {})",

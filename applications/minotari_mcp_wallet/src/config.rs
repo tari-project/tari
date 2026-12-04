@@ -116,12 +116,20 @@ impl WalletMcpConfig {
             GRPC_PASSWORD_ENV,
             "wallet gRPC password file",
         )?;
-        let wallet_password = load_password(
-            env(WALLET_PASSWORD_ENV),
-            cli.wallet_password_file.as_ref(),
-            WALLET_PASSWORD_ENV,
-            "wallet password file",
-        )?;
+        let wallet_password = match (&cli.wallet_password, &cli.wallet_password_file) {
+            (Some(_), Some(_)) => {
+                return Err(McpError::config_error(
+                    "Set only one of --wallet-password and --wallet-password-file",
+                ));
+            },
+            (Some(password), None) => Some(password.clone()),
+            (None, password_file) => load_password(
+                env(WALLET_PASSWORD_ENV),
+                password_file.as_ref(),
+                WALLET_PASSWORD_ENV,
+                "wallet password file",
+            )?,
+        };
 
         let grpc_authentication = match (&cli.wallet_grpc_username, grpc_password) {
             (Some(username), Some(password)) => GrpcAuthentication::Basic {
@@ -212,8 +220,7 @@ impl WalletMcpConfig {
     }
 }
 
-/// The password comes from the environment or a file, never a command line flag, so it is not visible in the process
-/// list.
+/// Loads a password from either its environment variable or a file.
 fn load_password(
     env_password: Option<String>,
     password_file: Option<&PathBuf>,
@@ -227,9 +234,13 @@ fn load_password(
         (Some(password), None) => Ok(Some(SafePassword::from(password))),
         (None, Some(path)) => {
             warn_if_readable_by_others(path, label);
-            let mut password = std::fs::read_to_string(path).map_err(|e| {
-                McpError::config_error(format!("Could not read {label} '{}': {e}", path.display()))
-            })?;
+            let mut password = match std::fs::read_to_string(path) {
+                Ok(pw) => pw,
+                Err(e) => {
+                    let msg = format!("Could not read {label} '{}': {e}", path.display());
+                    return Err(McpError::config_error(msg));
+                },
+            };
             password.truncate(password.trim_end_matches(['\r', '\n']).len());
             // Moved, not copied, into the zeroizing SafePassword.
             Ok(Some(SafePassword::from(password)))
@@ -346,7 +357,7 @@ mod tests {
             |_| None,
         )
         .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
 
         match cfg.wallet_grpc.authentication {
             GrpcAuthentication::Basic { username, password } => {

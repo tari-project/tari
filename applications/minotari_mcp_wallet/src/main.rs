@@ -158,12 +158,12 @@ async fn wait_for_shutdown_signal() {
             },
             Err(e) => {
                 log::warn!("Failed to install SIGTERM handler: {e}");
-                let _ = tokio::signal::ctrl_c().await;
+                drop(tokio::signal::ctrl_c().await);
             },
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        drop(tokio::signal::ctrl_c().await);
     }
 }

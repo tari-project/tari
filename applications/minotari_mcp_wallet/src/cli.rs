@@ -34,6 +34,7 @@ use minotari_mcp_common::{
     wallet_rpc::{DEFAULT_MAX_FEE_PER_GRAM, DEFAULT_SPEND_BUDGET},
 };
 use tari_common::configuration::{ConfigOverrideProvider, Network};
+use tari_utilities::SafePassword;
 
 #[derive(Parser, Debug)]
 #[clap(name = "minotari_mcp_wallet")]
@@ -100,6 +101,10 @@ pub struct Cli {
     pub wallet_grpc_password_file: Option<PathBuf>,
 
     // Wallet-specific flags for auto-launch (prefixed to avoid conflicts)
+    /// Deprecated: supply the password via MINOTARI_MCP_WALLET_PASSWORD or --wallet-password-file instead
+    #[clap(long, hide = true)]
+    pub wallet_password: Option<SafePassword>,
+
     /// Wallet: File holding the password for the console wallet (should be readable only by its owner).
     /// The password can also be read from the MINOTARI_MCP_WALLET_PASSWORD environment variable.
     #[clap(long, env = "MINOTARI_MCP_WALLET_PASSWORD_FILE")]
@@ -189,6 +194,10 @@ impl Cli {
 
         if self.mcp_rate_limit == 0 {
             return Err("MCP rate limit must be greater than 0".into());
+        }
+
+        if self.wallet_password.is_some() {
+            log::warn!("--wallet-password is deprecated; use MINOTARI_MCP_WALLET_PASSWORD or --wallet-password-file");
         }
 
         if self.mcp_control_enabled {
@@ -299,17 +308,77 @@ impl CliConfigExtractor for Cli {
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::RefCell, sync::Once};
+
+    use clap::CommandFactory;
+    use log::{Level, LevelFilter, Log, Metadata, Record};
+
     use super::*;
+    use crate::config::WalletMcpConfig;
+
+    struct ThreadLocalLogger;
+
+    thread_local! {
+        static CAPTURED_LOGS: RefCell<Vec<(Level, String)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    impl Log for ThreadLocalLogger {
+        fn enabled(&self, _metadata: &Metadata) -> bool {
+            true
+        }
+
+        fn log(&self, record: &Record) {
+            CAPTURED_LOGS.with(|logs| {
+                logs.borrow_mut().push((record.level(), record.args().to_string()));
+            });
+        }
+
+        fn flush(&self) {}
+    }
+
+    static LOGGER_INIT: Once = Once::new();
+    static LOGGER: ThreadLocalLogger = ThreadLocalLogger;
+
+    fn with_captured_logs<F, R>(f: F) -> (R, Vec<(Level, String)>)
+    where F: FnOnce() -> R {
+        LOGGER_INIT.call_once(|| {
+            let _unused = log::set_logger(&LOGGER);
+            log::set_max_level(LevelFilter::Warn);
+        });
+        CAPTURED_LOGS.with(|logs| logs.borrow_mut().clear());
+        let result = f();
+        let captured = CAPTURED_LOGS.with(|logs| logs.borrow().clone());
+        (result, captured)
+    }
 
     #[test]
     fn secrets_cannot_be_passed_on_the_command_line() {
-        assert!(Cli::try_parse_from(["minotari_mcp_wallet", "--wallet-password", "secret"]).is_err());
         assert!(Cli::try_parse_from(["minotari_mcp_wallet", "--wallet-grpc-password", "secret"]).is_err());
+
+        let mut cmd = Cli::command();
+        let help = cmd.render_long_help().to_string();
+        let help_without_file = help.replace("--wallet-password-file", "");
+        assert!(!help_without_file.contains("--wallet-password"), "{help}");
+
+        let cli = Cli::try_parse_from(["minotari_mcp_wallet", "--wallet-password", "secret"]).unwrap();
+        let (res, logs) = with_captured_logs(|| WalletMcpConfig::load_with_env(&cli, |_| None));
+        let cfg = res.unwrap();
+        let pw = cfg.wallet_grpc.wallet_password.unwrap();
+        assert_eq!(pw.reveal().as_slice(), b"secret");
+        let warn_logs: Vec<&String> = logs
+            .iter()
+            .filter_map(|(lvl, msg)| (*lvl == Level::Warn).then_some(msg))
+            .collect();
+        assert_eq!(warn_logs.len(), 1, "expected one warn log, got: {warn_logs:?}");
+        let warn_msg = warn_logs.first().unwrap();
+        assert!(warn_msg.contains("--wallet-password"), "{warn_msg}");
+        assert!(warn_msg.contains("MINOTARI_MCP_WALLET_PASSWORD"), "{warn_msg}");
+        assert!(warn_msg.contains("--wallet-password-file"), "{warn_msg}");
+        assert!(!warn_msg.contains("secret"), "{warn_msg}");
     }
 
     #[test]
     fn require_confirmation_is_visible_in_help() {
-        use clap::CommandFactory;
         let mut cmd = Cli::command();
         let help = cmd.render_long_help().to_string();
         assert!(help.contains("--require-confirmation"), "{help}");
