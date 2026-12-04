@@ -4424,3 +4424,125 @@ async fn test_revalidate_all_outputs_queues_behind_active_validation_without_dro
     let balance = oms.output_manager_handle.get_balance().await.unwrap();
     assert_eq!(balance.available_balance, MicroMinotari::from(6_000));
 }
+
+async fn wait_for_txo_validation(
+    events: &mut tokio::sync::broadcast::Receiver<Arc<OutputManagerEvent>>,
+    target_id: u64,
+) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match &*events.recv().await.unwrap() {
+                OutputManagerEvent::TxoValidationSuccess(done) if *done == target_id => break,
+                OutputManagerEvent::TxoValidationAlreadyBusy(done) |
+                OutputManagerEvent::TxoValidationCommunicationFailure(done) |
+                OutputManagerEvent::TxoValidationInternalFailure(done)
+                    if *done == target_id =>
+                {
+                    panic!("Unexpected TXO validation failure for operation {target_id}");
+                },
+                _ => {},
+            }
+        }
+    })
+    .await
+    .expect("Timed out waiting for TxoValidationSuccess");
+}
+
+async fn prepare_default_send(oms: &mut TestOmsService, tx_id: TxId, amount: u64) -> Result<(), OutputManagerError> {
+    oms.output_manager_handle
+        .prepare_transaction_to_send(
+            tx_id,
+            MicroMinotari::from(amount),
+            UtxoSelectionCriteria::default(),
+            OutputFeatures::default(),
+            MicroMinotari::from(4),
+            script!(Nop).unwrap(),
+            Covenant::default(),
+            MemoField::new_empty(),
+        )
+        .await
+        .map(|_| ())
+}
+
+#[tokio::test]
+async fn test_reorged_absent_parent_preserves_input_reservation_against_double_spend() {
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let backend = OutputManagerSqliteDatabase::new(connection.clone());
+    let db = OutputManagerDatabase::new(backend.clone());
+    let mut oms = setup_output_manager_service(backend, true).await;
+    let key_manager = oms.key_manager_handle.clone();
+
+    let mut stale_header2 = tari_node_components::blocks::BlockHeader::new(1);
+    stale_header2.height = 2;
+    stale_header2.nonce = 1;
+    let mut canonical_header2 = tari_node_components::blocks::BlockHeader::new(1);
+    canonical_header2.height = 2;
+    canonical_header2.nonce = 99;
+    let canonical_block2 = canonical_header2.hash().to_vec();
+
+    let reserved_input = add_output_with_state(
+        &connection,
+        &db,
+        &key_manager,
+        20_000,
+        false,
+        OutputStatus::Unspent,
+        Some((2, Some(stale_header2.hash().to_vec()))),
+        None,
+    );
+    let tx1 = TxId::from(901u64);
+    prepare_default_send(&mut oms, tx1, 5_000).await.unwrap();
+    oms.output_manager_handle
+        .confirm_pending_transaction(tx1, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_status(&connection, &reserved_input),
+        OutputStatus::EncumberedToBeSpent
+    );
+
+    // Block 2 reorgs while `reserved_input`'s parent is absent from both chain and mempool.
+    oms.base_node_mock
+        .set_blocks(HashMap::from([(2, canonical_header2)]))
+        .await
+        .unwrap();
+    oms.base_node_mock.set_mined_utxos(Vec::new(), 100).await;
+
+    let mut events = oms.output_manager_handle.get_event_stream();
+    let run1 = oms.output_manager_handle.validate_txos().await.unwrap();
+    wait_for_txo_validation(&mut events, run1).await;
+    assert_eq!(
+        stored_status(&connection, &reserved_input),
+        OutputStatus::EncumberedToBeSpent
+    );
+
+    // Parent mines again in `canonical_block2` while `tx1` is still active; `reserved_input` must stay reserved.
+    oms.base_node_mock
+        .set_mined_utxos(
+            vec![MinedUtxoInfo {
+                utxo_hash: reserved_input.hash.to_vec(),
+                mined_in_hash: canonical_block2,
+                mined_in_height: 2,
+                mined_in_timestamp: 0,
+            }],
+            100,
+        )
+        .await;
+    let run2 = oms.output_manager_handle.validate_txos().await.unwrap();
+    wait_for_txo_validation(&mut events, run2).await;
+    assert_eq!(
+        stored_status(&connection, &reserved_input),
+        OutputStatus::EncumberedToBeSpent
+    );
+    assert!(matches!(
+        prepare_default_send(&mut oms, 902u64.into(), 5_000).await,
+        Err(OutputManagerError::NotEnoughFunds)
+    ));
+
+    // Cancelling `tx1` releases the reservation so subsequent validation makes it spendable again.
+    oms.output_manager_handle.cancel_pending_transaction(tx1).await.unwrap();
+    let run3 = oms.output_manager_handle.validate_txos().await.unwrap();
+    wait_for_txo_validation(&mut events, run3).await;
+    assert_eq!(stored_status(&connection, &reserved_input), OutputStatus::Unspent);
+    prepare_default_send(&mut oms, 903u64.into(), 5_000).await.unwrap();
+}
