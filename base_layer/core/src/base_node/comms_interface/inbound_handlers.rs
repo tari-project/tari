@@ -207,9 +207,9 @@ fn orphan_block_to_serve(block: Block, max_frame_length: usize) -> Block {
 /// Such a block is neither stored nor recorded as bad. Within the margin it is remembered in `FtlRefusedBlocks` until
 /// its timestamp is within the limit: while it is, it is dropped before any work is done on it, and a peer that sends
 /// it again gets a short ban. No block is forgotten to make room for another: while `FtlRefusedBlocks` is full, a
-/// further block within the margin is dropped unexamined. A timestamp beyond the margin
-/// (`InvalidTimestampFarBeyondFutureTimeLimit`) is not mapped here and keeps the long ban, which is what stops its
-/// sender from sending it again.
+/// further block within the margin is dropped once it has passed the minimum-difficulty check. A timestamp beyond the
+/// margin (`InvalidTimestampFarBeyondFutureTimeLimit`) is not mapped here and keeps the long ban, which is what stops
+/// its sender from sending it again.
 fn refused_block_error(error: ChainStorageError, block_hash: BlockHash) -> CommsInterfaceError {
     match error {
         ChainStorageError::ValidationError {
@@ -339,9 +339,16 @@ struct FtlRefusedBlock {
 /// held here it is dropped before any work is done on it, and a peer that sends it a second time gets a short ban.
 ///
 /// A block is only forgotten once its timestamp is within the limit. While `FTL_REFUSED_BLOCKS` are held, a further
-/// block whose header timestamp is within the same margin is dropped without any work either: that timestamp is all
-/// the refusal rests on, so validating the block would only refuse it again. So a block is validated at most once while
-/// it is beyond the limit, however many others are sent with it.
+/// block whose header timestamp is within the same margin is not validated either, and its sender is not banned. It
+/// is dropped only after the minimum-difficulty check, so that a block with made-up proof of work keeps the long ban
+/// and a block is only dropped for nothing once its sender has paid for it. So a block is validated at most once
+/// while it is beyond the limit, however many others are sent with it.
+///
+/// For a block whose parent we hold, validating it would only refuse it again: the timestamp is all that the refusal
+/// rests on. A block whose parent we do not hold is different. `add_block` keeps it as an orphan without validating
+/// its header, so while `FTL_REFUSED_BLOCKS` are held, such a block within the margin is dropped where it would
+/// otherwise have been kept. It is not recorded as bad, and it is taken again once there is room or its timestamp is
+/// within the limit.
 #[derive(Default)]
 struct FtlRefusedBlocks {
     by_hash: HashMap<FixedHash, FtlRefusedBlock>,
@@ -349,8 +356,8 @@ struct FtlRefusedBlocks {
 
 impl FtlRefusedBlocks {
     /// Remember that block `hash` with header timestamp `timestamp` was refused, and that `peer` sent it. `ftl` is the
-    /// future time limit now. When full, the block is not remembered: `refused` drops it all the same, for as long as
-    /// there is no room.
+    /// future time limit now. When full, the block is not remembered: `no_room_for` has it dropped all the same, for as
+    /// long as there is no room.
     fn record(&mut self, hash: FixedHash, timestamp: u64, peer: Option<&NodeId>, ftl: u64) {
         self.by_hash.retain(|_, block| block.timestamp > ftl);
         if !self.by_hash.contains_key(&hash) && self.by_hash.len() >= FTL_REFUSED_BLOCKS {
@@ -365,30 +372,26 @@ impl FtlRefusedBlocks {
         }
     }
 
-    /// Whether block `hash` with header timestamp `timestamp` is refused at the future time limit `ftl` without being
-    /// looked at, and if it is held, whether `peer` has sent it before. `peer` is then remembered as one of its
-    /// senders. `ftl_clock_skew_limit` is the end of the margin beyond `ftl`.
-    fn refused(
-        &mut self,
-        hash: &FixedHash,
-        timestamp: u64,
-        peer: &NodeId,
-        ftl: u64,
-        ftl_clock_skew_limit: u64,
-    ) -> Option<FtlResend> {
+    /// Whether block `hash` is held at the future time limit `ftl`, and if it is, whether `peer` has sent it before.
+    /// `peer` is then remembered as one of its senders, if fewer than `FTL_REFUSED_BLOCK_SENDERS` are: a sender past
+    /// that bound is not remembered, so it is taken for a new one each time.
+    fn resent(&mut self, hash: &FixedHash, peer: &NodeId, ftl: u64) -> Option<FtlResend> {
         self.by_hash.retain(|_, block| block.timestamp > ftl);
-        let Some(block) = self.by_hash.get_mut(hash) else {
-            let within_margin = timestamp > ftl && timestamp <= ftl_clock_skew_limit;
-            if within_margin && self.by_hash.len() >= FTL_REFUSED_BLOCKS {
-                return Some(FtlResend::NotHeld);
-            }
-            return None;
-        };
+        let block = self.by_hash.get_mut(hash)?;
         if block.senders.contains(peer) {
             return Some(FtlResend::BySamePeer);
         }
         block.note_sender(peer);
         Some(FtlResend::ByAnotherPeer)
+    }
+
+    /// Whether a block with header timestamp `timestamp` that is not held could not be remembered at the future time
+    /// limit `ftl` if it were refused: it is within the margin, which ends at `ftl_clock_skew_limit`, and as many
+    /// blocks are held as fit.
+    fn no_room_for(&mut self, timestamp: u64, ftl: u64, ftl_clock_skew_limit: u64) -> bool {
+        self.by_hash.retain(|_, block| block.timestamp > ftl);
+        let within_margin = timestamp > ftl && timestamp <= ftl_clock_skew_limit;
+        within_margin && self.by_hash.len() >= FTL_REFUSED_BLOCKS
     }
 }
 
@@ -400,12 +403,10 @@ impl FtlRefusedBlock {
     }
 }
 
-/// Who sent a block that [`FtlRefusedBlocks`] refuses
+/// Who sent a block that [`FtlRefusedBlocks`] holds
 #[derive(Debug, PartialEq, Eq)]
 enum FtlResend {
-    /// The block is not held and there is no room for it, so it is not known who has sent it before
-    NotHeld,
-    /// A peer that has not sent it before: an honest peer relays a block once
+    /// A peer that is not remembered as one of its senders: an honest peer relays a block once
     ByAnotherPeer,
     /// A peer that was already refused for it
     BySamePeer,
@@ -981,6 +982,7 @@ where B: BlockchainBackend + 'static
         }
         // Nor one we refused for the future time limit and that is still beyond it: it is not stored or recorded as
         // bad, so the lookups above miss it. Dropped before the proof of work check, reconciliation and `add_block`.
+        // Only a block that is held is dropped here. It passed the proof of work check when it was first sent.
         self.check_not_refused_for_future_time_limit(&new_block.header, &source_peer)?;
 
         // lets check that the difficulty at least matches 50% of the tip header. The max difficulty drop is 16%, thus
@@ -992,6 +994,10 @@ where B: BlockchainBackend + 'static
         self.check_min_block_difficulty(&new_block, &source_peer)
             .await
             .inspect_err(log_pow_rejection)?;
+
+        // Only now, with the proof of work paid for: a block that would be refused for the future time limit and that
+        // there is no room to remember. Made-up proof of work was banned above, as it is when there is room.
+        self.check_room_to_refuse_for_future_time_limit(&new_block.header, &source_peer)?;
 
         {
             // we use a double lock to make sure we can only reconcile one unique block at a time. We may receive the
@@ -1223,43 +1229,34 @@ where B: BlockchainBackend + 'static
         Ok(())
     }
 
+    /// The future time limit now and the end of the margin beyond it, for a header that is not linked to our chain.
+    ///
+    /// The height is only the peer's claim. That is safe only while the future time limit is the same at every height,
+    /// so that a false height cannot move it. `FtlRefusedBlocks` forgets every block whose timestamp is within the
+    /// limit it is given, so if the limit ever changes with height, a peer could name a height with a later limit and
+    /// empty it. This must then use a height the peer cannot choose.
+    fn unlinked_future_time_limits(&self, header: &BlockHeader) -> (u64, u64) {
+        let constants = self.consensus_manager.consensus_constants(header.height);
+        (constants.ftl().as_u64(), constants.ftl_clock_skew_limit().as_u64())
+    }
+
     /// Refuses a block that was already refused for the future time limit and is still beyond it, without doing any
     /// work on it. A peer that relays it for the first time is not banned, like the peer it was first refused for. A
-    /// peer that sends it again is: an honest peer relays a block once. While as many such blocks are held as fit, a
-    /// further block within the margin is refused the same way, without a ban.
+    /// peer that sends it again is: an honest peer relays a block once.
     fn check_not_refused_for_future_time_limit(
         &self,
         header: &BlockHeader,
         source_peer: &NodeId,
     ) -> Result<(), CommsInterfaceError> {
         let hash = header.hash();
-        let constants = self.consensus_manager.consensus_constants(header.height);
-        let ftl = constants.ftl().as_u64();
+        let (ftl, _) = self.unlinked_future_time_limits(header);
         let resend = self
             .ftl_refused_blocks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .refused(
-                &hash,
-                header.timestamp.as_u64(),
-                source_peer,
-                ftl,
-                constants.ftl_clock_skew_limit().as_u64(),
-            );
+            .resent(&hash, source_peer, ftl);
         match resend {
             None => Ok(()),
-            Some(FtlResend::NotHeld) => {
-                debug!(
-                    target: LOG_TARGET,
-                    "Block with hash `{}` from peer {} is dropped unexamined: its timestamp ({}) is beyond the future \
-                     time limit on our clock, and {} such blocks are already held",
-                    hash.to_hex(),
-                    source_peer,
-                    header.timestamp.as_u64(),
-                    FTL_REFUSED_BLOCKS
-                );
-                Err(CommsInterfaceError::BlockBeyondFutureTimeLimit { hash })
-            },
             Some(FtlResend::ByAnotherPeer) => {
                 debug!(
                     target: LOG_TARGET,
@@ -1280,6 +1277,36 @@ where B: BlockchainBackend + 'static
                 Err(CommsInterfaceError::BlockBeyondFutureTimeLimitResent { hash })
             },
         }
+    }
+
+    /// Refuses a block within the margin beyond the future time limit while as many refused blocks are held as fit,
+    /// without a ban: it could not be remembered, so it could be sent again and validated each time. The caller has
+    /// checked its proof of work, so a block is only dropped here once its sender has paid for it.
+    fn check_room_to_refuse_for_future_time_limit(
+        &self,
+        header: &BlockHeader,
+        source_peer: &NodeId,
+    ) -> Result<(), CommsInterfaceError> {
+        let (ftl, ftl_clock_skew_limit) = self.unlinked_future_time_limits(header);
+        let no_room = self
+            .ftl_refused_blocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .no_room_for(header.timestamp.as_u64(), ftl, ftl_clock_skew_limit);
+        if !no_room {
+            return Ok(());
+        }
+        let hash = header.hash();
+        debug!(
+            target: LOG_TARGET,
+            "Block with hash `{}` from peer {} is dropped without being validated: its timestamp ({}) is beyond the \
+             future time limit on our clock, and {} such blocks are already held",
+            hash.to_hex(),
+            source_peer,
+            header.timestamp.as_u64(),
+            FTL_REFUSED_BLOCKS
+        );
+        Err(CommsInterfaceError::BlockBeyondFutureTimeLimit { hash })
     }
 
     async fn check_exists_and_not_bad_block(&self, block: FixedHash) -> Result<bool, CommsInterfaceError> {
@@ -3038,6 +3065,18 @@ mod test {
         TempDb,
         Block,
     ) {
+        node_with_rules_and_block_with_timestamp(crate::test_helpers::create_consensus_rules(), timestamp)
+    }
+
+    /// As [`node_and_block_with_timestamp`], for a node with the consensus rules `rules`
+    fn node_with_rules_and_block_with_timestamp(
+        rules: BaseNodeConsensusManager,
+        timestamp: impl FnOnce(&ConsensusConstants) -> u64,
+    ) -> (
+        InboundNodeCommsHandlers<crate::test_helpers::blockchain::TempDatabase>,
+        TempDb,
+        Block,
+    ) {
         use tari_comms::test_utils::mocks::create_connectivity_mock;
         use tari_service_framework::reply_channel;
         use tokio::sync::{broadcast, mpsc};
@@ -3050,12 +3089,10 @@ mod test {
             test_helpers::{
                 BlockSpec,
                 blockchain::{create_chained_blocks, create_store_with_consensus_and_validators},
-                create_consensus_rules,
             },
             validation::{DifficultyCalculator, header::HeaderFullValidator, mocks::MockValidator},
         };
 
-        let rules = create_consensus_rules();
         let validators = Validators::new(
             MockValidator::new(true),
             HeaderFullValidator::new(
@@ -3177,13 +3214,35 @@ mod test {
 
     /// While as many refused blocks are held as fit, none of them is forgotten to make room, so a peer cannot have two
     /// blocks push each other out and be validated again each time. A further block within the margin is dropped
-    /// before any work is done on it, without a ban, however often it is sent.
+    /// without being validated and without a ban, however often it is sent, but only once its proof of work has been
+    /// checked: one below the minimum difficulty keeps the long ban.
     #[tokio::test]
-    async fn a_block_beyond_the_future_time_limit_is_dropped_unexamined_while_no_more_are_remembered() {
-        let (mut handlers, db, block) = node_and_block_with_timestamp(|constants| {
+    async fn a_block_beyond_the_future_time_limit_is_dropped_unvalidated_while_no_more_are_remembered() {
+        use tari_common::configuration::Network;
+        use tari_transaction_components::{
+            BanPeriod,
+            consensus::{ConsensusConstantsBuilder, consensus_constants::PowAlgorithmConstants},
+            tari_proof_of_work::{Difficulty, ProofOfWork},
+        };
+
+        // No RandomX hash clears this minimum, so a Tari RandomX header stands in for made-up proof of work
+        let unreachable = Difficulty::from_u64(u64::MAX).unwrap();
+        let constants = ConsensusConstantsBuilder::new(Network::LocalNet)
+            .add_proof_of_work(PowAlgorithm::RandomXT, PowAlgorithmConstants {
+                min_difficulty: unreachable,
+                max_difficulty: unreachable,
+                target_time: 120,
+            })
+            .build();
+        let rules = BaseNodeConsensusManager::builder(Network::LocalNet)
+            .add_consensus_constants(constants)
+            .build()
+            .unwrap();
+        let (mut handlers, db, block) = node_with_rules_and_block_with_timestamp(rules, |constants| {
             let ftl = constants.ftl().as_u64();
             ftl + (constants.ftl_clock_skew_limit().as_u64() - ftl) / 2
         });
+        assert_ne!(block.header.pow_algo(), PowAlgorithm::RandomXT);
         let block_hash = block.hash();
         let peer = NodeId::from_key(&vec![1u8; 32]);
         let held = |n: usize| FixedHash::from([u8::try_from(n).unwrap().saturating_add(1); 32]);
@@ -3210,6 +3269,32 @@ mod test {
             assert!(err.get_ban_reason().is_none(), "{err:?}");
         }
 
+        // The same header with proof of work below the minimum difficulty is not dropped for nothing: its timestamp is
+        // within the margin and there is no room for it either, and its sender still gets the long ban
+        let mut junk = block.clone();
+        junk.header.pow = ProofOfWork::new(PowAlgorithm::RandomXT);
+        assert_eq!(junk.header.timestamp, block.header.timestamp);
+        for _ in 0..2 {
+            let err = handlers
+                .handle_new_block_message(NewBlock::from(&junk), peer.clone())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    CommsInterfaceError::InvalidBlockHeader(BlockHeaderValidationError::ProofOfWorkError(
+                        PowError::AchievedDifficultyBelowMin { .. }
+                    ))
+                ),
+                "{err:?}"
+            );
+            assert_eq!(
+                err.get_ban_reason().map(|r| r.ban_duration),
+                Some(BanPeriod::Long),
+                "{err:?}"
+            );
+        }
+
         // No copy reached `add_block`, and every block that was held still is
         assert!(block_events.try_recv().is_err());
         assert_eq!(db.get_height().unwrap(), 0);
@@ -3227,13 +3312,12 @@ mod test {
         let hash = |n: usize| FixedHash::from([u8::try_from(n).unwrap(); 32]);
         let mut refused = FtlRefusedBlocks::default();
         refused.record(hash(0), 1_100, Some(&peer), 1_000);
-        assert_eq!(
-            refused.refused(&hash(0), 1_100, &peer, 1_099, 3_099),
-            Some(FtlResend::BySamePeer)
-        );
-        assert_eq!(refused.refused(&hash(1), 1_100, &peer, 1_099, 3_099), None);
+        assert_eq!(refused.resent(&hash(0), &peer, 1_099), Some(FtlResend::BySamePeer));
+        assert_eq!(refused.resent(&hash(1), &peer, 1_099), None);
+        // There is room for more, so a block that is not held goes on to be validated
+        assert!(!refused.no_room_for(1_100, 1_099, 3_099));
         // Within the limit now: it is validated again
-        assert_eq!(refused.refused(&hash(0), 1_100, &peer, 1_100, 3_100), None);
+        assert_eq!(refused.resent(&hash(0), &peer, 1_100), None);
         assert!(refused.by_hash.is_empty());
 
         // When full, no block makes room for another
@@ -3242,36 +3326,26 @@ mod test {
             refused.record(hash(n), timestamp(n), None, 1_000);
         }
         assert_eq!(refused.by_hash.len(), FTL_REFUSED_BLOCKS);
-        assert_eq!(
-            refused.refused(&hash(0), timestamp(0), &peer, 1_000, 3_000),
-            Some(FtlResend::ByAnotherPeer)
-        );
+        assert_eq!(refused.resent(&hash(0), &peer, 1_000), Some(FtlResend::ByAnotherPeer));
         let last = FTL_REFUSED_BLOCKS;
         assert!(!refused.by_hash.contains_key(&hash(last)));
-        // The block there is no room for is dropped unexamined, however often it is sent, and so is one that was never
-        // seen, if its timestamp is within the margin
+        // The block there is no room for is not held, so it is not a resend, however often it is sent. There is no
+        // room for it, nor for any other block whose timestamp is within the margin.
         for _ in 0..2 {
-            assert_eq!(
-                refused.refused(&hash(last), timestamp(last), &peer, 1_000, 3_000),
-                Some(FtlResend::NotHeld)
-            );
+            assert_eq!(refused.resent(&hash(last), &peer, 1_000), None);
+            assert!(refused.no_room_for(timestamp(last), 1_000, 3_000));
         }
-        assert_eq!(
-            refused.refused(&hash(100), 3_000, &peer, 1_000, 3_000),
-            Some(FtlResend::NotHeld)
-        );
+        assert!(refused.no_room_for(3_000, 1_000, 3_000));
         assert_eq!(refused.by_hash.len(), FTL_REFUSED_BLOCKS);
-        // One within the limit, or beyond the margin, is not: it goes on to be validated
-        assert_eq!(refused.refused(&hash(100), 1_000, &peer, 1_000, 3_000), None);
-        assert_eq!(refused.refused(&hash(100), 3_001, &peer, 1_000, 3_000), None);
+        // One within the limit, or beyond the margin, is not refused for the room: it goes on to be validated
+        assert!(!refused.no_room_for(1_000, 1_000, 3_000));
+        assert!(!refused.no_room_for(3_001, 1_000, 3_000));
         // Once a held block is within the limit there is room again
-        assert_eq!(
-            refused.refused(&hash(last), timestamp(last), &peer, timestamp(0), 3_000),
-            None
-        );
+        assert!(!refused.no_room_for(timestamp(last), timestamp(0), 3_000));
+        assert_eq!(refused.by_hash.len(), FTL_REFUSED_BLOCKS - 1);
         refused.record(hash(last), timestamp(last), Some(&peer), timestamp(0));
         assert_eq!(
-            refused.refused(&hash(last), timestamp(last), &peer, timestamp(0), 3_000),
+            refused.resent(&hash(last), &peer, timestamp(0)),
             Some(FtlResend::BySamePeer)
         );
         // Back to the state the sender bound is tested in
@@ -3279,16 +3353,22 @@ mod test {
         refused.record(hash(2), 2_002, None, 1_000);
 
         // Senders past the bound are not remembered, and the block is still dropped
+        let sender = |n: usize| NodeId::from_key(&vec![u8::try_from(n).unwrap().saturating_add(100); 32]);
         for n in 0..=FTL_REFUSED_BLOCK_SENDERS {
-            let sender = NodeId::from_key(&vec![u8::try_from(n).unwrap().saturating_add(100); 32]);
             assert_eq!(
-                refused.refused(&hash(2), 2_002, &sender, 1_000, 3_000),
+                refused.resent(&hash(2), &sender(n), 1_000),
                 Some(FtlResend::ByAnotherPeer)
             );
         }
         assert_eq!(
             refused.by_hash.get(&hash(2)).unwrap().senders.len(),
             FTL_REFUSED_BLOCK_SENDERS
+        );
+        // So a remembered sender is a resend, and the one past the bound is taken for a new sender each time
+        assert_eq!(refused.resent(&hash(2), &sender(0), 1_000), Some(FtlResend::BySamePeer));
+        assert_eq!(
+            refused.resent(&hash(2), &sender(FTL_REFUSED_BLOCK_SENDERS), 1_000),
+            Some(FtlResend::ByAnotherPeer)
         );
     }
 

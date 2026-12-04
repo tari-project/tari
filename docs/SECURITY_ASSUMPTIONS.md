@@ -324,10 +324,17 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   recorded as bad must not be resent without cost. A timestamp further ahead than the margin keeps the long ban.
   Inside the margin the node remembers the refused hash until the timestamp is within the limit (at most one FTL
   offset): in that time a copy from any peer is dropped before the proof of work check, reconciliation and
-  `add_block`, and a peer that sends the hash a second time gets the short ban. The memory is bounded (32 hashes, 64
-  senders each); a block pushed out of it is validated once more, and each such block costs its sender the
-  minimum-difficulty proof of work. The check itself is not relaxed: a block beyond the limit on the local clock is
-  never accepted.
+  `add_block`. The memory is bounded (32 hashes, 64 senders each), and its bounds are part of this entry:
+  - Nothing is evicted. A hash is only forgotten once its timestamp is within the limit.
+  - While 32 hashes are held, a further block within the margin is not remembered. It is dropped after the
+    minimum-difficulty proof of work check, without being validated and without a ban, however often it is sent. Each
+    copy costs the node that check; a block below the minimum difficulty keeps the long ban. This includes a block
+    whose parent the node does not hold, which would otherwise have been kept as an orphan.
+  - Resends are only tracked for the first 64 senders of a hash. One of them that sends the hash a second time gets
+    the short ban. A later sender is not remembered and is never banned for resending; its copies are dropped before
+    the proof of work check like any other.
+
+  The check itself is not relaxed: a block beyond the limit on the local clock is never accepted.
 - **Where:** `base_layer/core` (`validation/header`, `base_node/comms_interface`, `base_node/sync/header_sync`),
   `base_layer/transaction_components` (`ConsensusConstants::ftl`, `ftl_clock_skew_limit`).
 - **Recorded:** 2026-11-24, pull request #8383.
