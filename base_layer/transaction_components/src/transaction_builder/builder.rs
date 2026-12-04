@@ -85,13 +85,21 @@ enum BuilderPhase {
 /// share of an aggregate, or because the output arrived fully formed from an untrusted payload - declare it here
 /// and attach it afterwards with [`TransactionBuilder::with_output`] or [`TransactionBuilder::add_recipient`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingRecipient {
+    None,
+    Address(TariAddress),
+    Burn,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingOutput {
     value: MicroMinotari,
     features_and_scripts_size: usize,
     takes_reserved_key: bool,
-    /// Set when the output will be attached with [`TransactionBuilder::add_recipient`], so the change memo measured
-    /// at the reservation can name it and count its hash the way the memo `build` writes will.
-    recipient: Option<TariAddress>,
+    /// Set when the output will be attached with [`TransactionBuilder::add_recipient`] or
+    /// [`TransactionBuilder::add_burn_recipient`], so the change memo measured at the reservation can name it and
+    /// count its hash the way the memo `build` writes will.
+    recipient: PendingRecipient,
 }
 
 /// The declared size of an output that already exists, measured the same way the fee calculation measures one.
@@ -108,7 +116,7 @@ impl PendingOutput {
             value,
             features_and_scripts_size,
             takes_reserved_key: true,
-            recipient: None,
+            recipient: PendingRecipient::None,
         }
     }
 
@@ -117,7 +125,16 @@ impl PendingOutput {
     /// The change memo names the first recipient and lists the sent output hashes, so a reservation that does not
     /// know about a recipient attached after it would measure the change output too small and under-pay the fee.
     pub fn for_recipient(mut self, address: TariAddress) -> Self {
-        self.recipient = Some(address);
+        self.recipient = PendingRecipient::Address(address);
+        self
+    }
+
+    /// Mark the output as a burn that will be attached with [`TransactionBuilder::add_burn_recipient`].
+    ///
+    /// A burn has no recipient address, so [`TariAddress::default`] stands in for the first recipient in the change
+    /// memo while its output hash is still recorded in `sent_output_hashes`.
+    pub fn for_burn(mut self) -> Self {
+        self.recipient = PendingRecipient::Burn;
         self
     }
 
@@ -128,7 +145,7 @@ impl PendingOutput {
             value,
             features_and_scripts_size,
             takes_reserved_key: false,
-            recipient: None,
+            recipient: PendingRecipient::None,
         }
     }
 
@@ -176,6 +193,11 @@ struct FeeAndChange {
     fee: MicroMinotari,
     /// `Some` exactly when a change key was reserved, so `build` must emit a change output for it.
     change: Option<MicroMinotari>,
+    /// Rounded features-and-scripts byte size of the change output when `change` is `Some`.
+    change_weight: Option<usize>,
+    /// Fee configuration active when the reservation computed `fee` and `change`.
+    fee_per_gram: Option<MicroMinotari>,
+    fee_input: MicroMinotari,
     /// What was left over after the outputs and the fee without change, and the fee a change output would add. The
     /// change decision was made from these two.
     remainder: MicroMinotari,
@@ -452,10 +474,24 @@ where KM: TransactionKeyManagerInterface
         if self.phase != BuilderPhase::Collecting {
             return Err(TransactionBuilderError::SenderOffsetKeysAlreadyReserved);
         }
+        if self.fee_per_gram.is_none() && self.fee == MicroMinotari::zero() {
+            return Err(TransactionBuilderError::FeeNotSet);
+        }
 
         let fee_and_change = self.decide_fee_and_change(pending_outputs)?;
         // Refuse before `get_script_offset` mints any sender offset key.
         self.check_change_only_has_change(&fee_and_change, pending_outputs)?;
+        if self
+            .recipient_outputs
+            .len()
+            .saturating_add(self.custom_outputs.len())
+            .saturating_add(self.recipient_specs.len())
+            .saturating_add(pending_outputs.len())
+            .saturating_add(usize::from(fee_and_change.change.is_some())) >
+            MAX_TRANSACTION_OUTPUTS
+        {
+            return Err(TransactionBuilderError::ExceedsMaxOutputs(MAX_TRANSACTION_OUTPUTS));
+        }
         if self.change_required {
             self.check_offline_decision(&fee_and_change, pending_outputs)?;
         }
@@ -860,7 +896,8 @@ where KM: TransactionKeyManagerInterface
             .recipient_outputs
             .len()
             .saturating_add(self.custom_outputs.len())
-            .saturating_add(self.recipient_specs.len()) >
+            .saturating_add(self.recipient_specs.len())
+            .saturating_add(usize::from(fee_and_change.change.is_some())) >
             MAX_TRANSACTION_OUTPUTS
         {
             return Err(TransactionBuilderError::ExceedsMaxOutputs(MAX_TRANSACTION_OUTPUTS));
@@ -921,28 +958,38 @@ where KM: TransactionKeyManagerInterface
     /// The weight induced fee a change output would add. Fails if the change memo cannot be built, because then no
     /// change output can be.
     fn change_output_fee(&self, pending: &[PendingOutput]) -> Result<MicroMinotari, TransactionBuilderError> {
-        let memo_size = self.create_change_memo(MicroMinotari(0), pending)?.get_size();
-        self.change_output_fee_with_memo_size(memo_size)
+        Ok(self.change_output_weight_and_fee(pending)?.1)
     }
 
-    /// The weight induced fee of a change output whose memo is `memo_size` bytes.
-    fn change_output_fee_with_memo_size(&self, memo_size: usize) -> Result<MicroMinotari, TransactionBuilderError> {
+    fn change_output_weight_and_fee(
+        &self,
+        pending: &[PendingOutput],
+    ) -> Result<(usize, MicroMinotari), TransactionBuilderError> {
+        let memo_size = self.create_change_memo(MicroMinotari(0), pending)?.get_size();
+        let weight = self.change_output_weight_with_memo_size(memo_size)?;
+        Ok((weight, self.change_output_fee_for_weight(weight)))
+    }
+
+    /// Rounded features-and-scripts byte size of a change output whose memo is `memo_size` bytes.
+    fn change_output_weight_with_memo_size(&self, memo_size: usize) -> Result<usize, TransactionBuilderError> {
+        let to_err = |e: std::io::Error| TransactionBuilderError::InvalidSerializedSize(e.to_string());
         let fee_weighting = Fee::new(*self.consensus_constants.transaction_weight_params());
         let temp_script = script!(PushPubKey(Box::default()))?;
         let size = OutputFeatures::default()
             .get_serialized_size()
-            .map_err(|e| TransactionBuilderError::InvalidSerializedSize(e.to_string()))?
-            .saturating_add(
-                temp_script
-                    .get_serialized_size()
-                    .map_err(|e| TransactionBuilderError::InvalidSerializedSize(e.to_string()))?,
-            )
+            .map_err(to_err)?
+            .saturating_add(temp_script.get_serialized_size().map_err(to_err)?)
+            .saturating_add(Covenant::default().get_serialized_size().map_err(to_err)?)
             .saturating_add(memo_size);
-        let size = fee_weighting.weighting().round_up_features_and_scripts_size(size);
-        Ok(match self.fee_per_gram {
-            Some(fee_per_gram) => fee_weighting.calculate(fee_per_gram, 0, 0, 1, size),
+        Ok(fee_weighting.weighting().round_up_features_and_scripts_size(size))
+    }
+
+    fn change_output_fee_for_weight(&self, rounded_weight: usize) -> MicroMinotari {
+        let fee_weighting = Fee::new(*self.consensus_constants.transaction_weight_params());
+        match self.fee_per_gram {
+            Some(fee_per_gram) => fee_weighting.calculate(fee_per_gram, 0, 0, 1, rounded_weight),
             None => 0.into(),
-        })
+        }
     }
 
     /// Decide, once and for all, what this transaction's fee is and whether it carries change.
@@ -967,28 +1014,36 @@ where KM: TransactionKeyManagerInterface
                     sent: combined_sent,
                 })?;
 
-        let change_fee = match self.change_output_fee(pending) {
-            Ok(change_fee) => change_fee,
+        let (change_weight, change_fee) = match self.change_output_weight_and_fee(pending) {
+            Ok(pair) => pair,
             // The change memo cannot be built, so neither can a change output. That only matters if the remainder
             // could have paid for one: a change output with an empty memo is the cheapest there can be, so a
             // remainder no larger than that would have gone to the fee anyway and the transaction is unaffected.
             Err(e) => {
-                let cheapest_change_fee = self.change_output_fee_with_memo_size(0)?;
+                let cheapest_weight = self.change_output_weight_with_memo_size(0)?;
+                let cheapest_change_fee = self.change_output_fee_for_weight(cheapest_weight);
                 if remainder > cheapest_change_fee {
                     return Err(e);
                 }
-                cheapest_change_fee
+                (cheapest_weight, cheapest_change_fee)
             },
         };
-        let (fee, change) = match remainder.checked_sub(change_fee) {
+        let (fee, change, change_weight) = match remainder.checked_sub(change_fee) {
             // Not enough to cover a change output, so the remainder goes to the fee.
-            None | Some(MicroMinotari(0)) => (add_fee(fee_without_change, remainder)?, None),
-            Some(change) => (add_fee(fee_without_change, change_fee)?, Some(change)),
+            None | Some(MicroMinotari(0)) => (add_fee(fee_without_change, remainder)?, None, None),
+            Some(change) => (
+                add_fee(fee_without_change, change_fee)?,
+                Some(change),
+                Some(change_weight),
+            ),
         };
 
         Ok(FeeAndChange {
             fee,
             change,
+            change_weight,
+            fee_per_gram: self.fee_per_gram,
+            fee_input: self.fee,
             remainder,
             change_fee,
         })
@@ -1017,10 +1072,23 @@ where KM: TransactionKeyManagerInterface
 
         // we only set for the first output, otherwise the extra data gets too large. `build` appends the pending
         // recipients and then the spec outputs to the recipient outputs, so this is the order they will be in.
-        let pending_recipients = pending
+        let mut pending_recipients = pending
             .iter()
-            .filter_map(|p| p.recipient.as_ref().map(|address| (p.value, address.clone())))
+            .filter_map(|p| match &p.recipient {
+                PendingRecipient::None => None,
+                PendingRecipient::Address(address) => Some((p.value, address.clone())),
+                PendingRecipient::Burn => Some((p.value, TariAddress::default())),
+            })
             .collect::<Vec<_>>();
+        if self.tx_type == TxType::Burn &&
+            self.burn_commitment.is_none() &&
+            self.recipient_outputs.is_empty() &&
+            self.recipient_specs.is_empty() &&
+            pending_recipients.is_empty() &&
+            let Some(first) = pending.first()
+        {
+            pending_recipients.push((first.value, TariAddress::default()));
+        }
         let first_recipient = self
             .recipient_outputs
             .first()
@@ -1444,6 +1512,59 @@ where KM: TransactionKeyManagerInterface
         Ok(spec_outputs)
     }
 
+    fn check_caller_sender_offset_keys_drained(&self) -> Result<(), TransactionBuilderError> {
+        let pre_custom = self
+            .custom_outputs
+            .get(..self.custom_outputs_before_reserve)
+            .unwrap_or_default();
+        let post_custom = self
+            .custom_outputs
+            .get(self.custom_outputs_before_reserve..)
+            .unwrap_or_default();
+        let pre_recipients = self
+            .recipient_outputs
+            .get(..self.recipient_outputs_before_reserve)
+            .unwrap_or_default();
+        let post_recipients = self
+            .recipient_outputs
+            .get(self.recipient_outputs_before_reserve..)
+            .unwrap_or_default();
+
+        let mut remaining = 0usize;
+        for (idx, key_id) in self.caller_sender_offset_keys.iter().enumerate() {
+            if self
+                .caller_sender_offset_keys
+                .get(..idx)
+                .unwrap_or_default()
+                .contains(key_id)
+            {
+                continue;
+            }
+            let reserved_count = self.caller_sender_offset_keys.iter().filter(|k| *k == key_id).count();
+            let pre_count = pre_custom
+                .iter()
+                .chain(pre_recipients.iter().map(|r| &r.output))
+                .filter(|o| &o.sender_offset_key_id == key_id)
+                .count();
+            let post_count = post_custom
+                .iter()
+                .chain(post_recipients.iter().map(|r| &r.output))
+                .filter(|o| &o.sender_offset_key_id == key_id)
+                .count();
+            if post_count < reserved_count {
+                remaining = remaining.saturating_add(reserved_count.saturating_sub(post_count));
+            } else if pre_count.saturating_add(post_count) > reserved_count {
+                return Err(TransactionBuilderError::DuplicateSenderOffsetKey);
+            } else {
+                // Exact 1-to-1 match on post-reserve outputs and none on pre-reserve outputs.
+            }
+        }
+        if remaining > 0 {
+            return Err(TransactionBuilderError::SenderOffsetKeyPoolNotDrained { remaining });
+        }
+        Ok(())
+    }
+
     /// Build the transaction. This will return an error if the transaction is invalid.
     #[allow(clippy::too_many_lines)]
     // Ristretto point/scalar arithmetic, not integer arithmetic: these operators cannot overflow.
@@ -1454,28 +1575,20 @@ where KM: TransactionKeyManagerInterface
         let fee_and_change = self
             .fee_and_change
             .ok_or(TransactionBuilderError::SenderOffsetKeysNotReserved)?;
+        if self.fee_per_gram != fee_and_change.fee_per_gram || self.fee != fee_and_change.fee_input {
+            return Err(TransactionBuilderError::FeeModifiedAfterReserve);
+        }
         let FeeAndChange {
             fee: total_fee,
             change: change_amount,
+            change_weight: declared_change_weight,
             ..
         } = fee_and_change;
 
-        // Every key the reservation handed back is subtracted from the script offset, so one that never made it
-        // onto a published output would leave the offset unbalanced and the transaction unspendable.
-        let unplaced = self
-            .caller_sender_offset_keys
-            .iter()
-            .filter(|key_id| {
-                !self
-                    .custom_outputs
-                    .iter()
-                    .chain(self.recipient_outputs.iter().map(|r| &r.output))
-                    .any(|o| &&o.sender_offset_key_id == key_id)
-            })
-            .count();
-        if unplaced > 0 {
-            return Err(TransactionBuilderError::SenderOffsetKeyPoolNotDrained { remaining: unplaced });
-        }
+        // Every key the reservation handed back is subtracted once from the script offset, so one that never made it
+        // onto a published output - or was placed on more than one output - would leave the offset unbalanced and the
+        // transaction unspendable.
+        self.check_caller_sender_offset_keys_drained()?;
 
         // Everything the reservation charged for was either present then, declared then, or is a spec - and what
         // was declared has to be what actually arrived, not merely the same number of outputs.
@@ -1524,6 +1637,15 @@ where KM: TransactionKeyManagerInterface
                 });
             },
         };
+        if let (Some(change), Some(declared_weight)) = (&change_output, declared_change_weight) {
+            let actual_weight = self.rounded_weight(std::iter::once(measure_output(&change.output)?));
+            if actual_weight > declared_weight {
+                return Err(TransactionBuilderError::ChangeOutputWeightExceeded {
+                    declared_weight,
+                    actual_weight,
+                });
+            }
+        }
 
         let mut core_tx_builder = CoreTransactionBuilder::new();
 
@@ -2251,6 +2373,9 @@ mod test {
         let no_change = FeeAndChange {
             fee: fee + change_fee,
             change: None,
+            change_weight: None,
+            fee_per_gram: builder.fee_per_gram,
+            fee_input: builder.fee,
             remainder: change_fee,
             change_fee,
         };
@@ -4178,5 +4303,281 @@ mod test {
             tx.body.get_total_fee().unwrap(),
             finalized.payment_id.get_fee().unwrap()
         );
+    }
+
+    #[test]
+    #[allow(clippy::arithmetic_side_effects)]
+    fn change_output_fee_counts_covenant_byte_at_gram_boundary() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let input = create_test_input(MicroMinotari(100_000), 0, &key_manager, vec![], None);
+        let constants = create_consensus_constants(0);
+        let fee_per_gram = MicroMinotari(5);
+        // Pick a user payment id length so `features + script + memo_size` lands on a multiple of 16 bytes;
+        // the 1-byte serialized empty `Covenant` on the published change output pushes it into the next gram.
+        let base = OutputFeatures::default().get_serialized_size().unwrap() +
+            script!(PushPubKey(Box::default()))
+                .unwrap()
+                .get_serialized_size()
+                .unwrap();
+        let target_total = (base + 130).div_ceil(16) * 16;
+        let target_memo_size = target_total - base;
+        let payment_id_len = target_memo_size - 116;
+        let memo = MemoField::new_open(vec![b'a'; payment_id_len], TxType::PaymentToOther).unwrap();
+        let mut builder = TransactionBuilder::new(constants.clone(), key_manager, Network::LocalNet).unwrap();
+        builder
+            .with_fee_per_gram(fee_per_gram)
+            .with_memo(memo.clone())
+            .with_input(input)
+            .unwrap();
+        builder
+            .add_stealth_recipient(random_address(), MicroMinotari(10_000), OutputFeatures::default(), memo)
+            .unwrap();
+        builder.reserve_sender_offset_keys(&[]).unwrap();
+
+        let finalized = builder.build().unwrap();
+        assert!(finalized.change.is_some());
+        assert_validates(&finalized.transaction);
+
+        let body_fee = Fee::new(*constants.transaction_weight_params())
+            .calculate_body(fee_per_gram, &finalized.transaction.body)
+            .unwrap();
+        assert_eq!(finalized.fee, body_fee);
+    }
+
+    #[test]
+    #[allow(clippy::arithmetic_side_effects)]
+    fn l2_burn_with_memo_sizes_change_output_for_burn_hash_and_rejects_overflow_before_reserve() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let constants = create_consensus_constants(0);
+        let fee_per_gram = MicroMinotari(5);
+
+        // Case A: 32-byte payment id on an L2-bound burn (PendingOutput::custom_sender_offset + add_burn_recipient).
+        // The published change memo includes the 32-byte burn output hash (116 + 32 = 148 bytes -> 12 grams),
+        // whereas omitting the pending burn hash under-measures at 130 bytes (11 grams).
+        let user_memo = MemoField::new_open(vec![7u8; 32], TxType::Burn).unwrap();
+        let burn_memo = user_memo
+            .add_sender_address(random_address(), false, MicroMinotari::zero(), Some(TxType::Burn))
+            .unwrap();
+        let burn_features = OutputFeatures::create_burn_output();
+        let burn_size = recipient_output_features_and_scripts_size(
+            constants.transaction_weight_params(),
+            &burn_features,
+            &script!(Nop).unwrap(),
+            &Covenant::default(),
+            &burn_memo,
+        )
+        .unwrap();
+
+        let input = create_test_input(MicroMinotari(100_000), 0, &key_manager, vec![], None);
+        let (mask_key, _) = key_manager.get_next_commitment_mask_and_script_key().unwrap();
+        let r = key_manager.get_random_key(None, None).unwrap();
+        let negated_r = PrivateKey::default() - key_manager.get_private_key(&r.key_id).unwrap();
+        let claim_pk = random_address().public_spend_key().clone();
+        let recovery_key_id = TariKeyId::DHEncryptedData {
+            public_key: claim_pk,
+            private_key: r.key_id.clone().into(),
+        };
+        let burn_output = WalletOutputBuilder::new(MicroMinotari(10_000), mask_key.key_id)
+            .with_features(burn_features.clone())
+            .with_script(script!(Nop).unwrap())
+            .with_input_data(ExecutionStack::default())
+            .with_sender_offset_public_key(r.pub_key.clone())
+            .with_script_key(TariKeyId::Zero)
+            .with_minimum_value_promise(MicroMinotari::zero())
+            .encrypt_data_for_recovery(&key_manager, Some(&recovery_key_id), burn_memo.clone())
+            .unwrap()
+            .sign_metadata_signature(&key_manager, &r.key_id)
+            .unwrap()
+            .try_build(&key_manager)
+            .unwrap();
+
+        let mut builder = TransactionBuilder::new(constants.clone(), key_manager.clone(), Network::LocalNet).unwrap();
+        builder
+            .with_fee_per_gram(fee_per_gram)
+            .with_memo(burn_memo)
+            .with_tx_type(TxType::Burn)
+            .with_kernel_features(KernelFeatures::create_burn())
+            .with_host_derived_partial_script_offset(negated_r)
+            .with_input(input)
+            .unwrap();
+        builder
+            .reserve_sender_offset_keys(&[PendingOutput::custom_sender_offset(MicroMinotari(10_000), burn_size)])
+            .unwrap();
+        builder
+            .add_burn_recipient(burn_output, r.key_id, Some(recovery_key_id))
+            .unwrap();
+
+        let finalized = builder.build().unwrap();
+        assert_validates(&finalized.transaction);
+        assert_change_memo_names_published_recipients(&key_manager, &finalized);
+        let body_fee = Fee::new(*constants.transaction_weight_params())
+            .calculate_body(fee_per_gram, &finalized.transaction.body)
+            .unwrap();
+        assert_eq!(finalized.fee, body_fee);
+
+        // Case B: 150-byte payment id fits AddressAndData (225 <= 256) but overflows 1-hash TransactionInfo (266 >
+        // 256). Reservation must reject before minting keys rather than failing mid-build.
+        let long_memo = MemoField::new_open(vec![b'x'; 150], TxType::Burn)
+            .unwrap()
+            .add_sender_address(random_address(), false, MicroMinotari::zero(), Some(TxType::Burn))
+            .unwrap();
+        let mut over_builder =
+            TransactionBuilder::new(constants.clone(), key_manager.clone(), Network::LocalNet).unwrap();
+        let input2 = create_test_input(MicroMinotari(100_000), 0, &key_manager, vec![], None);
+        over_builder
+            .with_fee_per_gram(fee_per_gram)
+            .with_memo(long_memo)
+            .with_tx_type(TxType::Burn)
+            .with_kernel_features(KernelFeatures::create_burn())
+            .with_input(input2)
+            .unwrap();
+        let err = over_builder
+            .reserve_sender_offset_keys(&[
+                PendingOutput::custom_sender_offset(MicroMinotari(10_000), burn_size).for_burn()
+            ])
+            .unwrap_err();
+        assert!(
+            matches!(err, TransactionBuilderError::InvalidMemo(_)),
+            "expected InvalidMemo before reserving keys, got {err:?}"
+        );
+        assert_eq!(over_builder.phase, BuilderPhase::Collecting);
+    }
+
+    #[test]
+    #[allow(clippy::arithmetic_side_effects)]
+    fn undeclared_post_reserve_recipient_or_fee_change_and_duplicate_reserved_key_are_refused() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let constants = create_consensus_constants(0);
+
+        // 1. Attaching a recipient with a large embedded payment id when PendingOutput omitted `.for_recipient(...)`
+        //    grows the change output's weight past what the reservation charged for and must be refused.
+        let p = TestParams::new(&key_manager);
+        let input = create_test_input(MicroMinotari(100_000), 0, &key_manager, vec![], None);
+        let output = p
+            .create_output(
+                UtxoTestParams {
+                    value: MicroMinotari(10_000),
+                    ..Default::default()
+                },
+                &key_manager,
+            )
+            .unwrap();
+        let long_recipient = random_address().with_memo_field_payment_id(vec![9u8; 100]).unwrap();
+        let mut builder = TransactionBuilder::new(constants.clone(), key_manager.clone(), Network::LocalNet).unwrap();
+        builder.with_fee_per_gram(MicroMinotari(5)).with_input(input).unwrap();
+        let reserved = builder
+            .reserve_sender_offset_keys(&[PendingOutput::from_output(&output).unwrap()])
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut attached = output.clone();
+        attached.set_sender_offset_public_key(reserved.pub_key);
+        attached.set_metadata_signature(Default::default());
+        builder
+            .add_recipient(long_recipient, attached, reserved.key_id, None)
+            .unwrap();
+        let err = builder.build().unwrap_err();
+        assert!(
+            matches!(err, TransactionBuilderError::ChangeOutputWeightExceeded { .. }),
+            "expected ChangeOutputWeightExceeded, got {err:?}"
+        );
+
+        // 2. Placing a single reserved sender offset key on two outputs would publish 2*K against -1*k in script_offset
+        //    and must be refused at build time.
+        let p1 = TestParams::new(&key_manager);
+        let p2 = TestParams::new(&key_manager);
+        let out1 = p1
+            .create_output(UtxoTestParams::with_value(MicroMinotari(10_000)), &key_manager)
+            .unwrap();
+        let out2 = p2
+            .create_output(UtxoTestParams::with_value(MicroMinotari(10_000)), &key_manager)
+            .unwrap();
+        let input2 = create_test_input(MicroMinotari(100_000), 0, &key_manager, vec![], None);
+        let mut dup_builder =
+            TransactionBuilder::new(constants.clone(), key_manager.clone(), Network::LocalNet).unwrap();
+        dup_builder
+            .with_fee_per_gram(MicroMinotari(5))
+            .with_input(input2)
+            .unwrap();
+        let pending_one = PendingOutput::from_output(&out1).unwrap();
+        let pending_two = PendingOutput::custom_sender_offset(out2.value(), measure_output(&out2).unwrap());
+        let dup_key = dup_builder
+            .reserve_sender_offset_keys(&[pending_one, pending_two])
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut o1 = out1;
+        o1.set_sender_offset_public_key(dup_key.pub_key.clone());
+        o1.set_metadata_signature(Default::default());
+        let mut o2 = out2;
+        o2.set_sender_offset_public_key(dup_key.pub_key);
+        o2.set_metadata_signature(Default::default());
+        dup_builder.with_output(o1, dup_key.key_id.clone(), None).unwrap();
+        dup_builder.with_output(o2, dup_key.key_id, None).unwrap();
+        let err = dup_builder.build().unwrap_err();
+        assert!(
+            matches!(err, TransactionBuilderError::DuplicateSenderOffsetKey),
+            "expected DuplicateSenderOffsetKey, got {err:?}"
+        );
+
+        // 3. Changing fee_per_gram or fee after reserving keys must be refused rather than silently ignored.
+        let input3 = create_test_input(MicroMinotari(100_000), 0, &key_manager, vec![], None);
+        let mut fee_builder = TransactionBuilder::new(constants, key_manager, Network::LocalNet).unwrap();
+        fee_builder
+            .with_fee_per_gram(MicroMinotari(5))
+            .with_input(input3)
+            .unwrap();
+        fee_builder.reserve_sender_offset_keys(&[]).unwrap();
+        fee_builder.with_fee_per_gram(MicroMinotari(25));
+        let err = fee_builder.build().unwrap_err();
+        assert!(
+            matches!(err, TransactionBuilderError::FeeModifiedAfterReserve),
+            "expected FeeModifiedAfterReserve, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn max_transaction_outputs_counts_change_output_and_refuses_before_reserve() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let constants = create_consensus_constants(0);
+
+        // FeeNotSet must be caught before minting sender offset keys.
+        let mut no_fee = TransactionBuilder::new(constants.clone(), key_manager.clone(), Network::LocalNet).unwrap();
+        no_fee
+            .with_input(create_test_input(MicroMinotari(50_000), 0, &key_manager, vec![], None))
+            .unwrap();
+        let err = no_fee.reserve_sender_offset_keys(&[]).unwrap_err();
+        assert!(matches!(err, TransactionBuilderError::FeeNotSet), "got {err:?}");
+        assert_eq!(no_fee.phase, BuilderPhase::Collecting);
+
+        // MAX_TRANSACTION_OUTPUTS recipients + 1 change output = 501 total outputs > MAX_TRANSACTION_OUTPUTS.
+        let mut builder = TransactionBuilder::new(constants, key_manager.clone(), Network::LocalNet).unwrap();
+        builder
+            .with_fee_per_gram(MicroMinotari(1))
+            .with_input(create_test_input(
+                MicroMinotari(50_000_000),
+                0,
+                &key_manager,
+                vec![],
+                None,
+            ))
+            .unwrap();
+        let dest = random_address();
+        for _ in 0..MAX_TRANSACTION_OUTPUTS {
+            builder
+                .add_stealth_recipient(
+                    dest.clone(),
+                    MicroMinotari(1_000),
+                    OutputFeatures::default(),
+                    MemoField::new_empty(),
+                )
+                .unwrap();
+        }
+        let err = builder.reserve_sender_offset_keys(&[]).unwrap_err();
+        assert!(
+            matches!(err, TransactionBuilderError::ExceedsMaxOutputs(MAX_TRANSACTION_OUTPUTS)),
+            "expected ExceedsMaxOutputs({MAX_TRANSACTION_OUTPUTS}), got {err:?}"
+        );
+        assert_eq!(builder.phase, BuilderPhase::Collecting);
     }
 }
