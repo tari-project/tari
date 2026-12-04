@@ -21,7 +21,7 @@
 // USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{Arc, RwLock},
     time::Instant,
 };
@@ -57,7 +57,9 @@ use crate::{
         StatsResponse,
         TxStorageResponse,
         error::MempoolError,
+        kernel_set,
         reorg_pool::ReorgPool,
+        shrink_hashmap::shrink_hashmap,
         unconfirmed_pool::{
             HeightValidation,
             InsertOutcome,
@@ -85,6 +87,10 @@ pub const MAX_VALIDATION_ATTEMPTS: usize = 3;
 pub struct MempoolStorage {
     pub(crate) unconfirmed_pool: UnconfirmedPool,
     reorg_pool: ReorgPool,
+    /// Insertion heights of `ReorgPool` entries keyed by `kernel_set`, so selective descendant extraction during
+    /// `process_reorg` preserves the original expiry heights of untouched `ReorgPool` entries.
+    reorg_tx_heights: HashMap<Vec<PrivateKey>, u64>,
+    reorg_expiry_height: u64,
     validator: Arc<dyn TransactionValidator>,
     rules: BaseNodeConsensusManager,
     pub(crate) last_seen_height: u64,
@@ -100,9 +106,12 @@ impl MempoolStorage {
         rules: BaseNodeConsensusManager,
         validator: Box<dyn TransactionValidator>,
     ) -> Self {
+        let reorg_expiry_height = config.reorg_pool.expiry_height;
         Self {
             unconfirmed_pool: UnconfirmedPool::new(config.unconfirmed_pool),
             reorg_pool: ReorgPool::new(config.reorg_pool),
+            reorg_tx_heights: HashMap::new(),
+            reorg_expiry_height,
             validator: Arc::from(validator),
             rules,
             last_seen_height: 0,
@@ -575,17 +584,61 @@ impl MempoolStorage {
 
     // Insert a set of new transactions into the UTxPool, parents in the batch before their children.
     fn insert_txs(&mut self, txs: Vec<Arc<Transaction>>) -> Result<i64, UnconfirmedPoolError> {
+        self.insert_txs_with_reorg_fallback(txs, &HashMap::new())
+    }
+
+    /// Re-inserts `txs` in topological order. If an extracted `ReorgPool` descendant in `extracted_heights` is still
+    /// orphaned only because another parent remains in `self.reorg_pool` (from an earlier un-reorged block), it is
+    /// returned to `self.reorg_pool` at its original insertion height rather than dropped.
+    fn insert_txs_with_reorg_fallback(
+        &mut self,
+        txs: Vec<Arc<Transaction>>,
+        extracted_heights: &HashMap<Vec<PrivateKey>, u64>,
+    ) -> Result<i64, UnconfirmedPoolError> {
         // Fetching the tip reads the database, which is not worth doing under the write lock for nothing
         if txs.is_empty() {
             return Ok(0);
         }
         let tip = self.chain_tip();
         let total = txs.len();
+        let mut reorg_outputs: Option<HashSet<HashOutput>> = None;
         let (mut stored, mut orphans, mut spent) = (0usize, 0usize, 0usize);
         for tx in topo_order(txs) {
-            match self.insert(tx, tip.as_ref())? {
+            match self.insert(tx.clone(), tip.as_ref())? {
                 TxStorageResponse::UnconfirmedPool => stored = stored.saturating_add(1),
-                TxStorageResponse::NotStoredOrphan => orphans = orphans.saturating_add(1),
+                TxStorageResponse::NotStoredOrphan => {
+                    if !extracted_heights.is_empty() &&
+                        let Some(set) = kernel_set(&tx) &&
+                        let Some(&orig_height) = extracted_heights.get(&set)
+                    {
+                        let outputs = reorg_outputs.get_or_insert_with(|| {
+                            self.reorg_pool
+                                .snapshot()
+                                .iter()
+                                .flat_map(|reorg_tx| reorg_tx.body.outputs().iter())
+                                .filter(|output| !output.is_burned())
+                                .map(|output| output.hash())
+                                .collect()
+                        });
+                        let waiting_on_reorg_parent = tx.body.inputs().iter().any(|input| {
+                            let hash = input.output_hash();
+                            !self.unconfirmed_pool.contains_all_outputs(std::slice::from_ref(&hash)) &&
+                                outputs.contains(&hash)
+                        });
+                        if waiting_on_reorg_parent {
+                            outputs.extend(
+                                tx.body
+                                    .outputs()
+                                    .iter()
+                                    .filter(|output| !output.is_burned())
+                                    .map(|output| output.hash()),
+                            );
+                            self.insert_into_reorg_pool(orig_height, vec![tx]);
+                            continue;
+                        }
+                    }
+                    orphans = orphans.saturating_add(1);
+                },
                 TxStorageResponse::NotStoredAlreadySpent => spent = spent.saturating_add(1),
                 _ => {},
             }
@@ -596,6 +649,23 @@ impl MempoolStorage {
             total.saturating_sub(stored).saturating_sub(orphans).saturating_sub(spent)
         );
         Ok(i64::try_from(spent).unwrap_or(i64::MAX))
+    }
+
+    fn insert_into_reorg_pool(&mut self, height: u64, txs: Vec<Arc<Transaction>>) {
+        let mut seen = HashSet::new();
+        for tx in &txs {
+            if !self.reorg_pool.has_transaction(tx) &&
+                let Some(set) = kernel_set(tx) &&
+                seen.insert(set.clone())
+            {
+                self.reorg_tx_heights.insert(set, height);
+            }
+        }
+        self.reorg_pool.insert_all(height, txs);
+        if let Some(expired_height) = height.checked_sub(self.reorg_expiry_height) {
+            self.reorg_tx_heights
+                .retain(|_, stored_height| *stored_height != expired_height);
+        }
     }
 
     /// Update the Mempool based on the received published block.
@@ -623,8 +693,7 @@ impl MempoolStorage {
             published_block.body.to_counts_string()
         );
         let timer = Instant::now();
-        self.reorg_pool
-            .insert_all(published_block.header.height, removed_transactions);
+        self.insert_into_reorg_pool(published_block.header.height, removed_transactions);
         debug!(
             target: LOG_TARGET,
             "Transactions added to reorg pool in {:.2?} for block #{} ({}) {}",
@@ -698,6 +767,7 @@ impl MempoolStorage {
         let timer = Instant::now();
         self.unconfirmed_pool.compact();
         self.reorg_pool.compact();
+        shrink_hashmap(&mut self.reorg_tx_heights);
 
         self.last_seen_height = published_block.header.height;
         self.last_seen_hash = published_block.header.hash();
@@ -750,9 +820,7 @@ impl MempoolStorage {
             failed_block.header.height,
             failed_block.hash().to_hex()
         );
-        let txs = self
-            .unconfirmed_pool
-            .remove_published_and_discard_deprecated_transactions(failed_block)?;
+        let txs = self.unconfirmed_pool.remove_failed_block_transactions(failed_block)?;
 
         // Reinsert them to validate if they are still valid
         self.insert_txs(txs)
@@ -774,17 +842,19 @@ impl MempoolStorage {
 
         // Drain the unconfirmed pool and remove re-orged transactions from the reorg pool, then re-submit them as one
         // batch (reorg pool first, then drained unconfirmed pool) so that parents in either pool are restored before
-        // their children.
+        // their children. Transitive descendants in the reorg pool whose parent outputs are restored by this reorg
+        // (despite having no mined kernel of their own) are extracted and revalidated alongside their parents.
         let removed_txs = self.unconfirmed_pool.drain_all_mempool_transactions();
         let num_removed_txs = removed_txs.len();
         let mut txs = self
             .reorg_pool
             .remove_reorged_txs_and_discard_double_spends(removed_blocks, new_blocks);
+        let extracted_heights = self.take_restorable_reorg_descendants(&mut txs, &removed_txs, new_blocks);
         let num_reorg_txs = txs.len();
         txs.extend(removed_txs);
 
         let num_invalid_txs = self
-            .insert_txs(txs)
+            .insert_txs_with_reorg_fallback(txs, &extracted_heights)
             .map_err(|e| MempoolError::InternalError(e.to_string()))?;
 
         if num_invalid_txs > 0 {
@@ -808,6 +878,112 @@ impl MempoolStorage {
         Ok(())
     }
 
+    /// Extracts transitive descendants from `self.reorg_pool` whose spent inputs overlap outputs restored by the reorg
+    /// (`reorg_txs`, drained `unconfirmed_txs`, or unspent outputs in `new_blocks`), appending them to `reorg_txs` and
+    /// preserving untouched `ReorgPool` entries at their original insertion heights.
+    fn take_restorable_reorg_descendants(
+        &mut self,
+        reorg_txs: &mut Vec<Arc<Transaction>>,
+        unconfirmed_txs: &[Arc<Transaction>],
+        new_blocks: &[Arc<Block>],
+    ) -> HashMap<Vec<PrivateKey>, u64> {
+        if self.reorg_pool.len() == 0 {
+            self.reorg_tx_heights.clear();
+            return HashMap::new();
+        }
+        let snapshot = self.reorg_pool.snapshot();
+        let spent_in_new_blocks = new_blocks
+            .iter()
+            .flat_map(|block| block.body.inputs().iter().map(|input| input.output_hash()))
+            .collect::<HashSet<_>>();
+        let mut available_outputs = reorg_txs
+            .iter()
+            .chain(unconfirmed_txs.iter())
+            .flat_map(|tx| tx.body.outputs().iter())
+            .filter(|output| !output.is_burned())
+            .map(|output| output.hash())
+            .chain(
+                new_blocks
+                    .iter()
+                    .flat_map(|block| block.body.outputs().iter())
+                    .filter(|output| !output.is_burned())
+                    .map(|output| output.hash())
+                    .filter(|hash| !spent_in_new_blocks.contains(hash)),
+            )
+            .collect::<HashSet<_>>();
+        let has_match = !available_outputs.is_empty() &&
+            snapshot.iter().any(|tx| {
+                tx.body
+                    .inputs()
+                    .iter()
+                    .any(|input| available_outputs.contains(&input.output_hash()))
+            });
+        if !has_match {
+            let live_sets = snapshot.iter().filter_map(|tx| kernel_set(tx)).collect::<HashSet<_>>();
+            self.reorg_tx_heights.retain(|set, _| live_sets.contains(set));
+            return HashMap::new();
+        }
+
+        let pool_txs = self.reorg_pool.clear_and_retrieve_all();
+        let mut extracted_flags = vec![false; pool_txs.len()];
+        loop {
+            let mut progressed = false;
+            for (idx, tx) in pool_txs.iter().enumerate() {
+                if extracted_flags.get(idx).copied().unwrap_or(true) {
+                    continue;
+                }
+                if tx
+                    .body
+                    .inputs()
+                    .iter()
+                    .any(|input| available_outputs.contains(&input.output_hash()))
+                {
+                    if let Some(flag) = extracted_flags.get_mut(idx) {
+                        *flag = true;
+                    }
+                    available_outputs.extend(
+                        tx.body
+                            .outputs()
+                            .iter()
+                            .filter(|output| !output.is_burned())
+                            .map(|output| output.hash()),
+                    );
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+
+        let mut kept_by_height = BTreeMap::<u64, Vec<Arc<Transaction>>>::new();
+        let mut kept_heights = HashMap::<Vec<PrivateKey>, u64>::new();
+        let mut extracted_heights = HashMap::<Vec<PrivateKey>, u64>::new();
+        for (idx, tx) in pool_txs.into_iter().enumerate() {
+            let set = kernel_set(&tx);
+            let height = set
+                .as_ref()
+                .and_then(|s| self.reorg_tx_heights.get(s).copied())
+                .unwrap_or(self.last_seen_height);
+            if extracted_flags.get(idx).copied().unwrap_or(false) {
+                if let Some(s) = set {
+                    extracted_heights.insert(s, height);
+                }
+                reorg_txs.push(tx);
+            } else {
+                if let Some(s) = set {
+                    kept_heights.insert(s, height);
+                }
+                kept_by_height.entry(height).or_default().push(tx);
+            }
+        }
+        self.reorg_tx_heights = kept_heights;
+        for (height, batch) in kept_by_height {
+            self.reorg_pool.insert_all(height, batch);
+        }
+        extracted_heights
+    }
+
     /// After a sync event, we need to try to add in all the transaction form the reorg pool.
     pub fn process_sync(&mut self) -> Result<(), MempoolError> {
         self.chain_generation = self.chain_generation.wrapping_add(1);
@@ -816,6 +992,7 @@ impl MempoolStorage {
         // state has changed, but we dont have the data to know what. One batch, so that a child is re-inserted after
         // its parent from either pool.
         let mut txs = self.reorg_pool.clear_and_retrieve_all();
+        self.reorg_tx_heights.clear();
         txs.extend(self.unconfirmed_pool.drain_all_mempool_transactions());
         self.insert_txs(txs)
             .map_err(|e| MempoolError::InternalError(e.to_string()))?;
@@ -3597,5 +3774,413 @@ mod test {
             storage.read().unwrap().has_transaction(&child).unwrap(),
             TxStorageResponse::UnconfirmedPool
         );
+    }
+
+    #[test]
+    fn clear_transactions_for_failed_block_drops_descendants_of_invalid_parent_and_keeps_valid_chains() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let (invalid_parent, invalid_outputs) = create_tx_with_outputs(&key_manager);
+        let orphaned_child = spending(&create_tx(&key_manager), &invalid_outputs[0], &key_manager);
+        let (valid_parent, valid_outputs) = create_tx_with_outputs(&key_manager);
+        let valid_child = spending(&create_tx(&key_manager), &valid_outputs[0], &key_manager);
+        let valid_parent_output_hash = valid_outputs[0].output_hash();
+        let invalid_parent_output_hash = invalid_outputs[0].output_hash();
+
+        let validator = ScriptedValidator::new(
+            vec![
+                // Initial inserts: invalid_parent, orphaned_child, valid_parent, valid_child
+                Ok(()),
+                Err(ValidationError::UnknownInputs(vec![invalid_parent_output_hash])),
+                Ok(()),
+                Err(ValidationError::UnknownInputs(vec![valid_parent_output_hash])),
+                // Re-validation after failed block (`topo_order` visits roots first, then children):
+                // invalid_parent fails, valid_parent succeeds, orphaned_child sees UnknownInputs (now orphaned),
+                // valid_child sees UnknownInputs (still backed by valid_parent)
+                Err(ValidationError::ContainsSTxO),
+                Ok(()),
+                Err(ValidationError::UnknownInputs(vec![invalid_parent_output_hash])),
+                Err(ValidationError::UnknownInputs(vec![valid_parent_output_hash])),
+            ],
+            vec![FixedHash::zero()],
+        );
+        let storage = create_storage(&validator);
+        for tx in [&invalid_parent, &orphaned_child, &valid_parent, &valid_child] {
+            let response = storage.write().unwrap().insert(tx.clone(), None).unwrap();
+            assert_eq!(response, TxStorageResponse::UnconfirmedPool);
+        }
+
+        let failed_block = Block::new(
+            tari_node_components::blocks::BlockHeader::new(0),
+            tari_transaction_components::aggregated_body::AggregateBody::new_unsorted(
+                [invalid_parent.body.inputs().clone(), valid_parent.body.inputs().clone()].concat(),
+                [
+                    invalid_parent.body.outputs().clone(),
+                    valid_parent.body.outputs().clone(),
+                ]
+                .concat(),
+                [
+                    invalid_parent.body.kernels().clone(),
+                    valid_parent.body.kernels().clone(),
+                ]
+                .concat(),
+            ),
+        );
+        storage
+            .write()
+            .unwrap()
+            .clear_transactions_for_failed_block(&failed_block)
+            .unwrap();
+
+        let lock = storage.read().unwrap();
+        assert_eq!(
+            lock.has_transaction(&invalid_parent).unwrap(),
+            TxStorageResponse::NotStored(None)
+        );
+        assert_eq!(
+            lock.has_transaction(&orphaned_child).unwrap(),
+            TxStorageResponse::NotStored(None)
+        );
+        assert_eq!(
+            lock.has_transaction(&valid_parent).unwrap(),
+            TxStorageResponse::UnconfirmedPool
+        );
+        assert_eq!(
+            lock.has_transaction(&valid_child).unwrap(),
+            TxStorageResponse::UnconfirmedPool
+        );
+        assert_eq!(lock.unconfirmed_pool.len(), 2);
+        assert!(lock.unconfirmed_pool.check_data_consistency());
+    }
+
+    #[tokio::test]
+    async fn process_published_block_moves_double_spent_descendants_to_reorg_pool_and_restores_on_sync() {
+        use tari_transaction_components::{test_helpers::spend_utxos, txn_schema};
+
+        let (mut blockchain, mempool, coinbase_1, _coinbase_2, block_3) = setup_three_block_chain_and_mempool();
+
+        let (tx_mined, mined_outputs) = spend_utxos(
+            txn_schema!(from: vec![coinbase_1.clone()], to: vec![MicroMinotari(2_000_000)], fee: MicroMinotari(100)),
+            &blockchain.km,
+        );
+        let (tx_mined_child, _) = spend_utxos(
+            txn_schema!(from: vec![mined_outputs[0].clone()], to: vec![MicroMinotari(1_000_000)], fee: MicroMinotari(100)),
+            &blockchain.km,
+        );
+        let (tx_double_spend, ds_outputs) = spend_utxos(
+            txn_schema!(from: vec![coinbase_1], to: vec![MicroMinotari(2_000_000)], fee: MicroMinotari(200)),
+            &blockchain.km,
+        );
+        let (tx_ds_child, ds_child_outputs) = spend_utxos(
+            txn_schema!(from: vec![ds_outputs[0].clone()], to: vec![MicroMinotari(1_000_000)], fee: MicroMinotari(100)),
+            &blockchain.km,
+        );
+        let (tx_ds_grandchild, _) = spend_utxos(
+            txn_schema!(from: vec![ds_child_outputs[0].clone()], to: vec![MicroMinotari(500_000)], fee: MicroMinotari(100)),
+            &blockchain.km,
+        );
+
+        let tx_mined = Arc::new(tx_mined);
+        let tx_mined_child = Arc::new(tx_mined_child);
+        let tx_double_spend = Arc::new(tx_double_spend);
+        let tx_ds_child = Arc::new(tx_ds_child);
+        let tx_ds_grandchild = Arc::new(tx_ds_grandchild);
+
+        for tx in [
+            &tx_mined,
+            &tx_mined_child,
+            &tx_double_spend,
+            &tx_ds_child,
+            &tx_ds_grandchild,
+        ] {
+            assert_eq!(
+                mempool.insert((*tx).clone()).await.unwrap(),
+                TxStorageResponse::UnconfirmedPool
+            );
+        }
+
+        // Mining `tx_mined` double-spends `tx_double_spend`; its descendants (`tx_ds_child`, `tx_ds_grandchild`) must
+        // not stay stranded in `UnconfirmedPool`, while `tx_mined_child` (spending a newly mined UTXO) must stay.
+        let (block_4a, _) = blockchain
+            .add_next_tip(crate::block_spec!("4a->3", transactions: vec![(*tx_mined).clone()]))
+            .unwrap();
+        mempool.process_published_block(block_4a.to_arc_block()).await.unwrap();
+
+        assert_eq!(
+            mempool.has_transaction(tx_mined.clone()).await.unwrap(),
+            TxStorageResponse::ReorgPool
+        );
+        assert_eq!(
+            mempool.has_transaction(tx_mined_child.clone()).await.unwrap(),
+            TxStorageResponse::UnconfirmedPool
+        );
+        assert_eq!(
+            mempool.has_transaction(tx_double_spend.clone()).await.unwrap(),
+            TxStorageResponse::ReorgPool
+        );
+        assert_eq!(
+            mempool.has_transaction(tx_ds_child.clone()).await.unwrap(),
+            TxStorageResponse::ReorgPool
+        );
+        assert_eq!(
+            mempool.has_transaction(tx_ds_grandchild.clone()).await.unwrap(),
+            TxStorageResponse::ReorgPool
+        );
+        let stats = mempool.stats().await.unwrap();
+        assert_eq!(stats.unconfirmed_txs, 1);
+        assert_eq!(stats.reorg_txs, 4);
+
+        // Reorging `block_4a` out onto an empty fork restores `tx_mined` and `tx_mined_child`, and a sync restores the
+        // entire competing chain (`tx_double_spend -> tx_ds_child -> tx_ds_grandchild`) from the reorg pool in
+        // topological order.
+        let new_blocks = reorg_onto_two_block_fork(&mut blockchain, block_3);
+        mempool
+            .process_reorg(vec![block_4a.to_arc_block()], new_blocks)
+            .await
+            .unwrap();
+        assert_eq!(
+            mempool.has_transaction(tx_mined.clone()).await.unwrap(),
+            TxStorageResponse::UnconfirmedPool
+        );
+        assert_eq!(
+            mempool.has_transaction(tx_mined_child.clone()).await.unwrap(),
+            TxStorageResponse::UnconfirmedPool
+        );
+
+        mempool.process_sync().await.unwrap();
+        for tx in [
+            &tx_mined,
+            &tx_mined_child,
+            &tx_double_spend,
+            &tx_ds_child,
+            &tx_ds_grandchild,
+        ] {
+            assert_eq!(
+                mempool.has_transaction((*tx).clone()).await.unwrap(),
+                TxStorageResponse::UnconfirmedPool
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn process_reorg_restores_evicted_descendants_of_reorged_aggregate_without_sync() {
+        use tari_transaction_components::{aggregated_body::AggregateBody, test_helpers::spend_utxos, txn_schema};
+
+        let (mut blockchain, mempool, coinbase_1, coinbase_2, _block_3) = setup_three_block_chain_and_mempool();
+
+        // Mine an earlier transaction in block 4 so `ReorgPool` already holds an un-reorged entry at height 4.
+        let (tx_kept_in_reorg, setup_outputs) = spend_utxos(
+            txn_schema!(from: vec![coinbase_1], to: vec![MicroMinotari(2_000_000), MicroMinotari(2_000_000)], fee: MicroMinotari(100)),
+            &blockchain.km,
+        );
+        let tx_kept_in_reorg = Arc::new(tx_kept_in_reorg);
+        assert_eq!(
+            mempool.insert(tx_kept_in_reorg.clone()).await.unwrap(),
+            TxStorageResponse::UnconfirmedPool
+        );
+        let (block_4, _) = blockchain
+            .add_next_tip(crate::block_spec!("4->3", transactions: vec![(*tx_kept_in_reorg).clone()]))
+            .unwrap();
+        mempool.process_published_block(block_4.to_arc_block()).await.unwrap();
+
+        // Pool holds aggregate `A + B`, `tx_child` spending `B`'s output, and `tx_grandchild` spending `tx_child`'s
+        // output.
+        let (tx_a, _) = spend_utxos(
+            txn_schema!(from: vec![setup_outputs[0].clone()], to: vec![MicroMinotari(1_000_000)], fee: MicroMinotari(100)),
+            &blockchain.km,
+        );
+        let (tx_b, b_outputs) = spend_utxos(
+            txn_schema!(from: vec![coinbase_2], to: vec![MicroMinotari(2_000_000)], fee: MicroMinotari(100)),
+            &blockchain.km,
+        );
+        let tx_ab = aggregate_two_transactions(&tx_a, &tx_b);
+        let (tx_child, child_outputs) = spend_utxos(
+            txn_schema!(from: vec![b_outputs[0].clone()], to: vec![MicroMinotari(1_000_000)], fee: MicroMinotari(500)),
+            &blockchain.km,
+        );
+        let (tx_grandchild, _) = spend_utxos(
+            txn_schema!(from: vec![child_outputs[0].clone()], to: vec![MicroMinotari(500_000)], fee: MicroMinotari(500)),
+            &blockchain.km,
+        );
+        let (tx_child, tx_grandchild) = (Arc::new(tx_child), Arc::new(tx_grandchild));
+        for tx in [&tx_ab, &tx_child, &tx_grandchild] {
+            assert_eq!(
+                mempool.insert((*tx).clone()).await.unwrap(),
+                TxStorageResponse::UnconfirmedPool
+            );
+        }
+
+        // Mining only `A` in block 5a moves `A + B`, `tx_child`, and `tx_grandchild` into `ReorgPool`.
+        let (block_5a, _) = blockchain
+            .add_next_tip(crate::block_spec!("5a->4", transactions: vec![tx_a]))
+            .unwrap();
+        mempool.process_published_block(block_5a.to_arc_block()).await.unwrap();
+        for tx in [&tx_kept_in_reorg, &tx_ab, &tx_child, &tx_grandchild] {
+            assert_eq!(
+                mempool.has_transaction((*tx).clone()).await.unwrap(),
+                TxStorageResponse::ReorgPool
+            );
+        }
+
+        // Replacing block 5a with an empty fork restores `A + B`, `tx_child`, and `tx_grandchild` without
+        // `process_sync`.
+        let new_blocks = reorg_onto_two_block_fork(&mut blockchain, block_4);
+        mempool
+            .process_reorg(vec![block_5a.to_arc_block()], new_blocks.clone())
+            .await
+            .unwrap();
+        for tx in [&tx_ab, &tx_child, &tx_grandchild] {
+            assert_eq!(
+                mempool.has_transaction((*tx).clone()).await.unwrap(),
+                TxStorageResponse::UnconfirmedPool
+            );
+        }
+        assert_eq!(
+            mempool.has_transaction(tx_kept_in_reorg.clone()).await.unwrap(),
+            TxStorageResponse::ReorgPool
+        );
+        let stats = mempool.stats().await.unwrap();
+        assert_eq!((stats.unconfirmed_txs, stats.reorg_txs), (3, 1));
+
+        let tip = new_blocks.last().unwrap();
+        let next_height = tip.header.height.saturating_add(1);
+        let max_weight = create_consensus_rules()
+            .consensus_constants(next_height)
+            .max_block_transaction_weight();
+        let retrieved = mempool
+            .retrieve(max_weight, next_height, tip.header.hash())
+            .await
+            .unwrap();
+        assert_eq!(retrieved.len(), 3);
+        assert!(
+            retrieved
+                .iter()
+                .all(|tx| [&tx_ab, &tx_child, &tx_grandchild].contains(&tx))
+        );
+
+        // `tx_kept_in_reorg` keeps its original height 4 (`expiry_height = 5`), expiring only at height 9.
+        let empty_at = |height: u64| {
+            let mut header = tari_node_components::blocks::BlockHeader::new(0);
+            header.height = height;
+            Arc::new(Block::new(header, AggregateBody::empty()))
+        };
+        for height in [7u64, 8u64] {
+            mempool.process_published_block(empty_at(height)).await.unwrap();
+            assert_eq!(
+                mempool.has_transaction(tx_kept_in_reorg.clone()).await.unwrap(),
+                TxStorageResponse::ReorgPool
+            );
+        }
+        mempool.process_published_block(empty_at(9)).await.unwrap();
+        assert_eq!(
+            mempool.has_transaction(tx_kept_in_reorg).await.unwrap(),
+            TxStorageResponse::NotStored(None)
+        );
+    }
+
+    fn block_with_txs(height: u64, txs: &[&Transaction]) -> Arc<Block> {
+        let mut header = tari_node_components::blocks::BlockHeader::new(0);
+        header.height = height;
+        Arc::new(Block::new(
+            header,
+            tari_transaction_components::aggregated_body::AggregateBody::new_unsorted(
+                txs.iter().flat_map(|tx| tx.body.inputs().iter().cloned()).collect(),
+                txs.iter().flat_map(|tx| tx.body.outputs().iter().cloned()).collect(),
+                txs.iter().flat_map(|tx| tx.body.kernels().iter().cloned()).collect(),
+            ),
+        ))
+    }
+
+    #[test]
+    fn process_reorg_drops_invalidated_descendant_and_retains_one_waiting_on_unreorged_parent() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let (tx_a, (tx_b, b_outputs)) = (create_tx(&key_manager), create_tx_with_outputs(&key_manager));
+        let tx_ab = aggregate_two_transactions(&tx_a, &tx_b);
+        let (tx_c, (tx_d, d_outputs)) = (create_tx(&key_manager), create_tx_with_outputs(&key_manager));
+        let tx_cd = aggregate_two_transactions(&tx_c, &tx_d);
+        let (tx_e, (tx_f, f_outputs)) = (create_tx(&key_manager), create_tx_with_outputs(&key_manager));
+        let tx_ef = aggregate_two_transactions(&tx_e, &tx_f);
+
+        let diamond_base = create_tx(&key_manager);
+        let mut diamond_tx = Transaction::new(
+            vec![
+                b_outputs[0].to_transaction_input(&key_manager).unwrap(),
+                d_outputs[0].to_transaction_input(&key_manager).unwrap(),
+            ],
+            diamond_base.body.outputs().clone(),
+            diamond_base.body.kernels().clone(),
+            diamond_base.offset.clone(),
+            diamond_base.script_offset.clone(),
+        );
+        diamond_tx.body.sort();
+        let diamond_child = Arc::new(diamond_tx);
+        let invalid_child = spending(&create_tx(&key_manager), &f_outputs[0], &key_manager);
+
+        let (b_hash, d_hash, f_hash) = (
+            b_outputs[0].output_hash(),
+            d_outputs[0].output_hash(),
+            f_outputs[0].output_hash(),
+        );
+        let validator = ScriptedValidator::new(
+            vec![
+                // Initial inserts: tx_ab, tx_cd, diamond_child, tx_ef, invalid_child
+                Ok(()),
+                Ok(()),
+                Err(ValidationError::UnknownInputs(vec![b_hash, d_hash])),
+                Ok(()),
+                Err(ValidationError::UnknownInputs(vec![f_hash])),
+                // Reorg of block 2 (`tx_cd` succeeds, `tx_ef` fails, `diamond_child` stays in ReorgPool via `tx_ab`,
+                // `invalid_child` is dropped)
+                Ok(()),
+                Err(ValidationError::ContainsSTxO),
+                Err(ValidationError::UnknownInputs(vec![b_hash, d_hash])),
+                Err(ValidationError::UnknownInputs(vec![f_hash])),
+                // Reorg of block 1 (`tx_cd`, `tx_ab`, `diamond_child` all succeed)
+                Ok(()),
+                Ok(()),
+                Err(ValidationError::UnknownInputs(vec![b_hash, d_hash])),
+            ],
+            vec![FixedHash::zero()],
+        );
+        let storage = create_storage(&validator);
+        for tx in [&tx_ab, &tx_cd, &diamond_child, &tx_ef, &invalid_child] {
+            let res = storage.write().unwrap().insert((*tx).clone(), None).unwrap();
+            assert_eq!(res, TxStorageResponse::UnconfirmedPool);
+        }
+
+        let block_1 = block_with_txs(1, &[&tx_a]);
+        let block_2 = block_with_txs(2, &[&tx_c, &tx_e]);
+        storage.write().unwrap().process_published_block(&block_1).unwrap();
+        storage.write().unwrap().process_published_block(&block_2).unwrap();
+
+        storage
+            .write()
+            .unwrap()
+            .process_reorg(std::slice::from_ref(&block_2), &[])
+            .unwrap();
+        assert_eq!(
+            storage.read().unwrap().has_transaction(&tx_cd).unwrap(),
+            TxStorageResponse::UnconfirmedPool
+        );
+        assert_eq!(
+            storage.read().unwrap().has_transaction(&diamond_child).unwrap(),
+            TxStorageResponse::ReorgPool
+        );
+        assert_eq!(
+            storage.read().unwrap().has_transaction(&invalid_child).unwrap(),
+            TxStorageResponse::NotStored(None)
+        );
+
+        storage
+            .write()
+            .unwrap()
+            .process_reorg(std::slice::from_ref(&block_1), &[])
+            .unwrap();
+        for tx in [&tx_ab, &tx_cd, &diamond_child] {
+            assert_eq!(
+                storage.read().unwrap().has_transaction(tx).unwrap(),
+                TxStorageResponse::UnconfirmedPool
+            );
+        }
+        assert_eq!(storage.read().unwrap().reorg_pool.len(), 0);
     }
 }
