@@ -1605,6 +1605,7 @@ mod tests {
         fn undo_exit_returns_not_found_without_looping_when_seek_passes_last_exit_or_max_epoch() {
             use std::{sync::mpsc, thread, time::Duration};
 
+            let (ready_tx, ready_rx) = mpsc::channel();
             let (tx, rx) = mpsc::channel();
             thread::spawn(move || {
                 let db = TempLmdbDatabase::with_dbs(DBS);
@@ -1615,6 +1616,7 @@ mod tests {
                 let nodes = insert_n_vns(&store, 1, 0, 3, None);
                 store.exit(None, &nodes[0].public_key, VnEpoch(11)).unwrap();
                 store.exit(None, &nodes[1].public_key, VnEpoch(13)).unwrap();
+                let _ignore = ready_tx.send(());
 
                 let past_end = store.undo_exit(None, VnEpoch(110), &Default::default());
                 assert!(past_end.unwrap_err().is_value_not_found());
@@ -1633,7 +1635,8 @@ mod tests {
                 let _ignore = tx.send(());
             });
 
-            rx.recv_timeout(Duration::from_millis(500))
+            ready_rx.recv().expect("worker panicked during LMDB setup");
+            rx.recv_timeout(Duration::from_secs(5))
                 .expect("undo_exit hung instead of returning ValueNotFound");
         }
 
@@ -1700,6 +1703,7 @@ mod tests {
         fn max_epoch_exit_boundary_terminates_and_marks_exit_applied() {
             use std::{sync::mpsc, thread, time::Duration};
 
+            let (ready_tx, ready_rx) = mpsc::channel();
             let (tx, rx) = mpsc::channel();
             thread::spawn(move || {
                 let db = TempLmdbDatabase::with_dbs(DBS);
@@ -1707,6 +1711,7 @@ mod tests {
                 let store = create_store(&db, &txn);
                 let node = insert_n_vns(&store, 1, 0, 1, None).remove(0);
                 store.exit(None, &node.public_key, VnEpoch(u64::MAX)).unwrap();
+                let _ignore = ready_tx.send(());
 
                 assert!(
                     store
@@ -1725,7 +1730,8 @@ mod tests {
                 let _ignore = tx.send(());
             });
 
-            rx.recv_timeout(Duration::from_millis(500))
+            ready_rx.recv().expect("worker panicked during LMDB setup");
+            rx.recv_timeout(Duration::from_secs(5))
                 .expect("get_next_exit_epoch hung at VnEpoch(u64::MAX)");
         }
     }
