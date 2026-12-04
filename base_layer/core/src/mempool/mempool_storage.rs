@@ -750,9 +750,7 @@ impl MempoolStorage {
             failed_block.header.height,
             failed_block.hash().to_hex()
         );
-        let txs = self
-            .unconfirmed_pool
-            .remove_published_and_discard_deprecated_transactions(failed_block)?;
+        let txs = self.unconfirmed_pool.remove_failed_block_transactions(failed_block)?;
 
         // Reinsert them to validate if they are still valid
         self.insert_txs(txs)
@@ -3597,5 +3595,190 @@ mod test {
             storage.read().unwrap().has_transaction(&child).unwrap(),
             TxStorageResponse::UnconfirmedPool
         );
+    }
+
+    #[test]
+    fn clear_transactions_for_failed_block_drops_descendants_of_invalid_parent_and_keeps_valid_chains() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let (invalid_parent, invalid_outputs) = create_tx_with_outputs(&key_manager);
+        let orphaned_child = spending(&create_tx(&key_manager), &invalid_outputs[0], &key_manager);
+        let (valid_parent, valid_outputs) = create_tx_with_outputs(&key_manager);
+        let valid_child = spending(&create_tx(&key_manager), &valid_outputs[0], &key_manager);
+        let valid_parent_output_hash = valid_outputs[0].output_hash();
+        let invalid_parent_output_hash = invalid_outputs[0].output_hash();
+
+        let validator = ScriptedValidator::new(
+            vec![
+                // Initial inserts: invalid_parent, orphaned_child, valid_parent, valid_child
+                Ok(()),
+                Err(ValidationError::UnknownInputs(vec![invalid_parent_output_hash])),
+                Ok(()),
+                Err(ValidationError::UnknownInputs(vec![valid_parent_output_hash])),
+                // Re-validation after failed block (`topo_order` visits roots first, then children):
+                // invalid_parent fails, valid_parent succeeds, orphaned_child sees UnknownInputs (now orphaned),
+                // valid_child sees UnknownInputs (still backed by valid_parent)
+                Err(ValidationError::ContainsSTxO),
+                Ok(()),
+                Err(ValidationError::UnknownInputs(vec![invalid_parent_output_hash])),
+                Err(ValidationError::UnknownInputs(vec![valid_parent_output_hash])),
+            ],
+            vec![FixedHash::zero()],
+        );
+        let storage = create_storage(&validator);
+        for tx in [&invalid_parent, &orphaned_child, &valid_parent, &valid_child] {
+            let response = storage.write().unwrap().insert(tx.clone(), None).unwrap();
+            assert_eq!(response, TxStorageResponse::UnconfirmedPool);
+        }
+
+        let failed_block = Block::new(
+            tari_node_components::blocks::BlockHeader::new(0),
+            tari_transaction_components::aggregated_body::AggregateBody::new_unsorted(
+                [invalid_parent.body.inputs().clone(), valid_parent.body.inputs().clone()].concat(),
+                [
+                    invalid_parent.body.outputs().clone(),
+                    valid_parent.body.outputs().clone(),
+                ]
+                .concat(),
+                [
+                    invalid_parent.body.kernels().clone(),
+                    valid_parent.body.kernels().clone(),
+                ]
+                .concat(),
+            ),
+        );
+        storage
+            .write()
+            .unwrap()
+            .clear_transactions_for_failed_block(&failed_block)
+            .unwrap();
+
+        let lock = storage.read().unwrap();
+        assert_eq!(
+            lock.has_transaction(&invalid_parent).unwrap(),
+            TxStorageResponse::NotStored(None)
+        );
+        assert_eq!(
+            lock.has_transaction(&orphaned_child).unwrap(),
+            TxStorageResponse::NotStored(None)
+        );
+        assert_eq!(
+            lock.has_transaction(&valid_parent).unwrap(),
+            TxStorageResponse::UnconfirmedPool
+        );
+        assert_eq!(
+            lock.has_transaction(&valid_child).unwrap(),
+            TxStorageResponse::UnconfirmedPool
+        );
+        assert_eq!(lock.unconfirmed_pool.len(), 2);
+        assert!(lock.unconfirmed_pool.check_data_consistency());
+    }
+
+    #[tokio::test]
+    async fn process_published_block_moves_double_spent_descendants_to_reorg_pool_and_restores_on_sync() {
+        use tari_transaction_components::{test_helpers::spend_utxos, txn_schema};
+
+        let (mut blockchain, mempool, coinbase_1, _coinbase_2, block_3) = setup_three_block_chain_and_mempool();
+
+        let (tx_mined, mined_outputs) = spend_utxos(
+            txn_schema!(from: vec![coinbase_1.clone()], to: vec![MicroMinotari(2_000_000)], fee: MicroMinotari(100)),
+            &blockchain.km,
+        );
+        let (tx_mined_child, _) = spend_utxos(
+            txn_schema!(from: vec![mined_outputs[0].clone()], to: vec![MicroMinotari(1_000_000)], fee: MicroMinotari(100)),
+            &blockchain.km,
+        );
+        let (tx_double_spend, ds_outputs) = spend_utxos(
+            txn_schema!(from: vec![coinbase_1], to: vec![MicroMinotari(2_000_000)], fee: MicroMinotari(200)),
+            &blockchain.km,
+        );
+        let (tx_ds_child, ds_child_outputs) = spend_utxos(
+            txn_schema!(from: vec![ds_outputs[0].clone()], to: vec![MicroMinotari(1_000_000)], fee: MicroMinotari(100)),
+            &blockchain.km,
+        );
+        let (tx_ds_grandchild, _) = spend_utxos(
+            txn_schema!(from: vec![ds_child_outputs[0].clone()], to: vec![MicroMinotari(500_000)], fee: MicroMinotari(100)),
+            &blockchain.km,
+        );
+
+        let tx_mined = Arc::new(tx_mined);
+        let tx_mined_child = Arc::new(tx_mined_child);
+        let tx_double_spend = Arc::new(tx_double_spend);
+        let tx_ds_child = Arc::new(tx_ds_child);
+        let tx_ds_grandchild = Arc::new(tx_ds_grandchild);
+
+        for tx in [
+            &tx_mined,
+            &tx_mined_child,
+            &tx_double_spend,
+            &tx_ds_child,
+            &tx_ds_grandchild,
+        ] {
+            assert_eq!(
+                mempool.insert((*tx).clone()).await.unwrap(),
+                TxStorageResponse::UnconfirmedPool
+            );
+        }
+
+        // Mining `tx_mined` double-spends `tx_double_spend`; its descendants (`tx_ds_child`, `tx_ds_grandchild`) must
+        // not stay stranded in `UnconfirmedPool`, while `tx_mined_child` (spending a newly mined UTXO) must stay.
+        let (block_4a, _) = blockchain
+            .add_next_tip(crate::block_spec!("4a->3", transactions: vec![(*tx_mined).clone()]))
+            .unwrap();
+        mempool.process_published_block(block_4a.to_arc_block()).await.unwrap();
+
+        assert_eq!(
+            mempool.has_transaction(tx_mined.clone()).await.unwrap(),
+            TxStorageResponse::ReorgPool
+        );
+        assert_eq!(
+            mempool.has_transaction(tx_mined_child.clone()).await.unwrap(),
+            TxStorageResponse::UnconfirmedPool
+        );
+        assert_eq!(
+            mempool.has_transaction(tx_double_spend.clone()).await.unwrap(),
+            TxStorageResponse::ReorgPool
+        );
+        assert_eq!(
+            mempool.has_transaction(tx_ds_child.clone()).await.unwrap(),
+            TxStorageResponse::ReorgPool
+        );
+        assert_eq!(
+            mempool.has_transaction(tx_ds_grandchild.clone()).await.unwrap(),
+            TxStorageResponse::ReorgPool
+        );
+        let stats = mempool.stats().await.unwrap();
+        assert_eq!(stats.unconfirmed_txs, 1);
+        assert_eq!(stats.reorg_txs, 4);
+
+        // Reorging `block_4a` out onto an empty fork restores `tx_mined` and `tx_mined_child`, and a sync restores the
+        // entire competing chain (`tx_double_spend -> tx_ds_child -> tx_ds_grandchild`) from the reorg pool in
+        // topological order.
+        let new_blocks = reorg_onto_two_block_fork(&mut blockchain, block_3);
+        mempool
+            .process_reorg(vec![block_4a.to_arc_block()], new_blocks)
+            .await
+            .unwrap();
+        assert_eq!(
+            mempool.has_transaction(tx_mined.clone()).await.unwrap(),
+            TxStorageResponse::UnconfirmedPool
+        );
+        assert_eq!(
+            mempool.has_transaction(tx_mined_child.clone()).await.unwrap(),
+            TxStorageResponse::UnconfirmedPool
+        );
+
+        mempool.process_sync().await.unwrap();
+        for tx in [
+            &tx_mined,
+            &tx_mined_child,
+            &tx_double_spend,
+            &tx_ds_child,
+            &tx_ds_grandchild,
+        ] {
+            assert_eq!(
+                mempool.has_transaction((*tx).clone()).await.unwrap(),
+                TxStorageResponse::UnconfirmedPool
+            );
+        }
     }
 }
