@@ -48,7 +48,7 @@ use crate::{
     discovery::DhtDiscoveryRequester,
     envelope::NodeDestination,
     inbound::{error::DhtInboundError, message::DecryptedDhtMessage, metrics},
-    network_discovery::SharedSourceBudget,
+    network_discovery::{SharedSourceBudget, SourceBudget},
     outbound::{OutboundMessageRequester, SendMessageParams},
     peer_validator::PeerValidator,
     proto::{
@@ -371,19 +371,21 @@ where S: Service<DecryptedDhtMessage, Response = (), Error = PipelineError>
             return Ok(false);
         };
 
-        if is_new_peer &&
-            !self.source_budget.lock().is_ok_and(|mut budget| {
-                budget.try_charge(
-                    &source_peer.node_id,
-                    &valid_peer.node_id,
-                    Instant::now(),
-                    &self.config.network_discovery,
-                )
-            })
-        {
-            drop_capped_join(&source_peer.node_id, &authenticated_pk);
-            return Ok(true);
-        }
+        let budget_lease = if is_new_peer {
+            let Some(lease) = SourceBudget::try_reserve(
+                &self.source_budget,
+                &source_peer.node_id,
+                &valid_peer.node_id,
+                Instant::now(),
+                &self.config.network_discovery,
+            ) else {
+                drop_capped_join(&source_peer.node_id, &authenticated_pk);
+                return Ok(true);
+            };
+            Some(lease)
+        } else {
+            None
+        };
 
         let is_banned = valid_peer.is_banned();
         let valid_peer_node_id = valid_peer.node_id.clone();
@@ -392,6 +394,9 @@ where S: Service<DecryptedDhtMessage, Response = (), Error = PipelineError>
         metrics::mark_outcome_unknown();
         self.peer_manager.add_or_update_peer(valid_peer).await?;
         metrics::clear_outcome_unknown();
+        if let Some(lease) = budget_lease {
+            lease.commit();
+        }
 
         // DO NOT propagate this peer if this node has banned them
         if is_banned {
@@ -703,20 +708,25 @@ where S: Service<DecryptedDhtMessage, Response = (), Error = PipelineError>
         else {
             return Ok(());
         };
-        if is_new_peer &&
-            !self.source_budget.lock().is_ok_and(|mut budget| {
-                budget.try_charge(
-                    &message.source_peer.node_id,
-                    &peer.node_id,
-                    Instant::now(),
-                    &self.config.network_discovery,
-                )
-            })
-        {
-            drop_capped_discovery(&message.source_peer.node_id, authenticated_pk);
-            return Ok(());
-        }
+        let budget_lease = if is_new_peer {
+            let Some(lease) = SourceBudget::try_reserve(
+                &self.source_budget,
+                &message.source_peer.node_id,
+                &peer.node_id,
+                Instant::now(),
+                &self.config.network_discovery,
+            ) else {
+                drop_capped_discovery(&message.source_peer.node_id, authenticated_pk);
+                return Ok(());
+            };
+            Some(lease)
+        } else {
+            None
+        };
         self.peer_manager.add_or_update_peer(peer).await?;
+        if let Some(lease) = budget_lease {
+            lease.commit();
+        }
         let origin_peer = self
             .peer_manager
             .find_by_node_id(&node_id)

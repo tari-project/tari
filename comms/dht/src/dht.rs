@@ -1725,6 +1725,105 @@ mod test {
         assert_eq!(dht.accepted_joins.lock().unwrap().len(), 1);
     }
 
+    /// When a source has 1 remaining gossip budget slot and `add_or_update_peer` fails on a valid Join, the failed
+    /// write must not consume that slot: once the peer DB recovers, the same source's retry succeeds and stores the
+    /// peer.
+    #[tokio::test]
+    async fn a_failed_join_write_on_the_last_budget_slot_allows_retry_after_db_recovery() {
+        use diesel::connection::SimpleConnection;
+        use tari_common_sqlite::connection::DbConnection;
+        use tari_comms::{
+            peer_manager::database::{MIGRATIONS as PEER_DB_MIGRATIONS, PeerDatabaseSql},
+            types::TransportProtocol,
+        };
+
+        use crate::test_utils::create_test_peer;
+
+        let source = make_node_identity();
+        let prior_peer = make_node_identity();
+        let origin = make_node_identity();
+        let shutdown = Shutdown::new();
+
+        let db_connection = DbConnection::connect_temp_file_and_migrate(PEER_DB_MIGRATIONS).unwrap();
+        let peers_db = PeerDatabaseSql::new(db_connection.clone(), &create_test_peer()).unwrap();
+        let peer_manager = Arc::new(PeerManager::new(peers_db, TransportProtocol::get_all()).unwrap());
+        peer_manager.add_or_update_peer(source.to_peer()).await.unwrap();
+
+        let (connectivity, _) = create_connectivity_mock();
+        let (oms_requester, oms_mock) = create_outbound_service_mock();
+        let oms_mock_state = oms_mock.get_state();
+        task::spawn(oms_mock.run());
+
+        let mut config = DhtConfig::default_local_test();
+        config.network_discovery.max_stored_per_source = 2;
+        let dht = Dht::builder()
+            .with_config(config)
+            .with_outbound_sender(oms_requester.get_mpsc_sender())
+            .build(make_node_identity(), peer_manager, connectivity, shutdown.to_signal())
+            .await
+            .unwrap();
+
+        // Consume 1 of the 2 slots so `source` has exactly 1 remaining budget slot.
+        {
+            let mut budget = dht.gossip_budget.lock().unwrap();
+            assert!(budget.try_charge(
+                source.node_id(),
+                prior_peer.node_id(),
+                Instant::now(),
+                &dht.config.network_discovery,
+            ));
+            assert!(budget.has_headroom(source.node_id(), Instant::now(), &dht.config.network_discovery));
+        }
+
+        // Fail `add_or_update_peer` (`INSERT INTO peers`) while allowing `find_by_public_key` (`SELECT`) to succeed.
+        db_connection
+            .get_pooled_connection()
+            .unwrap()
+            .batch_execute(
+                "CREATE TRIGGER fail_peer_insert BEFORE INSERT ON peers BEGIN SELECT RAISE(ABORT, 'simulated peer \
+                 write failure'); END;",
+            )
+            .unwrap();
+
+        let service = dht.inbound_middleware_layer().layer(service_spy().to_service());
+        let envelope = signed_envelope(
+            &origin,
+            DhtMessageType::Join,
+            origin.public_key().clone().into(),
+            None,
+            wrap_in_envelope_body!(JoinMessage::from(&origin)).to_encoded_bytes(),
+        );
+        let deliver = || {
+            service
+                .clone()
+                .call(make_comms_inbound_message(&source, envelope.to_encoded_bytes().into()))
+        };
+
+        assert!(deliver().await.is_err());
+        assert!(!dht.peer_manager.exists(origin.public_key()).await.unwrap());
+        assert_eq!(dht.accepted_joins.lock().unwrap().len(), 0);
+
+        // Recover peer DB and retry the same Join from `source`.
+        db_connection
+            .get_pooled_connection()
+            .unwrap()
+            .batch_execute("DROP TRIGGER fail_peer_insert;")
+            .unwrap();
+
+        deliver().await.unwrap();
+        assert!(dht.peer_manager.exists(origin.public_key()).await.unwrap());
+        assert_eq!(dht.accepted_joins.lock().unwrap().len(), 1);
+        oms_mock_state
+            .wait_call_count(1, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert!(!dht.gossip_budget.lock().unwrap().has_headroom(
+            source.node_id(),
+            Instant::now(),
+            &dht.config.network_discovery
+        ));
+    }
+
     /// A Join whose claim fails validation, relayed by two sources, is validated (and its signer banned) once: the
     /// second copy is dropped by the dedup layer
     #[tokio::test]

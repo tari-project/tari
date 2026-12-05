@@ -847,9 +847,20 @@ impl DiscoveryDialTask {
         }
     }
 
+    async fn active_connection(&mut self, node_id: &NodeId) -> Result<Option<PeerConnection>, DhtActorError> {
+        Ok(self
+            .connectivity
+            .get_connection(node_id.clone(), RefKind::Weak)
+            .await?
+            .filter(PeerConnection::is_connected))
+    }
+
     pub async fn run(&mut self, public_key: CommsPublicKey) -> Result<PeerConnection, DhtActorError> {
         if self.peer_manager.exists(&public_key).await? {
             let node_id = NodeId::from_public_key(&public_key);
+            if let Some(conn) = self.active_connection(&node_id).await? {
+                return Ok(conn);
+            }
             DhtActor::check_peer_addresses_excluded(&self.excluded_dial_addresses, &self.peer_manager, &node_id)
                 .await?;
             // DHT discovery dials are weak — they exist to surface a working route to the
@@ -895,6 +906,9 @@ impl DiscoveryDialTask {
             node_id,
             timer.elapsed()
         );
+        if let Some(conn) = self.active_connection(&node_id).await? {
+            return Ok(conn);
+        }
         if self.peer_manager.exists(&public_key).await? {
             DhtActor::check_peer_addresses_excluded(&self.excluded_dial_addresses, &self.peer_manager, &node_id)
                 .await?;
@@ -1572,6 +1586,112 @@ mod test {
             DhtActor::check_own_addresses_excluded(&self_excluded, &node_identity),
             Err(DhtActorError::AllPeerAddressesAreExcluded)
         ));
+
+        shutdown.trigger();
+    }
+
+    #[tokio::test]
+    async fn excluded_dial_addresses_reuse_open_connection_before_and_after_discovery() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::discovery::DhtDiscoveryRequest;
+
+        let node_identity = Arc::new(NodeIdentity::random(
+            &mut rand::rng(),
+            "/ip4/127.0.0.1/tcp/18189".parse().unwrap(),
+            tari_comms::peer_manager::PeerFeatures::COMMUNICATION_NODE,
+        ));
+        let peer_manager = build_peer_manager_with_node_identity(&node_identity);
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let (connectivity_manager, mock) = create_connectivity_mock();
+        let connectivity_mock = mock.spawn();
+        let (actor_tx, actor_rx) = mpsc::unbounded_channel();
+        let mut requester = DhtRequester::new(actor_tx);
+        let (discovery_tx, mut discovery_rx) = mpsc::channel(4);
+        let discovery = DhtDiscoveryRequester::new(discovery_tx, Duration::from_secs(10));
+        let shutdown = Shutdown::new();
+
+        let peer_with_excluded_addr = || {
+            NodeIdentity::random(
+                &mut rand::rng(),
+                "/ip4/127.0.0.1/tcp/9999".parse().unwrap(),
+                tari_comms::peer_manager::PeerFeatures::COMMUNICATION_NODE,
+            )
+            .to_peer()
+        };
+
+        let inbound_discovered = peer_with_excluded_addr();
+        let discovery_calls = Arc::new(AtomicUsize::new(0));
+        let discovery_calls_task = discovery_calls.clone();
+        let peer_manager_task = peer_manager.clone();
+        let connectivity_mock_task = connectivity_mock.clone();
+        let node_identity_task = node_identity.clone();
+        let inbound_discovered_task = inbound_discovered.clone();
+        task::spawn(async move {
+            while let Some(req) = discovery_rx.recv().await {
+                if let DhtDiscoveryRequest::DiscoverPeer(_, _, reply_tx) = req {
+                    discovery_calls_task.fetch_add(1, Ordering::SeqCst);
+                    peer_manager_task
+                        .add_or_update_peer(inbound_discovered_task.clone())
+                        .await
+                        .unwrap();
+                    let (conn, _, _, _) =
+                        create_peer_connection_mock_pair(node_identity_task.to_peer(), inbound_discovered_task.clone())
+                            .await;
+                    connectivity_mock_task.add_active_connection(conn).await;
+                    let _result = reply_tx.send(Ok(inbound_discovered_task.clone()));
+                }
+            }
+        });
+
+        let config = Arc::new(DhtConfig {
+            excluded_dial_addresses: vec!["/ip4/127.0.0.1/tcp/9999".parse().unwrap()].into(),
+            ..DhtConfig::default_local_test()
+        });
+        DhtActor::new(
+            config,
+            db_connection(),
+            node_identity.clone(),
+            peer_manager.clone(),
+            connectivity_manager,
+            OutboundMessageRequester::new(out_tx),
+            actor_rx,
+            discovery,
+            shutdown.to_signal(),
+        )
+        .spawn();
+
+        // 1. Already-known peer advertising only excluded addresses reuses its open connection without discovery.
+        let inbound_known = peer_with_excluded_addr();
+        peer_manager.add_or_update_peer(inbound_known.clone()).await.unwrap();
+        let (conn_known, _, _, _) =
+            create_peer_connection_mock_pair(node_identity.to_peer(), inbound_known.clone()).await;
+        connectivity_mock.add_active_connection(conn_known).await;
+
+        let reused = requester
+            .dial_or_discover_peer(inbound_known.public_key.clone())
+            .await
+            .unwrap();
+        assert_eq!(*reused.peer_node_id(), inbound_known.node_id);
+        assert_eq!(discovery_calls.load(Ordering::SeqCst), 0);
+
+        // Once that connection closes, dialing the excluded address is still rejected.
+        connectivity_mock.remove_active_connection(&inbound_known.node_id).await;
+        let err = requester
+            .dial_or_discover_peer(inbound_known.public_key)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DhtActorError::AllPeerAddressesAreExcluded), "got {err:?}");
+        assert_eq!(discovery_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Unknown peer that connects inbound during discovery while advertising only excluded addresses also reuses
+        //    the open connection after discovery completes.
+        let reused_after_discovery = requester
+            .dial_or_discover_peer(inbound_discovered.public_key)
+            .await
+            .unwrap();
+        assert_eq!(*reused_after_discovery.peer_node_id(), inbound_discovered.node_id);
+        assert_eq!(discovery_calls.load(Ordering::SeqCst), 1);
 
         shutdown.trigger();
     }
