@@ -444,7 +444,7 @@ pub(crate) fn duplicate_output_chain() -> (TestBlockchain, BlockBodyFullValidato
 // As `duplicate_output_chain`, where output O2 is mined in "3" and spent in "4". Also returns a transaction that mines
 // O2 again and spends it in the same body, and one that only spends O2 again.
 #[allow(clippy::too_many_lines, clippy::arithmetic_side_effects)]
-fn duplicate_output_chain_with_o2_spends() -> (
+pub(crate) fn duplicate_output_chain_with_o2_spends() -> (
     TestBlockchain,
     BlockBodyFullValidator,
     Transaction,

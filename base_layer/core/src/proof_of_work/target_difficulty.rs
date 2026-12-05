@@ -62,7 +62,7 @@ impl AchievedTargetDifficulty {
         adjusted_target: Difficulty,
         achieved: Difficulty,
     ) -> Option<Self> {
-        if achieved < adjusted_target {
+        if achieved < adjusted_target || achieved < target {
             return None;
         }
         Some(Self {
@@ -178,5 +178,18 @@ mod test {
         );
         // The achieved difficulty does differ, because the miner really did more work
         assert_eq!(backed_off.achieved_difficulty, difficulty(32_000));
+    }
+
+    #[test]
+    fn achieved_difficulty_below_base_target_is_rejected_even_if_adjusted_target_is_lower() {
+        assert!(
+            AchievedTargetDifficulty::try_construct(
+                PowAlgorithm::Sha3x,
+                difficulty(1_000),
+                difficulty(100),
+                difficulty(500),
+            )
+            .is_none()
+        );
     }
 }

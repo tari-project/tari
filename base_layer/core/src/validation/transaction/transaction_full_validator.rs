@@ -64,14 +64,16 @@ impl<B: BlockchainBackend> TransactionFullValidator<B> {
 impl<B: BlockchainBackend> TransactionValidator for TransactionFullValidator<B> {
     fn validate_full(&self, tx: &Transaction) -> Result<(), ValidationError> {
         // The chain-linked checks are cheap database lookups, so they run first to reject a transaction before its
-        // scripts and range proofs are verified
-        let chain_result = self.validate_chain_linked(tx);
+        // scripts and range proofs are verified. `tip` is captured under the same read lock and handed to the
+        // internal checks so both steps validate against the identical chain tip without holding the database lock
+        // across proof verification.
+        let (chain_result, tip) = self.chain_validator.validate_chain_linked_with_tip(tx)?;
         match chain_result {
-            Ok(()) | Err(ValidationError::UnknownInputs(_)) => {},
+            Ok(()) | Err(ValidationError::UnknownInputs(_) | ValidationError::SpentInputs { .. }) => {},
             Err(e) => return Err(e),
         }
-        // `UnknownInputs` may only be returned for an otherwise valid transaction
-        self.validate_internal_consistency(tx, None)?;
+        // `UnknownInputs` and `SpentInputs` may only be returned for an otherwise valid transaction
+        self.validate_internal_consistency(tx, Some(&tip))?;
         chain_result
     }
 
@@ -97,5 +99,161 @@ impl<B: BlockchainBackend> TransactionValidator for TransactionFullValidator<B> 
 
     fn chain_metadata(&self) -> Result<Option<ChainMetadata>, ValidationError> {
         self.chain_validator.chain_metadata()
+    }
+}
+
+#[cfg(test)]
+mod test {
+    #![allow(clippy::indexing_slicing)]
+
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use tari_common::configuration::Network;
+    use tari_common_types::types::PrivateKey;
+    use tari_crypto::keys::SecretKey;
+    use tari_script::script;
+    use tari_transaction_components::{
+        MicroMinotari,
+        consensus::ConsensusConstantsBuilder,
+        crypto_factories::CryptoFactories,
+        test_helpers::schema_to_transaction,
+        transaction_components::Transaction,
+        txn_schema,
+        validation::AggregatedBodyValidationError,
+    };
+
+    use super::*;
+    use crate::{
+        block_spec,
+        chain_storage::{BlockchainDatabase, BlockchainDatabaseConfig, Validators},
+        consensus::BaseNodeConsensusManager,
+        proof_of_work::randomx_factory::RandomXFactory,
+        test_helpers::blockchain::TestBlockchain,
+        validation::{
+            DifficultyCalculator,
+            block_body::test::duplicate_output_chain_with_o2_spends,
+            mocks::MockValidator,
+            test::HookedBackend,
+        },
+    };
+
+    #[tokio::test]
+    async fn spent_inputs_still_runs_internal_consistency_validation() {
+        let (chain, _, _, _, (_, plain_spend_tx)) = duplicate_output_chain_with_o2_spends();
+        let o2_hash = plain_spend_tx.body.inputs()[0].output_hash();
+        let validator = TransactionFullValidator::new(
+            CryptoFactories::default(),
+            false,
+            chain.db().clone(),
+            chain.rules().clone(),
+        );
+
+        let valid_err = validator.validate_full(&plain_spend_tx).unwrap_err();
+        assert!(
+            matches!(&valid_err, ValidationError::SpentInputs { unknown, spent } if unknown.is_empty() && *spent == vec![o2_hash]),
+            "expected SpentInputs for otherwise-valid spend, got {valid_err:?}"
+        );
+
+        let corrupted_spend_tx = Transaction::new(
+            plain_spend_tx.body.inputs().clone(),
+            plain_spend_tx.body.outputs().clone(),
+            plain_spend_tx.body.kernels().clone(),
+            PrivateKey::random(&mut rand::rng()),
+            plain_spend_tx.script_offset.clone(),
+        );
+        let invalid_err = validator.validate_full(&corrupted_spend_tx).unwrap_err();
+        assert!(
+            matches!(
+                invalid_err,
+                ValidationError::AggregatedBodyValidationError(AggregatedBodyValidationError::InvalidAccountingBalance)
+            ),
+            "SpentInputs must not be returned when internal consistency fails: {invalid_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn validate_full_uses_single_tip_snapshot_across_chain_linked_and_internal_checks() {
+        let rules = BaseNodeConsensusManager::builder(Network::LocalNet)
+            .add_consensus_constants(
+                ConsensusConstantsBuilder::new(Network::LocalNet)
+                    .with_coinbase_lockheight(0)
+                    .build(),
+            )
+            .build()
+            .unwrap();
+        let mut chain = TestBlockchain::create(rules.clone());
+        let (block_a, coinbase_a) = chain.add_next_tip(block_spec!("A")).unwrap();
+
+        let mut funding_schema = txn_schema!(from: vec![coinbase_a], to: vec![MicroMinotari::from(50_000_000)]);
+        funding_schema.script = script!(CheckHeightVerify(4)).unwrap();
+        let (funding_txs, funded_outputs) = schema_to_transaction(&[funding_schema], &chain.km);
+        let funding_txs = funding_txs
+            .into_iter()
+            .map(|t| Arc::try_unwrap(t).unwrap())
+            .collect::<Vec<_>>();
+        chain
+            .add_next_tip(block_spec!("B", parent: "A", transactions: funding_txs))
+            .unwrap();
+        // Advance tip to height 3 so next_height == 4 satisfies CheckHeightVerify(4).
+        chain.add_next_tip(block_spec!("C", parent: "B")).unwrap();
+
+        let spend_schema = txn_schema!(
+            from: vec![funded_outputs[0].clone()],
+            to: vec![MicroMinotari::from(40_000_000)]
+        );
+        let (spend_txs, _) = schema_to_transaction(&[spend_schema], &chain.km);
+        let spend_tx = Arc::try_unwrap(spend_txs.into_iter().next().unwrap()).unwrap();
+
+        // Snapshot TempDatabase by cloning its blocks into a HookedBackend-backed BlockchainDatabase.
+        let inner_backend = crate::test_helpers::blockchain::TempDatabase::new();
+        let tip_reads = Arc::new(AtomicUsize::new(0));
+        let reads_for_tip = tip_reads.clone();
+        let reads_for_meta = tip_reads.clone();
+        let stale_hash = *block_a.hash();
+        let stale_accum = block_a.accumulated_data().total_accumulated_difficulty;
+
+        let mut hooked = HookedBackend::new(inner_backend);
+        hooked.on_fetch_tip_header = Some(Arc::new(move |inner| {
+            reads_for_tip.fetch_add(1, Ordering::SeqCst);
+            inner.fetch_tip_header()
+        }));
+        hooked.on_fetch_chain_metadata = Some(Arc::new(move |inner| {
+            let count = reads_for_meta.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+            let real = inner.fetch_chain_metadata()?;
+            // Only interfere once the chain reaches height 3 and validate_full performs a second tip read.
+            if real.best_block_height() >= 3 && count >= 2 {
+                return Ok(ChainMetadata::new(1, stale_hash, 0, 0, stale_accum, 0).unwrap());
+            }
+            Ok(real)
+        }));
+
+        let validators = Validators::new(
+            MockValidator::new(true),
+            MockValidator::new(true),
+            MockValidator::new(true),
+        );
+        let hooked_db = BlockchainDatabase::start_new(
+            hooked,
+            rules.clone(),
+            validators,
+            BlockchainDatabaseConfig::default(),
+            DifficultyCalculator::new(rules.clone(), RandomXFactory::default()),
+        )
+        .unwrap();
+        for name in ["A", "B", "C"] {
+            let blk = chain.get_block_and_smt_by_name(name).unwrap();
+            assert!(hooked_db.add_block(blk.to_arc_block()).unwrap().result.is_added());
+        }
+
+        // Reset the counter right before calling validate_full.
+        tip_reads.store(0, Ordering::SeqCst);
+        let validator = TransactionFullValidator::new(CryptoFactories::default(), false, hooked_db, rules);
+        validator
+            .validate_full(&spend_tx)
+            .expect("validate_full must evaluate chain-linked and internal checks against a single tip snapshot");
+        assert_eq!(tip_reads.load(Ordering::SeqCst), 1);
     }
 }

@@ -231,8 +231,14 @@ pub fn validate_input_maturity(body: &AggregateBody, height: u64) -> Result<(), 
     Ok(())
 }
 
+// `CompressedSignature` caches decompressed Ristretto points internally without affecting `Hash`/`Eq`.
+#[allow(clippy::mutable_key_type)]
 fn validate_excess_sig_not_in_db<B: BlockchainBackend>(body: &AggregateBody, db: &B) -> Result<(), ValidationError> {
+    let mut seen_sigs = HashSet::with_capacity(body.kernels().len());
     for kernel in body.kernels() {
+        if !seen_sigs.insert(&kernel.excess_sig) {
+            continue;
+        }
         if let Some((db_kernel, header_hash)) = db.fetch_kernel_by_excess_sig(&kernel.excess_sig)? {
             let msg = format!(
                 "Aggregate body contains kernel excess: {} which matches already existing excess signature in chain \
@@ -249,8 +255,14 @@ fn validate_excess_sig_not_in_db<B: BlockchainBackend>(body: &AggregateBody, db:
     Ok(())
 }
 
+// `CompressedCommitment` caches its decompressed form internally without affecting `Hash`/`Eq`.
+#[allow(clippy::mutable_key_type)]
 fn validate_excess_not_in_db<B: BlockchainBackend>(body: &AggregateBody, db: &B) -> Result<(), ValidationError> {
+    let mut seen_excesses = HashSet::with_capacity(body.kernels().len());
     for kernel in body.kernels() {
+        if !seen_excesses.insert(&kernel.excess) {
+            continue;
+        }
         if let Some((_, header_hash)) = db.fetch_kernel_by_excess(&kernel.excess)? {
             return Err(ValidationError::KernelExcessAlreadyInChain(format!(
                 "excess {} in block {}",
@@ -511,6 +523,43 @@ pub fn verify_timelocks(body: &AggregateBody, current_height: u64) -> Result<(),
     Ok(())
 }
 
+/// Checks height- and chain-independent spend rules for a hydrated input.
+pub(crate) fn check_input_spend_rules(input: &TransactionInput) -> Result<(), ValidationError> {
+    match &input.spent_output {
+        SpentOutput::OutputHash(_) => Err(TransactionError::CompactInputMissingData("features".to_string()).into()),
+        SpentOutput::OutputData { features, .. } => match features.output_type {
+            OutputType::Standard | OutputType::Coinbase | OutputType::ValidatorNodeExit => Ok(()),
+            OutputType::ValidatorNodeRegistration => {
+                if features.validator_node_registration().is_none() {
+                    return Err(ValidationError::OutputTypeNotMatchSidechainData {
+                        output_type: features.output_type,
+                        details: "Expected OutputType::ValidatorNodeRegistration to have validator node registration \
+                                  sidechain data"
+                            .to_string(),
+                    });
+                }
+                Ok(())
+            },
+            OutputType::Burn => Err(ValidationError::OutputSpendRuleDisallow {
+                output_type: features.output_type,
+                details: "Burn outputs cannot be spent".to_string(),
+            }),
+            OutputType::CodeTemplateRegistration => Err(ValidationError::OutputSpendRuleDisallow {
+                output_type: features.output_type,
+                details: "CodeTemplateRegistration cannot be spent".to_string(),
+            }),
+            OutputType::SidechainCheckpoint => Err(ValidationError::OutputSpendRuleDisallow {
+                output_type: features.output_type,
+                details: "SidechainCheckpoint cannot be spent".to_string(),
+            }),
+            OutputType::SidechainProof => Err(ValidationError::OutputSpendRuleDisallow {
+                output_type: features.output_type,
+                details: "SidechainProof cannot be spent".to_string(),
+            }),
+        },
+    }
+}
+
 /// If applicable, check any spend rules for output features including sidechain features. `vn_epoch` is the epoch the
 /// spend is evaluated in: the block's epoch, or for the mempool the epoch of the next block (see
 /// `validate_transaction_body`).
@@ -519,59 +568,24 @@ fn check_output_feature_rules_for_input<B: BlockchainBackend>(
     vn_epoch: VnEpoch,
     input: &TransactionInput,
 ) -> Result<(), ValidationError> {
-    match &input.spent_output {
-        SpentOutput::OutputHash(_) => unreachable!("check_output_feature_rules_for_input: SpentOutput not hydrated"),
-        SpentOutput::OutputData {
-            features, commitment, ..
-        } => {
-            match features.output_type {
-                OutputType::Standard | OutputType::Coinbase => {
-                    // no special spend rules
-                },
-
-                OutputType::ValidatorNodeRegistration => {
-                    // Locks the registration funds from registration until the validator node's exit has taken
-                    // effect (see `check_validator_node_registration_spend`).
-                    let reg = features.validator_node_registration().ok_or_else(|| {
-                        ValidationError::OutputTypeNotMatchSidechainData {
-                            output_type: features.output_type,
-                            details: "Expected OutputType::ValidatorNodeRegistration to have validator node \
-                                      registration sidechain data"
-                                .to_string(),
-                        }
-                    })?;
-                    check_validator_node_registration_spend(db, reg, features.sidechain_id(), commitment, vn_epoch)?
-                },
-                OutputType::ValidatorNodeExit => {
-                    // should we disallow this? Since this UTXO has been processed w.r.t the active validator set, there
-                    // is no reason to keep it in the UTXO set
-                },
-                OutputType::Burn => {
-                    return Err(ValidationError::OutputSpendRuleDisallow {
-                        output_type: features.output_type,
-                        details: "Burn outputs cannot be spent".to_string(),
-                    });
-                },
-                OutputType::CodeTemplateRegistration => {
-                    return Err(ValidationError::OutputSpendRuleDisallow {
-                        output_type: features.output_type,
-                        details: "CodeTemplateRegistration cannot be spent".to_string(),
-                    });
-                },
-                OutputType::SidechainCheckpoint => {
-                    return Err(ValidationError::OutputSpendRuleDisallow {
-                        output_type: features.output_type,
-                        details: "SidechainCheckpoint cannot be spent".to_string(),
-                    });
-                },
-                OutputType::SidechainProof => {
-                    return Err(ValidationError::OutputSpendRuleDisallow {
-                        output_type: features.output_type,
-                        details: "SidechainProof cannot be spent".to_string(),
-                    });
-                },
-            }
-        },
+    check_input_spend_rules(input)?;
+    if let SpentOutput::OutputData {
+        features, commitment, ..
+    } = &input.spent_output &&
+        features.output_type == OutputType::ValidatorNodeRegistration
+    {
+        // Locks the registration funds from registration until the validator node's exit has taken
+        // effect (see `check_validator_node_registration_spend`).
+        let reg =
+            features
+                .validator_node_registration()
+                .ok_or_else(|| ValidationError::OutputTypeNotMatchSidechainData {
+                    output_type: features.output_type,
+                    details: "Expected OutputType::ValidatorNodeRegistration to have validator node registration \
+                              sidechain data"
+                        .to_string(),
+                })?;
+        check_validator_node_registration_spend(db, reg, features.sidechain_id(), commitment, vn_epoch)?;
     }
     Ok(())
 }
@@ -624,8 +638,10 @@ fn check_validator_node_registration_spend<B: BlockchainBackend>(
 
 #[cfg(test)]
 mod test {
+    use std::sync::Arc;
+
     use tari_common::configuration::Network;
-    use tari_common_types::types::{CompressedCommitment, CompressedPublicKey, PrivateKey};
+    use tari_common_types::types::{CompressedCommitment, CompressedPublicKey, FixedHash, PrivateKey};
     use tari_crypto::keys::SecretKey;
     use tari_transaction_components::{
         BanPeriod,
@@ -995,5 +1011,71 @@ mod test {
             let body = AggregateBody::new_unsorted(vec![], vec![output, twin], vec![]);
             verify_no_duplicated_inputs_outputs(&body).unwrap();
         }
+    }
+
+    #[test]
+    fn compact_input_in_find_unknown_inputs_returns_error_without_panicking() {
+        let db = TempDatabase::new();
+        let compact_input = TransactionInput::new_current_version(
+            SpentOutput::OutputHash(FixedHash::from([5u8; 32])),
+            Default::default(),
+            Default::default(),
+        );
+        let body = AggregateBody::new_unsorted(vec![compact_input], vec![], vec![]);
+        let err = find_unknown_inputs(&db, VnEpoch(0), &body, false).unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::TransactionError(TransactionError::CompactInputMissingData(_))
+        ));
+    }
+
+    #[test]
+    fn duplicate_kernels_in_body_query_backend_at_most_once_per_distinct_key() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::validation::test::HookedBackend;
+
+        let sig_queries = Arc::new(AtomicUsize::new(0));
+        let excess_queries = Arc::new(AtomicUsize::new(0));
+        let sig_counter = sig_queries.clone();
+        let excess_counter = excess_queries.clone();
+        let mut backend = HookedBackend::new(TempDatabase::new());
+        backend.on_fetch_kernel_by_excess_sig = Some(Arc::new(move |inner, sig| {
+            sig_counter.fetch_add(1, Ordering::SeqCst);
+            inner.fetch_kernel_by_excess_sig(sig)
+        }));
+        backend.on_fetch_kernel_by_excess = Some(Arc::new(move |inner, excess| {
+            excess_counter.fetch_add(1, Ordering::SeqCst);
+            inner.fetch_kernel_by_excess(excess)
+        }));
+
+        let shared_excess = random_commitment();
+        let k1 = TransactionKernel {
+            excess: shared_excess.clone(),
+            excess_sig: create_signature(
+                PrivateKey::random(&mut rand::rng()),
+                0.into(),
+                0,
+                KernelFeatures::empty(),
+            ),
+            ..Default::default()
+        };
+        let k2 = TransactionKernel {
+            excess: shared_excess,
+            excess_sig: create_signature(
+                PrivateKey::random(&mut rand::rng()),
+                0.into(),
+                0,
+                KernelFeatures::empty(),
+            ),
+            ..Default::default()
+        };
+        let body = AggregateBody::new_unsorted(vec![], vec![], vec![k1.clone(), k1.clone(), k1, k2.clone(), k2]);
+
+        validate_excess_sig_not_in_db(&body, &backend).unwrap();
+        validate_excess_not_in_db(&body, &backend).unwrap();
+
+        assert_eq!(sig_queries.load(Ordering::SeqCst), 2);
+        assert_eq!(excess_queries.load(Ordering::SeqCst), 1);
     }
 }
