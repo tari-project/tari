@@ -21,6 +21,7 @@
 // USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 use tari_common_types::chain_metadata::ChainMetadata;
+use tari_node_components::blocks::BlockHeader;
 use tari_transaction_components::transaction_components::Transaction;
 
 use crate::{
@@ -41,6 +42,37 @@ impl<B: BlockchainBackend> TransactionChainLinkedValidator<B> {
             db,
         }
     }
+
+    pub(super) fn validate_chain_linked_with_tip(
+        &self,
+        tx: &Transaction,
+    ) -> Result<(Result<(), ValidationError>, ChainMetadata), ValidationError> {
+        let db = self.db.db_read_access()?;
+        let tip = db.fetch_chain_metadata()?;
+        let tip_header = db.fetch_chain_header_by_height(tip.best_block_height())?;
+        let result = self.validate_against_tip(tx, tip_header.header(), &*db);
+        Ok((result, tip))
+    }
+
+    fn validate_against_tip(&self, tx: &Transaction, tip_header: &BlockHeader, db: &B) -> Result<(), ValidationError> {
+        // The transaction can be mined at the earliest in the block after the tip.
+        let consensus_constants = self.db.rules().consensus_constants(tip_header.height.saturating_add(1));
+        // validate maximum tx weight
+        if tx
+            .calculate_weight(consensus_constants.transaction_weight_params())
+            .map_err(|e| {
+                ValidationError::SerializationError(format!("Unable to calculate the transaction weight: {e}"))
+            })? >
+            consensus_constants.max_block_transaction_weight()
+        {
+            return Err(ValidationError::MaxTransactionWeightExceeded);
+        }
+
+        self.aggregate_body_validator
+            .validate_transaction_body(&tx.body, tip_header, db)?;
+
+        Ok(())
+    }
 }
 
 /// This validator only performs the chain-linked checks: `validate_full` is the same as `validate_chain_linked`, and
@@ -60,28 +92,8 @@ impl<B: BlockchainBackend> TransactionValidator for TransactionChainLinkedValida
     }
 
     fn validate_chain_linked(&self, tx: &Transaction) -> Result<(), ValidationError> {
-        let db = self.db.db_read_access()?;
-        let tip_header = db.fetch_tip_header()?;
-        // The transaction can be mined at the earliest in the block after the tip.
-        let consensus_constants = self
-            .db
-            .rules()
-            .consensus_constants(tip_header.height().saturating_add(1));
-        // validate maximum tx weight
-        if tx
-            .calculate_weight(consensus_constants.transaction_weight_params())
-            .map_err(|e| {
-                ValidationError::SerializationError(format!("Unable to calculate the transaction weight: {e}"))
-            })? >
-            consensus_constants.max_block_transaction_weight()
-        {
-            return Err(ValidationError::MaxTransactionWeightExceeded);
-        }
-
-        self.aggregate_body_validator
-            .validate_transaction_body(&tx.body, tip_header.header(), &*db)?;
-
-        Ok(())
+        let (result, _) = self.validate_chain_linked_with_tip(tx)?;
+        result
     }
 
     fn chain_metadata(&self) -> Result<Option<ChainMetadata>, ValidationError> {

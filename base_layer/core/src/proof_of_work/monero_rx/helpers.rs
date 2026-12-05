@@ -512,7 +512,18 @@ pub fn construct_monero_data(
     tari_hash: FixedHash,
     coinbase_prefix_mode: CoinbasePrefixMode,
 ) -> Result<MoneroPowData, MergeMineError> {
+    if seed.is_empty() {
+        return Err(MergeMineError::ValidationError(
+            "RandomX seed key must not be empty".to_string(),
+        ));
+    }
     let hashes = create_ordered_transaction_hashes_from_block(&block);
+    let transaction_count = u16::try_from(hashes.len()).map_err(|_| {
+        MergeMineError::ValidationError(format!(
+            "Monero block transaction count ({}) exceeds u16::MAX",
+            hashes.len()
+        ))
+    })?;
     let root = tree_hash(&hashes)?;
     let hash = hashes.first().ok_or(MergeMineError::ValidationError(
         "No hashes for merkle proof".to_string(),
@@ -555,11 +566,10 @@ pub fn construct_monero_data(
             "create_merkle_proof returned None, could not find tari hash in ordered aux chain hashes".to_string(),
         )
     })?;
-    #[allow(clippy::cast_possible_truncation)]
     Ok(MoneroPowData {
         header: block.header,
         randomx_key: seed,
-        transaction_count: hashes.len() as u16,
+        transaction_count,
         merkle_root: root,
         coinbase_merkle_proof,
         coinbase_tx_extra: block.miner_tx.prefix.extra,
@@ -2743,5 +2753,40 @@ mod test {
         let claimed = activation + 10;
         let (post_fork, gen_hash) = merge_mined_header_with_aux_proof(&rules, claimed, honest_single_chain_aux_proof());
         verify_header_at_rules_height(&post_fork, &gen_hash, &rules, max(activation, claimed)).unwrap();
+    }
+
+    #[test]
+    fn construct_monero_data_rejects_empty_seed_and_u16_tx_count_overflow() {
+        let mut block = monero::Block {
+            header: monero::BlockHeader {
+                major_version: VarInt(16),
+                minor_version: VarInt(16),
+                timestamp: VarInt(1_700_000_000),
+                prev_id: monero::Hash::new([1u8; 32]),
+                nonce: 42,
+            },
+            miner_tx: Default::default(),
+            tx_hashes: Vec::new(),
+        };
+        block.miner_tx.prefix.inputs = vec![TxIn::Gen { height: VarInt(1) }];
+        let tari_hash = FixedHash::from([0x22; 32]);
+        let aux_hashes = AuxChainHashes::try_from(vec![monero::Hash::from_slice(tari_hash.as_slice())]).unwrap();
+
+        let empty_seed_err = construct_monero_data(
+            block.clone(),
+            FixedByteArray::new(),
+            aux_hashes.clone(),
+            tari_hash,
+            CoinbasePrefixMode::Derived,
+        )
+        .unwrap_err();
+        assert!(matches!(empty_seed_err, MergeMineError::ValidationError(_)));
+
+        // 1 coinbase + u16::MAX regular transactions = 65_536 total hashes, which overflows u16.
+        block.tx_hashes = vec![monero::Hash::new([3u8; 32]); usize::from(u16::MAX)];
+        let valid_seed = FixedByteArray::from_canonical_bytes(&[9u8; 32]).unwrap();
+        let overflow_err =
+            construct_monero_data(block, valid_seed, aux_hashes, tari_hash, CoinbasePrefixMode::Derived).unwrap_err();
+        assert!(matches!(overflow_err, MergeMineError::ValidationError(_)));
     }
 }

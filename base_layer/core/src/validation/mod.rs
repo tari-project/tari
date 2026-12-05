@@ -57,4 +57,4 @@ pub mod aggregate_body;
 pub mod header;
 
 #[cfg(test)]
-mod test;
+pub(crate) mod test;

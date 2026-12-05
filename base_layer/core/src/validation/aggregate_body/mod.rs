@@ -20,11 +20,13 @@
 // WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 // USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 mod aggregate_body_chain_validator;
+pub(crate) use aggregate_body_chain_validator::check_input_spend_rules;
 pub use aggregate_body_chain_validator::{
     AggregateBodyChainLinkedValidator,
     check_total_burned,
     hydrate_compact_inputs,
     validate_input_maturity,
+    verify_no_duplicate_validator_node_registrations,
     verify_no_duplicated_inputs_outputs,
     verify_timelocks,
 };
