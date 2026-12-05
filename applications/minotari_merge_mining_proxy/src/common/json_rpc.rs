@@ -26,11 +26,20 @@
 use json::json;
 use serde_json as json;
 
+/// Extract a JSON-RPC 2.0 request `id` when it is a JSON number or string.
+/// Missing or `null` identifiers return `None` (which response helpers map to `-1` for XMRig compatibility).
+pub fn extract_rpc_id(request: &json::Value) -> Option<json::Value> {
+    match &request["id"] {
+        id if id.is_number() || id.is_string() => Some(id.clone()),
+        _ => None,
+    }
+}
+
 /// Default accept response for submit block that goes back to XMRig
 /// Refer to XMRig. Do not change existing json values unless it is changed in XMRig.
-pub fn default_block_accept_response(req_id: Option<i64>) -> json::Value {
+pub fn default_block_accept_response(req_id: Option<impl Into<json::Value>>) -> json::Value {
     json!({
-       "id": req_id.unwrap_or(-1),
+       "id": req_id.map_or_else(|| json!(-1), Into::into),
        "jsonrpc": "2.0",
        "result": "{}",
        "status": "OK",
@@ -40,9 +49,9 @@ pub fn default_block_accept_response(req_id: Option<i64>) -> json::Value {
 
 /// Create a JSON RPC success response
 /// More info: <https://www.jsonrpc.org/specification#response_object>
-pub fn success_response(req_id: Option<i64>, result: json::Value) -> json::Value {
+pub fn success_response(req_id: Option<json::Value>, result: json::Value) -> json::Value {
     json!({
-       "id": req_id.unwrap_or(-1),
+       "id": req_id.unwrap_or_else(|| json!(-1)),
        "jsonrpc": "2.0",
        "result": result,
     })
@@ -67,7 +76,7 @@ pub fn standard_error_response(
 /// Create a JSON RPC error response
 /// More info: <https://www.jsonrpc.org/specification#error_object>
 pub fn error_response(
-    req_id: Option<i64>,
+    req_id: Option<json::Value>,
     err_code: i32,
     err_message: &str,
     err_data: Option<json::Value>,
@@ -82,7 +91,7 @@ pub fn error_response(
     }
 
     json!({
-        "id":  req_id.unwrap_or(-1),
+        "id":  req_id.unwrap_or_else(|| json!(-1)),
         "jsonrpc": "2.0",
         "error": err
     })
@@ -97,7 +106,9 @@ pub mod test {
         let resp = default_block_accept_response(Some(12));
         assert_eq!(resp["id"], 12);
         assert_eq!(resp["result"], "{}");
-        let resp = default_block_accept_response(None);
+        let resp = default_block_accept_response(Some("job-7"));
+        assert_eq!(resp["id"], "job-7");
+        let resp = default_block_accept_response(None::<i64>);
         assert_eq!(resp["id"], -1);
         assert_eq!(resp["result"], "{}");
     }
@@ -105,9 +116,11 @@ pub mod test {
     #[test]
     pub fn test_success_response() {
         let result = json::json!({"test key": "test value"});
-        let resp = success_response(Some(12), result.clone());
+        let resp = success_response(Some(json!(12)), result.clone());
         assert_eq!(resp["id"], 12);
         assert_eq!(resp["result"], result);
+        let resp = success_response(Some(json!("str-id")), result.clone());
+        assert_eq!(resp["id"], "str-id");
         let resp = success_response(None, result.clone());
         assert_eq!(resp["id"], -1);
         assert_eq!(resp["result"], result);
@@ -133,7 +146,7 @@ pub mod test {
         let err_code = 200;
         let err_message = "error message";
         let err_data = json::json!({"test key":"test value"});
-        let response = error_response(Some(req_id), err_code, err_message, Some(err_data.clone()));
+        let response = error_response(Some(json!(req_id)), err_code, err_message, Some(err_data.clone()));
         assert_eq!(response["id"], req_id);
         assert_eq!(response["error"]["data"], err_data);
         assert_eq!(response["error"]["code"], err_code);
@@ -143,5 +156,14 @@ pub mod test {
         assert!(response["error"]["data"].is_null());
         assert_eq!(response["error"]["code"], err_code);
         assert_eq!(response["error"]["message"], err_message);
+    }
+
+    #[test]
+    pub fn test_extract_rpc_id() {
+        assert_eq!(extract_rpc_id(&json!({"id": 42})), Some(json!(42)));
+        assert_eq!(extract_rpc_id(&json!({"id": "req-99"})), Some(json!("req-99")));
+        assert_eq!(extract_rpc_id(&json!({"id": u64::MAX})), Some(json!(u64::MAX)));
+        assert_eq!(extract_rpc_id(&json!({"id": null})), None);
+        assert_eq!(extract_rpc_id(&json!({})), None);
     }
 }

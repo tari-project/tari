@@ -92,7 +92,7 @@ impl BlockTemplateManager<'_> {
         mut self,
         monero_mining_data: MoneroMiningData,
     ) -> Result<FinalBlockTemplateData, MmProxyError> {
-        let block = match self.p2pool_client.as_mut() {
+        let (block, p2pool_target_difficulty) = match self.p2pool_client.as_mut() {
             Some(client) => {
                 let pow_algo = PowAlgo {
                     pow_algo: PowAlgos::Randomxm.into(),
@@ -110,6 +110,12 @@ impl BlockTemplateManager<'_> {
                     })
                     .await?
                     .into_inner();
+                if block_result.target_difficulty == 0 {
+                    return Err(MmProxyError::FailedToGetBlockTemplate(
+                        "p2pool returned zero target_difficulty".to_string(),
+                    ));
+                }
+                let p2pool_difficulty = block_result.target_difficulty;
                 let tari_block_result = block_result
                     .block
                     .ok_or_else(|| MmProxyError::FailedToGetBlockTemplate("block result".to_string()))?;
@@ -134,7 +140,7 @@ impl BlockTemplateManager<'_> {
                          {computed_merge_mining_hash}"
                     )));
                 }
-                tari_block_result
+                (tari_block_result, Some(p2pool_difficulty))
             },
             None => {
                 let (block_template_with_coinbase, height) = self.create_new_block_template().await?;
@@ -150,7 +156,7 @@ impl BlockTemplateManager<'_> {
                                 block_header.map(|h| h.hash.clone()).unwrap_or_default().to_hex()
                             },
                         );
-                        b
+                        (b, None)
                     },
                     Err(err) => {
                         error!(target: LOG_TARGET, "grpc get_new_block ({err})");
@@ -164,9 +170,10 @@ impl BlockTemplateManager<'_> {
             .miner_data
             .as_ref()
             .copied()
-            .ok_or_else(|| MmProxyError::GrpcResponseMissingField("miner_data"))?;
+            .ok_or(MmProxyError::GrpcResponseMissingField("miner_data"))?;
+        let tari_difficulty = p2pool_target_difficulty.unwrap_or(miner_data.target_difficulty);
 
-        add_monero_data(block, monero_mining_data.clone(), miner_data)
+        add_monero_data(block, monero_mining_data, miner_data, tari_difficulty)
     }
 
     async fn create_new_block_template(&mut self) -> Result<(NewBlockTemplate, u64), MmProxyError> {
@@ -301,12 +308,12 @@ fn add_monero_data(
     tari_block_result: grpc::GetNewBlockResult,
     monero_mining_data: MoneroMiningData,
     miner_data: MinerData,
+    tari_difficulty: u64,
 ) -> Result<FinalBlockTemplateData, MmProxyError> {
     let merge_mining_hash = FixedHash::try_from(tari_block_result.merge_mining_hash.clone())
         .map_err(|e| MmProxyError::ConversionError(e.to_string()))?;
 
     let aux_chain_hashes = AuxChainHashes::try_from(vec![monero::Hash::from_slice(merge_mining_hash.as_slice())])?;
-    let tari_difficulty = miner_data.target_difficulty;
     let block_template_data = BlockTemplateDataBuilder::new()
         .tari_block(
             tari_block_result
@@ -760,12 +767,122 @@ mod tests {
             difficulty: 1,
         };
 
-        let result = add_monero_data(block_result, monero_data, miner_data);
+        let result = add_monero_data(block_result, monero_data, miner_data, miner_data.target_difficulty);
         // Base-node path must pass the node-provided hash straight through without header re-derivation.
         // The downstream error here is purely from the empty dummy Monero blocktemplate_blob.
         let err = result.unwrap_err();
         if let MmProxyError::FailedToGetBlockTemplate(msg) = err {
             panic!("Base-node path must not reject node-provided merge_mining_hash: {msg}");
         }
+    }
+
+    fn build_valid_monero_template_hex(nonce_len: usize) -> String {
+        use monero::{
+            Block as MoneroBlock,
+            BlockHeader as MoneroBlockHeader,
+            PublicKey as MoneroPublicKey,
+            Transaction,
+            TransactionPrefix,
+            TxIn,
+            TxOut,
+            blockdata::transaction::TxOutTarget,
+            util::ringct::{RctSig, RctSigBase, RctType},
+        };
+
+        let mut pk_bytes = [0u8; 32];
+        if let Some(first) = pk_bytes.first_mut() {
+            *first = 1;
+        }
+        let pk = MoneroPublicKey::from_slice(&pk_bytes).unwrap();
+        let miner_tx = Transaction {
+            prefix: TransactionPrefix {
+                version: VarInt(2),
+                unlock_time: VarInt(60),
+                inputs: vec![TxIn::Gen { height: VarInt(1) }],
+                outputs: vec![TxOut {
+                    amount: VarInt(1_000_000),
+                    target: TxOutTarget::ToKey { key: pk_bytes },
+                }],
+                extra: ExtraField(vec![SubField::TxPublicKey(pk), SubField::Nonce(vec![0u8; nonce_len])]).into(),
+            },
+            signatures: vec![],
+            rct_signatures: RctSig {
+                sig: Some(RctSigBase {
+                    rct_type: RctType::Null,
+                    txn_fee: Default::default(),
+                    pseudo_outs: vec![],
+                    ecdh_info: vec![],
+                    out_pk: vec![],
+                }),
+                p: None,
+            },
+        };
+        let block = MoneroBlock {
+            header: MoneroBlockHeader {
+                major_version: VarInt(16),
+                minor_version: VarInt(16),
+                timestamp: VarInt(1_700_000_000),
+                prev_id: Hash::default(),
+                nonce: 0,
+            },
+            miner_tx,
+            tx_hashes: vec![],
+        };
+        monero_rx::serialize_monero_block_to_hex(&block).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_p2pool_uses_pool_share_target_difficulty_and_rejects_zero() {
+        let configured_address = make_test_address();
+        let mut p2pool_resp = make_p2pool_block(&configured_address, 1_000_000);
+        // Underlying L1 network difficulty is 500_000, while P2Pool share target difficulty is 250.
+        p2pool_resp.target_difficulty = 250;
+        if let Some(block_res) = p2pool_resp.block.as_mut() &&
+            let Some(md) = block_res.miner_data.as_mut()
+        {
+            md.target_difficulty = 500_000;
+        }
+
+        let (client, server_handle) = setup_mock_client(p2pool_resp).await;
+        let config = Arc::new(MergeMiningProxyConfig::default());
+        let consensus_manager = BaseNodeConsensusManager::builder(config.network).build().unwrap();
+        let dummy_channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let mut dummy_base_node_client =
+            BaseNodeGrpcClient::from_channel(dummy_channel, &GrpcClientConfig::default()).unwrap();
+
+        let manager = BlockTemplateManager::try_create(
+            &mut dummy_base_node_client,
+            Some(client),
+            config.clone(),
+            consensus_manager.clone(),
+            configured_address.clone(),
+        )
+        .unwrap();
+
+        let monero_data = MoneroMiningData {
+            seed_hash: FixedByteArray::from_canonical_bytes(&[0x11; 32]).unwrap(),
+            blocktemplate_blob: build_valid_monero_template_hex(TARI_MERGE_MINING_TAG_SIZE),
+            difficulty: 100_000,
+        };
+
+        let final_data = manager.get_next_tari_block_template(monero_data.clone()).await.unwrap();
+        assert_eq!(final_data.template.tari_difficulty, 250);
+        assert_eq!(final_data.target_difficulty.as_u64(), 250);
+        server_handle.abort();
+
+        // Zero P2Pool share difficulty must be rejected cleanly.
+        let mut zero_resp = make_p2pool_block(&configured_address, 1_000_000);
+        zero_resp.target_difficulty = 0;
+        let (zero_client, zero_handle) = setup_mock_client(zero_resp).await;
+        let zero_manager = BlockTemplateManager::try_create(
+            &mut dummy_base_node_client,
+            Some(zero_client),
+            config,
+            consensus_manager,
+            configured_address,
+        )
+        .unwrap();
+        assert!(zero_manager.get_next_tari_block_template(monero_data).await.is_err());
+        zero_handle.abort();
     }
 }
