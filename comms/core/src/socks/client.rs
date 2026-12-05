@@ -113,7 +113,10 @@ where TSocket: AsyncRead + AsyncWrite + Unpin
     /// This operation only works with the tor SOCKS proxy.
     pub async fn tor_resolve(&mut self, address: &Multiaddr) -> Result<Multiaddr> {
         // Tor resolve does not return the port back
-        let (dns, rest) = multiaddr_split_first(address);
+        let (dns, rest) = multiaddr_split_first(address)?;
+        if !matches!(dns, Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_)) {
+            return Err(SocksError::AddressTypeNotSupported);
+        }
         let mut resolved = self.execute_command(Command::TorResolve, &dns.into()).await?;
         resolved.pop();
         for r in rest {
@@ -162,13 +165,13 @@ where TSocket: AsyncRead + AsyncWrite + Unpin
 }
 
 /// Split the first Protocol from the rest of the address
-fn multiaddr_split_first(addr: &Multiaddr) -> (Protocol<'_>, Vec<Protocol<'_>>) {
+fn multiaddr_split_first(addr: &Multiaddr) -> Result<(Protocol<'_>, Vec<Protocol<'_>>)> {
     let mut iter = addr.iter();
     let proto = iter
         .next()
-        .expect("prepare_multiaddr_for_tor_resolve: received empty `Multiaddr`");
+        .ok_or(SocksError::InvalidTargetAddress("Address contained no components"))?;
     let rest = iter.collect();
-    (proto, rest)
+    Ok((proto, rest))
 }
 
 const SOCKS_BUFFER_LENGTH: usize = 513;
@@ -205,18 +208,21 @@ where TSocket: AsyncRead + AsyncWrite + Unpin
         if *self.buf.first().ok_or(SocksError::InvalidAmountOfBytesRead)? != 0x05 {
             return Err(SocksError::InvalidResponseVersion);
         }
-        match *self.buf.get(1).ok_or(SocksError::InvalidAmountOfBytesRead)? {
+        let method = *self.buf.get(1).ok_or(SocksError::InvalidAmountOfBytesRead)?;
+        if method == 0xff {
+            return Err(SocksError::NoAcceptableAuthMethods);
+        }
+        if method != self.authentication.id() {
+            return Err(SocksError::UnknownAuthMethod);
+        }
+        match method {
             0x00 => {
                 // No auth
             },
             0x02 => {
                 self.password_authentication_protocol().await?;
             },
-            0xff => {
-                return Err(SocksError::NoAcceptableAuthMethods);
-            },
-            m if m != self.authentication.id() => return Err(SocksError::UnknownAuthMethod),
-            _ => unimplemented!(),
+            _ => return Err(SocksError::UnknownAuthMethod),
         }
 
         Ok(())
@@ -290,10 +296,11 @@ where TSocket: AsyncRead + AsyncWrite + Unpin
             0x03 => {
                 self.len = 5;
                 self.ptr = self.ptr.saturating_add(self.read().await?);
-                self.len = self
-                    .len
-                    .saturating_add(*self.buf.get(4).ok_or(SocksError::InvalidAmountOfBytesRead)? as usize)
-                    .saturating_add(2);
+                let domain_len = usize::from(*self.buf.get(4).ok_or(SocksError::InvalidAmountOfBytesRead)?);
+                if domain_len == 0 {
+                    return Err(SocksError::InvalidTargetAddress("domain name is empty"));
+                }
+                self.len = self.len.saturating_add(domain_len).saturating_add(2);
             },
             _ => return Err(SocksError::UnknownAddressType),
         }
@@ -357,23 +364,12 @@ where TSocket: AsyncRead + AsyncWrite + Unpin
 
     fn prepare_send_auth_method_selection(&mut self) -> Result<()> {
         self.ptr = 0;
-        *self.buf.get_mut(0).ok_or(SocksError::InvalidAmountOfBytesRead)? = 0x05;
-        match self.authentication {
-            Authentication::None => {
-                self.buf
-                    .get_mut(1..3)
-                    .ok_or(SocksError::InvalidAmountOfBytesRead)?
-                    .copy_from_slice(&[1, 0x00]);
-                self.len = 3;
-            },
-            Authentication::Password { .. } => {
-                self.buf
-                    .get_mut(1..4)
-                    .ok_or(SocksError::InvalidAmountOfBytesRead)?
-                    .copy_from_slice(&[2, 0x00, 0x02]);
-                self.len = 4;
-            },
-        }
+        let auth_id = self.authentication.id();
+        self.buf
+            .get_mut(..3)
+            .ok_or(SocksError::InvalidAmountOfBytesRead)?
+            .copy_from_slice(&[0x05, 1, auth_id]);
+        self.len = 3;
         Ok(())
     }
 
@@ -389,7 +385,10 @@ where TSocket: AsyncRead + AsyncWrite + Unpin
                 *self.buf.get_mut(0).ok_or(SocksError::InvalidAmountOfBytesRead)? = 0x01;
                 let username_bytes = username.as_bytes();
                 let username_len = username_bytes.len();
-                *self.buf.get_mut(1).ok_or(SocksError::InvalidAmountOfBytesRead)? = u8::try_from(username_len).unwrap();
+                *self.buf.get_mut(1).ok_or(SocksError::InvalidAmountOfBytesRead)? = u8::try_from(username_len)
+                    .map_err(|_| {
+                        SocksError::InvalidAuthValues("username length should between 1 to 255".to_string())
+                    })?;
                 self.buf
                     .get_mut(2..username_len.saturating_add(2))
                     .ok_or(SocksError::InvalidAmountOfBytesRead)?
@@ -400,13 +399,15 @@ where TSocket: AsyncRead + AsyncWrite + Unpin
                 *self
                     .buf
                     .get_mut(username_len.saturating_add(2))
-                    .ok_or(SocksError::InvalidAmountOfBytesRead)? = u8::try_from(password_len).unwrap();
+                    .ok_or(SocksError::InvalidAmountOfBytesRead)? = u8::try_from(password_len).map_err(|_| {
+                    SocksError::InvalidAuthValues("password length should between 1 to 255".to_string())
+                })?;
                 self.buf
                     .get_mut(username_len.saturating_add(3)..self.len)
                     .ok_or(SocksError::InvalidAmountOfBytesRead)?
                     .copy_from_slice(password_bytes);
             },
-            Authentication::None => unreachable!(),
+            Authentication::None => return Err(SocksError::UnknownAuthMethod),
         };
         Ok(())
     }
@@ -418,6 +419,9 @@ where TSocket: AsyncRead + AsyncWrite + Unpin
 
     /// Writes a SOCKS5 domain-type target (address type 0x03) plus its port into the request buffer.
     fn write_domain_request(&mut self, domain: &[u8], port: u16) -> Result<()> {
+        if domain.is_empty() {
+            return Err(SocksError::InvalidTargetAddress("domain name is empty"));
+        }
         *self.buf.get_mut(3).ok_or(SocksError::InvalidAmountOfBytesRead)? = 0x03;
         let len = domain.len();
         *self.buf.get_mut(4).ok_or(SocksError::InvalidAmountOfBytesRead)? =
@@ -578,5 +582,120 @@ mod test {
                 Err(SocksError::AddressTypeNotSupported)
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn unsolicited_password_method_when_no_auth_configured_errors_without_panicking() {
+        let (client_io, mut proxy_io) = duplex(64);
+        let server = tokio::spawn(async move {
+            let mut greeting = [0u8; 3];
+            proxy_io.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [0x05, 0x01, 0x00]);
+            proxy_io.write_all(&[0x05, 0x02]).await.unwrap();
+        });
+
+        let client = Socks5Client::new(client_io);
+        let addr: Multiaddr = "/ip4/1.2.3.4/tcp/443".parse().unwrap();
+        let err = client.connect(&addr).await.expect_err("must reject unsolicited 0x02");
+        assert!(
+            matches!(err, SocksError::UnknownAuthMethod),
+            "unexpected error: {err:?}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn password_auth_offers_only_password_method_and_requires_matching_reply() {
+        let (client_io, mut proxy_io) = duplex(64);
+        let server = tokio::spawn(async move {
+            let mut greeting = [0u8; 3];
+            proxy_io.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [0x05, 0x01, 0x02]);
+            // Proxy replies with NO AUTH (0x00) instead of the requested 0x02 method
+            proxy_io.write_all(&[0x05, 0x00]).await.unwrap();
+        });
+
+        let mut client = Socks5Client::new(client_io);
+        client
+            .with_authentication(Authentication::Password {
+                username: "alice".to_string(),
+                password: "secret".to_string(),
+            })
+            .unwrap();
+        let addr: Multiaddr = "/ip4/1.2.3.4/tcp/443".parse().unwrap();
+        let err = client
+            .connect(&addr)
+            .await
+            .expect_err("must reject mismatched 0x00 reply");
+        assert!(
+            matches!(err, SocksError::UnknownAuthMethod),
+            "unexpected error: {err:?}"
+        );
+        server.await.unwrap();
+
+        // When proxy selects 0x02, full RFC 1929 subnegotiation and CONNECT succeed
+        let (client_io, mut proxy_io) = duplex(128);
+        let server = tokio::spawn(async move {
+            let mut greeting = [0u8; 3];
+            proxy_io.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [0x05, 0x01, 0x02]);
+            proxy_io.write_all(&[0x05, 0x02]).await.unwrap();
+
+            let mut auth_req = [0u8; 14];
+            proxy_io.read_exact(&mut auth_req).await.unwrap();
+            assert_eq!(&auth_req, b"\x01\x05alice\x06secret");
+            proxy_io.write_all(&[0x01, 0x00]).await.unwrap();
+
+            let mut connect_req = [0u8; 10];
+            proxy_io.read_exact(&mut connect_req).await.unwrap();
+            assert_eq!(connect_req, [0x05, 0x01, 0x00, 0x01, 1, 2, 3, 4, 0x01, 0xbb]);
+            proxy_io
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x1f, 0x90])
+                .await
+                .unwrap();
+        });
+
+        let mut client = Socks5Client::new(client_io);
+        client
+            .with_authentication(Authentication::Password {
+                username: "alice".to_string(),
+                password: "secret".to_string(),
+            })
+            .unwrap();
+        let (_sock, bound_addr) = client.connect(&addr).await.unwrap();
+        assert_eq!(bound_addr, "/ip4/127.0.0.1/tcp/8080".parse::<Multiaddr>().unwrap());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tor_resolve_empty_multiaddr_and_empty_domain_return_errors() {
+        let (client_io, _proxy_io) = duplex(64);
+        let mut client = Socks5Client::new(client_io);
+        let err = client.tor_resolve(&Multiaddr::empty()).await.unwrap_err();
+        assert!(matches!(err, SocksError::InvalidTargetAddress(_)), "{err:?}");
+
+        let (sock, _peer) = duplex(64);
+        let mut proto = SocksProtocol::new(sock);
+        let empty_dns = Multiaddr::from(Protocol::Dns(Cow::Borrowed("")));
+        let err = proto.prepare_send_request(Command::TorResolve, &empty_dns).unwrap_err();
+        assert!(matches!(err, SocksError::InvalidTargetAddress(_)), "{err:?}");
+
+        // Proxy returning a 0-length domain in a reply (ATYP=0x03, LEN=0x00) must be rejected
+        let (client_io, mut proxy_io) = duplex(64);
+        tokio::spawn(async move {
+            let mut greeting = [0u8; 3];
+            proxy_io.read_exact(&mut greeting).await.unwrap();
+            proxy_io.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut req = [0u8; 10];
+            proxy_io.read_exact(&mut req).await.unwrap();
+            proxy_io
+                .write_all(&[0x05, 0x00, 0x00, 0x03, 0x00, 0x01, 0xbb])
+                .await
+                .unwrap();
+        });
+        let client = Socks5Client::new(client_io);
+        let addr: Multiaddr = "/ip4/1.2.3.4/tcp/443".parse().unwrap();
+        let err = client.connect(&addr).await.expect_err("must reject empty reply domain");
+        assert!(matches!(err, SocksError::InvalidTargetAddress(_)), "{err:?}");
     }
 }

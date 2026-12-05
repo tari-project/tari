@@ -22,26 +22,24 @@
 
 use tari_shutdown::Shutdown;
 use tari_test_utils::{async_assert_eventually, unpack_enum};
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, task};
 
 use crate::{
     connection_manager::PeerConnection,
     protocol::{
+        ProtocolEvent,
+        ProtocolId,
+        ProtocolNotification,
         rpc::{
+            NamedProtocolService,
+            RpcServer,
             test::{
                 greeting_service::{GreetingClient, GreetingServer, GreetingService},
                 mock::create_mocked_rpc_context,
             },
-            NamedProtocolService,
-            RpcServer,
         },
-        ProtocolEvent,
-        ProtocolId,
-        ProtocolNotification,
     },
-    runtime,
-    runtime::task,
-    test_utils::mocks::{new_peer_connection_mock_pair, PeerConnectionMockState},
+    test_utils::mocks::{PeerConnectionMockState, new_peer_connection_mock_pair},
 };
 
 async fn setup(num_concurrent_sessions: usize) -> (PeerConnection, PeerConnectionMockState, Shutdown) {
@@ -75,7 +73,10 @@ async fn setup(num_concurrent_sessions: usize) -> (PeerConnection, PeerConnectio
 
 mod lazy_pool {
     use super::*;
-    use crate::protocol::rpc::client::pool::{LazyPool, RpcClientPoolError};
+    use crate::{
+        Minimized,
+        protocol::rpc::client::pool::{LazyPool, RpcClientPoolError, RpcPoolClient},
+    };
 
     #[tokio::test]
     async fn it_connects_lazily() {
@@ -92,10 +93,10 @@ mod lazy_pool {
     async fn it_reuses_unused_connections() {
         let (conn, mock_state, _shutdown) = setup(2).await;
         let mut pool = LazyPool::<GreetingClient>::new(conn, 2, Default::default());
-        let _ = pool.get_least_used_or_connect().await.unwrap();
+        drop(pool.get_least_used_or_connect().await.unwrap());
         assert_eq!(pool.refresh_num_active_connections(), 1);
         async_assert_eventually!(mock_state.num_open_substreams(), expect = 1);
-        let _ = pool.get_least_used_or_connect().await.unwrap();
+        drop(pool.get_least_used_or_connect().await.unwrap());
         assert_eq!(pool.refresh_num_active_connections(), 1);
         async_assert_eventually!(mock_state.num_open_substreams(), expect = 1);
     }
@@ -167,8 +168,41 @@ mod lazy_pool {
         let (mut peer_conn, _, _shutdown) = setup(2).await;
         let mut pool = LazyPool::<GreetingClient>::new(peer_conn.clone(), 2, Default::default());
         let mut _conn1 = pool.get_least_used_or_connect().await.unwrap();
-        peer_conn.disconnect().await.unwrap();
+        peer_conn.disconnect(Minimized::No, "test").await.unwrap();
         let err = pool.get_least_used_or_connect().await.unwrap_err();
         unpack_enum!(RpcClientPoolError::PeerConnectionDropped { .. } = err);
+    }
+
+    #[tokio::test]
+    async fn get_prunes_disconnected_idle_sessions_automatically() {
+        use crate::protocol::rpc::RpcClientPool;
+
+        let (conn, mock_state, _shutdown) = setup(2).await;
+        let pool = RpcClientPool::<GreetingClient>::new(conn, 2, Default::default());
+
+        // Case 1: first idle session closes while a second live session is also cached
+        let mut lease1 = pool.get().await.unwrap();
+        let lease2 = pool.get().await.unwrap();
+        assert_eq!(mock_state.num_open_substreams(), 2);
+        lease1.close().await;
+        drop(lease1);
+        drop(lease2);
+        async_assert_eventually!(mock_state.num_open_substreams(), expect = 1);
+
+        // Public RpcClientPool::get() must reuse the remaining live session instead of failing
+        let lease3 = pool.get().await.unwrap();
+        assert!(lease3.is_connected());
+        assert_eq!(mock_state.num_open_substreams(), 1);
+
+        // Case 2: sole cached idle session closes while PeerConnection remains connected;
+        // pool.get() must prune it and open a fresh session automatically.
+        let mut lease3 = lease3;
+        lease3.close().await;
+        drop(lease3);
+        async_assert_eventually!(mock_state.num_open_substreams(), expect = 0);
+
+        let lease4 = pool.get().await.unwrap();
+        assert!(lease4.is_connected());
+        assert_eq!(mock_state.num_open_substreams(), 1);
     }
 }

@@ -101,10 +101,17 @@ impl TorControlPortClient {
                 self.send_line("AUTHENTICATE".to_string()).await?;
             },
             Authentication::HashedPassword(passwd) => {
-                self.send_line(format!("AUTHENTICATE \"{}\"", passwd.replace('\"', "\\\"")))
-                    .await?;
+                let escaped = escape_tor_quoted_string(passwd);
+                self.send_line(format!("AUTHENTICATE \"{escaped}\"")).await?;
             },
             Authentication::Cookie(cookie) => {
+                if cookie.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "tor control auth cookie contains whitespace or control characters",
+                    )
+                    .into());
+                }
                 self.send_line(format!("AUTHENTICATE {cookie}")).await?;
             },
             Authentication::CookieFile(path) => {
@@ -260,6 +267,21 @@ pub(in crate::tor) fn read_cookie_file_hex(path: &Path) -> Result<String, io::Er
         ));
     }
     Ok(data.to_hex())
+}
+
+fn escape_tor_quoted_string(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
 }
 
 /// Represents tor control port authentication mechanisms
@@ -653,5 +675,81 @@ mod test {
 
         let request = mock_state.take_requests().await.pop().unwrap();
         assert_eq!(request, "PROTOCOLINFO");
+    }
+
+    #[tokio::test]
+    async fn authenticate_hashed_password_escapes_backslashes_before_quotes() {
+        let (mut tor, mock_state) = setup_test().await;
+
+        tor.authenticate(&Authentication::HashedPassword(r#"pa\ss"word\"#.to_string()))
+            .await
+            .unwrap();
+        let mut req = mock_state.take_requests().await;
+        assert_eq!(req.len(), 1);
+        assert_eq!(req.remove(0), r#"AUTHENTICATE "pa\\ss\"word\\""#);
+
+        // Cookie values containing whitespace or control characters must be rejected locally
+        let err = tor
+            .authenticate(&Authentication::Cookie("deadbeef\r\nQUIT".to_string()))
+            .await
+            .unwrap_err();
+        unpack_enum!(TorClientError::Io(io_err) = err);
+        assert_eq!(io_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(mock_state.take_requests().await.is_empty());
+
+        // PROTOCOLINFO with a space-containing COOKIEFILE path parses cleanly end-to-end
+        mock_state
+            .set_canned_response([
+                "250-PROTOCOLINFO 1",
+                "250-AUTH METHODS=COOKIE,SAFECOOKIE COOKIEFILE=\"/Users/alice/Library/Application \
+                 Support/tor/control_auth_cookie\"",
+                "250-VERSION Tor=\"0.4.8.12\"",
+                "250 OK",
+            ])
+            .await;
+        let info = tor.protocol_info().await.unwrap();
+        assert_eq!(
+            info.auth_methods.cookie_file.as_deref(),
+            Some("/Users/alice/Library/Application Support/tor/control_auth_cookie")
+        );
+    }
+
+    #[tokio::test]
+    async fn multiline_response_dot_unstuffs_ignores_padded_dots_and_disconnects_on_truncated_eof() {
+        use tokio::io::{AsyncBufReadExt, BufReader, duplex};
+
+        let (mut tor, mock_state) = setup_test().await;
+        mock_state
+            .set_canned_response(["250+onions/detached=", "..leading-dot-entry", " . ", ".", "250 OK"])
+            .await;
+
+        let values = tor.get_info("onions/detached").await.unwrap();
+        assert_eq!(values, [".leading-dot-entry", " . "]);
+
+        // Truncated multiline stream (EOF before terminating '.') must fail with UnexpectedEof and emit
+        // TorControlDisconnected rather than returning a partial 250 response.
+        let (client_io, server_io) = duplex(256);
+        let (event_tx, mut event_rx) = broadcast::channel(4);
+        let mut tor = TorControlPortClient::new(client_io, event_tx);
+
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(server_io);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let sock = reader.into_inner();
+            let mut sock = sock;
+            sock.write_all(b"250+onions/detached=\r\npartial-entry\r\n")
+                .await
+                .unwrap();
+            drop(sock);
+        });
+
+        let err = tor.get_info("onions/detached").await.unwrap_err();
+        assert!(
+            matches!(err, TorClientError::UnexpectedEof),
+            "unexpected error: {err:?}"
+        );
+        let evt = event_rx.recv().await.unwrap();
+        assert!(matches!(evt, TorControlEvent::TorControlDisconnected), "{evt:?}");
     }
 }

@@ -25,11 +25,6 @@ use std::net::SocketAddr;
 use super::error::DnsResolverError;
 use crate::multiaddr::{Multiaddr, Protocol};
 
-pub fn is_dns4_addr(addr: &Multiaddr) -> bool {
-    let proto = addr.iter().next();
-    matches!(proto, Some(Protocol::Dns4(_))) || matches!(proto, Some(Protocol::Dns(_)))
-}
-
 pub fn convert_tcpip_multiaddr_to_socketaddr(addr: &Multiaddr) -> Result<SocketAddr, DnsResolverError> {
     match extract_protocols(addr)? {
         (Protocol::Ip4(host), Protocol::Tcp(port)) => Ok((host, port).into()),
@@ -45,6 +40,12 @@ pub fn extract_protocols(addr: &Multiaddr) -> Result<(Protocol<'_>, Protocol<'_>
         address: addr.clone(),
         message: "Address does not consist of at least 2 parts".into(),
     })?;
+    if addr_iter.next().is_some() {
+        return Err(DnsResolverError::InvalidAddress {
+            address: addr.clone(),
+            message: "Address contains unexpected trailing components".into(),
+        });
+    }
 
     Ok((proto1, proto2))
 }

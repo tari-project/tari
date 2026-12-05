@@ -34,11 +34,17 @@ use crate::{
 };
 
 /// Transport implementation for TCP with Tor support
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct TcpWithTorTransport {
     socks_transport: Option<SocksTransport>,
     tcp_transport: TcpTransport,
     supported_protocols: Vec<TransportProtocol>,
+}
+
+impl Default for TcpWithTorTransport {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TcpWithTorTransport {
@@ -55,7 +61,7 @@ impl TcpWithTorTransport {
 
     /// Create a new TcpTransport with the Tor socks proxy enabled
     pub fn with_tor_socks_proxy(socks_config: SocksConfig) -> Self {
-        let mut transport = Self::default();
+        let mut transport = Self::new();
         transport.set_tor_socks_proxy(socks_config);
         transport
     }
@@ -67,8 +73,9 @@ impl TcpWithTorTransport {
             supported_protocols.push(TransportProtocol::Ipv6);
         }
         Self {
+            socks_transport: None,
+            tcp_transport: TcpTransport::new(),
             supported_protocols,
-            ..Default::default()
         }
     }
 
@@ -130,5 +137,46 @@ impl Transport for TcpWithTorTransport {
 
     fn supported_protocols(&self) -> Vec<TransportProtocol> {
         self.supported_protocols.clone()
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{socks::Authentication, transports::predicate::FalsePredicate};
+
+    #[test]
+    fn default_and_with_tor_socks_proxy_advertise_tcp_and_onion_protocols() {
+        let default_transport = TcpWithTorTransport::default();
+        assert!(
+            default_transport
+                .supported_protocols()
+                .contains(&TransportProtocol::Ipv4),
+            "default TcpWithTorTransport must advertise IPv4: {:?}",
+            default_transport.supported_protocols()
+        );
+
+        let tor_transport = TcpWithTorTransport::with_tor_socks_proxy(SocksConfig {
+            proxy_address: "/ip4/127.0.0.1/tcp/9050".parse().unwrap(),
+            authentication: Authentication::None,
+            proxy_bypass_predicate: Arc::new(FalsePredicate::new()),
+        });
+        let protocols = tor_transport.supported_protocols();
+        assert!(
+            protocols.contains(&TransportProtocol::Ipv4),
+            "with_tor_socks_proxy must advertise IPv4: {protocols:?}"
+        );
+        assert!(
+            protocols.contains(&TransportProtocol::Onion),
+            "with_tor_socks_proxy must advertise Onion: {protocols:?}"
+        );
+        if supports_ipv6() {
+            assert!(
+                protocols.contains(&TransportProtocol::Ipv6),
+                "with_tor_socks_proxy must advertise IPv6 when host supports IPv6: {protocols:?}"
+            );
+        }
     }
 }
