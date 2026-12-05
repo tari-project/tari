@@ -44,10 +44,49 @@ pub(crate) type SharedSourceBudget = Arc<Mutex<SourceBudget>>;
 /// are free, so without this one source could fill the peer DB with fresh records and churn honest ones out.
 #[derive(Debug, Default)]
 pub(crate) struct SourceBudget {
-    stored_at: HashMap<NodeId, VecDeque<Instant>>,
+    stored_at: HashMap<NodeId, VecDeque<(Instant, u64)>>,
     /// The new peers charged within the window, so that a peer delivered by several sources at once is charged once
-    charged_peers: HashMap<NodeId, Instant>,
+    charged_peers: HashMap<NodeId, (Instant, u64)>,
     last_sweep: Option<Instant>,
+    next_seq: u64,
+}
+
+#[derive(Debug)]
+enum ChargeOutcome {
+    Charged { at: Instant, seq: u64 },
+    AlreadyCharged,
+}
+
+struct BudgetReservation {
+    budget: SharedSourceBudget,
+    source: NodeId,
+    peer: NodeId,
+    at: Instant,
+    seq: u64,
+}
+
+/// Per-source budget slot held while persisting a newly validated peer record. Dropping it without calling
+/// [`Self::commit`] refunds the reserved slot so a failed peer-DB write does not consume headroom.
+pub(crate) struct SourceBudgetLease {
+    reservation: Option<BudgetReservation>,
+}
+
+impl SourceBudgetLease {
+    pub fn commit(mut self) {
+        self.reservation = None;
+    }
+}
+
+impl Drop for SourceBudgetLease {
+    fn drop(&mut self) {
+        if let Some(reservation) = self.reservation.take() {
+            let mut budget = match reservation.budget.lock() {
+                Ok(budget) => budget,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            budget.refund(&reservation.source, &reservation.peer, reservation.at, reservation.seq);
+        }
+    }
 }
 
 impl SourceBudget {
@@ -57,15 +96,45 @@ impl SourceBudget {
         let in_window = self.stored_at.get(source).map_or(0, |times| {
             times
                 .iter()
-                .filter(|at| now.saturating_duration_since(**at) < window)
+                .filter(|(at, _)| now.saturating_duration_since(*at) < window)
                 .count()
         });
         in_window < config.max_stored_per_source
     }
 
+    /// Reserves a budget slot from `budget` for `source` to store the new peer `peer` at `now`. Returns `None`, and
+    /// charges nothing, if `source` has already had `max_stored_per_source` records stored within the last
+    /// `source_budget_window`. A peer already charged within the window (delivered by another source at the same time)
+    /// is admitted without a charge.
+    pub fn try_reserve(
+        budget: &SharedSourceBudget,
+        source: &NodeId,
+        peer: &NodeId,
+        now: Instant,
+        config: &NetworkDiscoveryConfig,
+    ) -> Option<SourceBudgetLease> {
+        let Ok(mut guard) = budget.lock() else {
+            return None;
+        };
+        let outcome = guard.charge_inner(source, peer, now, config)?;
+        drop(guard);
+        let reservation = match outcome {
+            ChargeOutcome::Charged { at, seq } => Some(BudgetReservation {
+                budget: Arc::clone(budget),
+                source: source.clone(),
+                peer: peer.clone(),
+                at,
+                seq,
+            }),
+            ChargeOutcome::AlreadyCharged => None,
+        };
+        Some(SourceBudgetLease { reservation })
+    }
+
     /// Charges `source` for storing the new peer `peer` at `now`. Returns false, and charges nothing, if `source` has
     /// already had `max_stored_per_source` records stored within the last `source_budget_window`. A peer already
     /// charged within the window (delivered by another source at the same time) is admitted without a charge.
+    #[cfg(test)]
     pub fn try_charge(
         &mut self,
         source: &NodeId,
@@ -73,28 +142,57 @@ impl SourceBudget {
         now: Instant,
         config: &NetworkDiscoveryConfig,
     ) -> bool {
+        self.charge_inner(source, peer, now, config).is_some()
+    }
+
+    fn charge_inner(
+        &mut self,
+        source: &NodeId,
+        peer: &NodeId,
+        now: Instant,
+        config: &NetworkDiscoveryConfig,
+    ) -> Option<ChargeOutcome> {
         let window = config.source_budget_window;
         self.sweep(now, window);
         if self
             .charged_peers
             .get(peer)
-            .is_some_and(|at| now.saturating_duration_since(*at) < window)
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) < window)
         {
-            return true;
+            return Some(ChargeOutcome::AlreadyCharged);
         }
         let times = self.stored_at.entry(source.clone()).or_default();
         while times
             .front()
-            .is_some_and(|at| now.saturating_duration_since(*at) >= window)
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= window)
         {
             times.pop_front();
         }
         if times.len() >= config.max_stored_per_source {
-            return false;
+            if times.is_empty() {
+                self.stored_at.remove(source);
+            }
+            return None;
         }
-        times.push_back(now);
-        self.charged_peers.insert(peer.clone(), now);
-        true
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        times.push_back((now, seq));
+        self.charged_peers.insert(peer.clone(), (now, seq));
+        Some(ChargeOutcome::Charged { at: now, seq })
+    }
+
+    fn refund(&mut self, source: &NodeId, peer: &NodeId, at: Instant, seq: u64) {
+        if let Some(times) = self.stored_at.get_mut(source) {
+            if let Some(pos) = times.iter().position(|&(_, entry_seq)| entry_seq == seq) {
+                times.remove(pos);
+            }
+            if times.is_empty() {
+                self.stored_at.remove(source);
+            }
+        }
+        if self.charged_peers.get(peer) == Some(&(at, seq)) {
+            self.charged_peers.remove(peer);
+        }
     }
 
     /// Forgets expired charges at most once per window, which keeps both maps to the charges of about two windows.
@@ -108,10 +206,10 @@ impl SourceBudget {
         self.last_sweep = Some(now);
         let fresh = |at: &Instant| now.saturating_duration_since(*at) < window;
         self.stored_at.retain(|_, times| {
-            times.retain(fresh);
+            times.retain(|(at, _)| fresh(at));
             !times.is_empty()
         });
-        self.charged_peers.retain(|_, at| fresh(at));
+        self.charged_peers.retain(|_, (at, _)| fresh(at));
     }
 }
 
@@ -225,5 +323,37 @@ mod test {
             hostile.record(&forged),
             Err(NetworkDiscoveryError::TooManyInvalidPeersReceived)
         ));
+    }
+
+    #[test]
+    fn uncommitted_reservation_refunds_budget_and_charged_peer_without_affecting_other_slots() {
+        let config = NetworkDiscoveryConfig {
+            max_stored_per_source: 2,
+            ..Default::default()
+        };
+        let budget = SharedSourceBudget::default();
+        let source = node_id();
+        let other_source = node_id();
+        let kept_peer = node_id();
+        let failed_peer = node_id();
+        let now = Instant::now();
+
+        let kept = SourceBudget::try_reserve(&budget, &source, &kept_peer, now, &config).unwrap();
+        kept.commit();
+
+        let failed = SourceBudget::try_reserve(&budget, &source, &failed_peer, now, &config).unwrap();
+        // Second source concurrently delivering `failed_peer` is admitted without charging its own budget.
+        let uncharged = SourceBudget::try_reserve(&budget, &other_source, &failed_peer, now, &config).unwrap();
+        assert!(!budget.lock().unwrap().has_headroom(&source, now, &config));
+
+        // Dropping both leases without committing refunds `source`'s second slot and clears `failed_peer`, while
+        // preserving `kept_peer` and `other_source`'s untouched budget.
+        drop(uncharged);
+        drop(failed);
+
+        assert!(budget.lock().unwrap().has_headroom(&source, now, &config));
+        let retry = SourceBudget::try_reserve(&budget, &source, &failed_peer, now, &config).unwrap();
+        retry.commit();
+        assert!(!budget.lock().unwrap().has_headroom(&source, now, &config));
     }
 }

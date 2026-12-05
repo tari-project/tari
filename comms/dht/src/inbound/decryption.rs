@@ -341,6 +341,26 @@ where S: Service<DecryptedDhtMessage, Response = (), Error = PipelineError>
             }
         }
 
+        // Older relays check only the byte length of header public keys, so off-curve points are rejected without
+        // blaming a relay on its own flood series.
+        let invalid_header_point = message
+            .dht_header
+            .destination
+            .public_key()
+            .is_some_and(|pk| pk.to_public_key().is_err()) ||
+            message
+                .dht_header
+                .ephemeral_public_key
+                .as_ref()
+                .is_some_and(|pk| pk.to_public_key().is_err());
+        if invalid_header_point {
+            return if message.dht_header.flags.is_encrypted() {
+                Err(DecryptionError::BadEncryptedMessageSemantics)
+            } else {
+                Err(DecryptionError::BadClearTextMessageSemantics)
+            };
+        }
+
         // Honest nodes always sign Join, Discovery and DiscoveryResponse, and never relay one unsigned in cleartext.
         // Rejecting them here keeps them out of the dedup cache, where they could shadow a domain message's body.
         if message.dht_header.message_type.is_dht_message() && message.dht_header.message_signature.is_empty() {
@@ -957,5 +977,71 @@ mod test {
                 "{name}"
             );
         }
+    }
+
+    #[tokio::test]
+    /// Off-curve destination public keys (encrypted or clear-text) and off-curve ephemeral keys on encrypted messages
+    /// addressed to another node must be dropped rather than passed on as undecrypted for forwarding.
+    async fn off_curve_destination_or_relayed_ephemeral_key_is_dropped_not_forwarded() {
+        let node_identity = make_node_identity();
+        let other_identity = make_node_identity();
+        let signer = make_node_identity();
+        let not_a_point = CompressedKey::from_canonical_bytes(&[0xffu8; 32]).unwrap();
+        assert!(not_a_point.to_public_key().is_err());
+
+        // 1. Encrypted message addressed to `other_identity` with an off-curve ephemeral public key
+        let mut bad_ephemeral_for_other = make_dht_inbound_message(
+            &other_identity,
+            &b"secret".to_vec(),
+            DhtMessageFlags::ENCRYPTED,
+            true,
+            true,
+        )
+        .unwrap();
+        bad_ephemeral_for_other.dht_header.ephemeral_public_key = Some(not_a_point.clone());
+        let binding_hash = crypt::create_message_domain_separated_hash(
+            &bad_ephemeral_for_other.dht_header,
+            &bad_ephemeral_for_other.body,
+        );
+        bad_ephemeral_for_other.dht_header.message_signature =
+            make_valid_message_signature(signer.secret_key(), &binding_hash);
+        expect_error(
+            node_identity.clone(),
+            bad_ephemeral_for_other,
+            DecryptionError::BadEncryptedMessageSemantics,
+        )
+        .await;
+
+        // 2. Encrypted message addressed to an off-curve destination public key
+        let mut bad_dest_encrypted = make_dht_inbound_message(
+            &other_identity,
+            &b"secret".to_vec(),
+            DhtMessageFlags::ENCRYPTED,
+            true,
+            true,
+        )
+        .unwrap();
+        bad_dest_encrypted.dht_header.destination =
+            crate::envelope::NodeDestination::PublicKey(Box::new(not_a_point.clone()));
+        let binding_hash =
+            crypt::create_message_domain_separated_hash(&bad_dest_encrypted.dht_header, &bad_dest_encrypted.body);
+        bad_dest_encrypted.dht_header.message_signature =
+            make_valid_message_signature(signer.secret_key(), &binding_hash);
+        expect_error(
+            node_identity.clone(),
+            bad_dest_encrypted,
+            DecryptionError::BadEncryptedMessageSemantics,
+        )
+        .await;
+
+        // 3. Clear-text message addressed to an off-curve destination public key
+        let mut bad_dest_cleartext = cleartext_message(&signer, DhtMessageType::None, false);
+        bad_dest_cleartext.dht_header.destination = crate::envelope::NodeDestination::PublicKey(Box::new(not_a_point));
+        expect_error(
+            node_identity,
+            bad_dest_cleartext,
+            DecryptionError::BadClearTextMessageSemantics,
+        )
+        .await;
     }
 }
