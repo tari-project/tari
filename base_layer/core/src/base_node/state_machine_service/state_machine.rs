@@ -186,9 +186,9 @@ impl<B: BlockchainBackend + 'static> BaseNodeStateMachine<B> {
             },
 
             (DecideNextSync(_), ProceedToHorizonSync(peers)) => HorizonStateSync(peers.into()),
-            (DecideNextSync(s), Continue) => {
+            (DecideNextSync(_), Continue) => {
                 db.clear_disable_add_block_flag();
-                Listening(s.into(), false)
+                Listening(states::Listening::new(), false)
             },
             (HorizonStateSync(s), HorizonStateSynchronized) => BlockSync(s.into()),
             (HorizonStateSync(s), HorizonStateSyncFailure(_)) => {
@@ -208,7 +208,10 @@ impl<B: BlockchainBackend + 'static> BaseNodeStateMachine<B> {
 
             (Waiting(s), Continue) => Listening(s.into(), false),
             (_, FatalError(s)) => panic!("{}", s),
-            (_, UserQuit) => Shutdown(states::Shutdown::with_reason("Shutdown initiated by user".to_string())),
+            (_, UserQuit) => {
+                db.clear_disable_add_block_flag();
+                Shutdown(states::Shutdown::with_reason("Shutdown initiated by user".to_string()))
+            },
             (s, e) => {
                 warn!(
                     target: LOG_TARGET,
@@ -351,5 +354,220 @@ where
     match future::select(interrupt_signal, state_fut).await {
         Either::Left(_) => StateEvent::UserQuit,
         Either::Right((state, _)) => state,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::indexing_slicing)]
+    use primitive_types::U512;
+    use tari_common_types::{chain_metadata::ChainMetadata, types::FixedHash};
+    use tari_comms::{
+        test_utils::mocks::create_connectivity_mock,
+        types::{CommsPublicKey, CommsSecretKey},
+    };
+    use tari_crypto::keys::SecretKey as _;
+    use tari_service_framework::reply_channel;
+    use tari_shutdown::Shutdown;
+
+    use super::*;
+    use crate::{
+        base_node::{
+            chain_metadata_service::PeerChainMetadata,
+            state_machine_service::states::{BlockSync, events_and_states::ListeningInfo},
+            sync::{AttemptSyncResult, HeaderSyncStatus, SyncPeer},
+        },
+        chain_storage::BlockchainDatabase,
+        test_helpers::{
+            blockchain::{TempDatabase, create_main_chain, create_new_blockchain},
+            create_consensus_rules,
+            create_peer_manager,
+        },
+        validation::mocks::MockValidator,
+    };
+
+    fn build_test_state_machine(
+        db: &BlockchainDatabase<TempDatabase>,
+    ) -> (
+        BaseNodeStateMachine<TempDatabase>,
+        broadcast::Sender<Arc<ChainMetadataEvent>>,
+        watch::Receiver<StatusInfo>,
+    ) {
+        let (connectivity, connectivity_mock) = create_connectivity_mock();
+        connectivity_mock.spawn();
+        let (metadata_tx, metadata_rx) = broadcast::channel(10);
+        let (_dht_tx, dht_rx) = broadcast::channel(10);
+        let (req_tx, _) = reply_channel::unbounded();
+        let (block_tx, _) = reply_channel::unbounded();
+        let (block_event_tx, _) = broadcast::channel(1);
+        let (status_tx, status_rx) = watch::channel(StatusInfo::new());
+        let (event_tx, _event_rx) = broadcast::channel(10);
+        let shutdown = Shutdown::new();
+        let sm = BaseNodeStateMachine::new(
+            db.clone().into(),
+            LocalNodeCommsInterface::new(req_tx, block_tx, block_event_tx),
+            connectivity,
+            metadata_rx,
+            create_peer_manager(),
+            dht_rx,
+            BaseNodeStateMachineConfig::default(),
+            SyncValidators::new(MockValidator::new(true), MockValidator::new(true)),
+            status_tx,
+            event_tx,
+            RandomXFactory::default(),
+            create_consensus_rules(),
+            shutdown.to_signal(),
+        );
+        (sm, metadata_tx, status_rx)
+    }
+
+    fn make_pruned_peer(best_height: u64, pruned_height: u64, difficulty: u64) -> SyncPeer {
+        let sk = CommsSecretKey::random(&mut rand::rng());
+        let pk = CommsPublicKey::from_secret_key(&sk);
+        let cm = ChainMetadata::new(
+            best_height,
+            FixedHash::zero(),
+            best_height.saturating_sub(pruned_height),
+            pruned_height,
+            U512::from(difficulty),
+            0,
+        )
+        .unwrap();
+        SyncPeer::from(PeerChainMetadata::new(NodeId::from_key(&pk), cm, None))
+    }
+
+    #[tokio::test]
+    async fn decide_next_sync_continue_does_not_bootstrap_unbootstrapped_node() {
+        let peer_db = create_new_blockchain();
+        let (_, chain) = create_main_chain(&peer_db, block_specs!(["1->GB"], ["2->1"]));
+        let db = create_new_blockchain();
+        let (mut sm, metadata_tx, status_rx) = build_test_state_machine(&db);
+        assert!(!sm.is_bootstrapped());
+
+        // Sync headers from a pruned peer whose blocks start above our genesis tip, so `HeaderSyncState` marks
+        // `is_synced = true` while `DecideNextSync` finds no eligible block-sync peer and emits `Continue`.
+        let local_meta = db.get_chain_metadata().unwrap();
+        let server_identity = Arc::new(tari_comms::NodeIdentity::random(
+            &mut rand::rng(),
+            "/memory/0".parse().unwrap(),
+            tari_comms::peer_manager::PeerFeatures::COMMUNICATION_NODE,
+        ));
+        let client_identity = tari_comms::NodeIdentity::random(
+            &mut rand::rng(),
+            "/memory/0".parse().unwrap(),
+            tari_comms::peer_manager::PeerFeatures::COMMUNICATION_NODE,
+        );
+        let (req_tx, _) = reply_channel::unbounded();
+        let (block_tx, _) = reply_channel::unbounded();
+        let (block_event_tx, _) = broadcast::channel(1);
+        let service = crate::base_node::sync::rpc::create_base_node_sync_rpc_service(
+            peer_db.clone().into(),
+            LocalNodeCommsInterface::new(req_tx, block_tx, block_event_tx),
+            sm.config.blockchain_sync_config.rpc_block_batch_size,
+        );
+        let mut mock_server = tari_comms::protocol::rpc::mock::MockRpcServer::new(service, server_identity.clone());
+        mock_server.serve();
+        let conn = mock_server
+            .create_connection(
+                client_identity.to_peer(),
+                tari_comms::protocol::ProtocolId::from_static(b"t/blksync/1"),
+            )
+            .await;
+        let peer_meta = ChainMetadata::new(
+            2,
+            *chain.get("2").unwrap().hash(),
+            1,
+            1,
+            chain.get("2").unwrap().accumulated_data().total_accumulated_difficulty,
+            0,
+        )
+        .unwrap();
+        let mut peer = SyncPeer::from(PeerChainMetadata::new(
+            server_identity.node_id().clone(),
+            peer_meta,
+            None,
+        ));
+        peer.set_connection(conn);
+
+        let mut header_sync = HeaderSyncState::new(vec![peer], local_meta);
+        let header_event = header_sync.next_event(&mut sm).await;
+        assert!(
+            matches!(header_event, StateEvent::HeadersSynchronized(..)),
+            "{header_event:?}"
+        );
+        assert!(header_sync.is_synced());
+        assert_eq!(db.get_chain_metadata().unwrap().best_block_height(), 0);
+
+        let mut state = sm.transition(BaseNodeState::HeaderSync(header_sync), header_event);
+        let decide_event = sm.next_state_event(&mut state).await;
+        assert_eq!(decide_event, StateEvent::Continue);
+
+        let state = sm.transition(state, decide_event);
+        let BaseNodeState::Listening(mut listening, network_silence) = state else {
+            panic!("expected Listening state");
+        };
+        drop(metadata_tx);
+        let quit_event = listening.next_event(&mut sm, network_silence).await;
+        assert_eq!(quit_event, StateEvent::UserQuit);
+
+        assert!(
+            !sm.is_bootstrapped(),
+            "node at block height 0 must not declare itself bootstrapped when DecideNextSync found no block-sync peers"
+        );
+        assert!(
+            !status_rx.borrow().state_info.is_synced(),
+            "status info must not report synced Listening when zero blocks were synced"
+        );
+    }
+
+    #[tokio::test]
+    async fn user_quit_during_post_header_sync_clears_disable_add_block_flag() {
+        let db = create_new_blockchain();
+        let (sm, _metadata_tx, _status_rx) = build_test_state_machine(&db);
+        let peer = make_pruned_peer(10, 0, 100);
+        let local_meta = db.get_chain_metadata().unwrap();
+        let header_sync = HeaderSyncState::new(vec![peer.clone()], local_meta);
+        let sync_result = AttemptSyncResult {
+            headers_returned: 1,
+            peer_fork_hash_index: 0,
+            header_sync_status: HeaderSyncStatus::InSyncOrAhead,
+        };
+
+        let decide_state = sm.transition(
+            BaseNodeState::HeaderSync(header_sync),
+            StateEvent::HeadersSynchronized(peer, sync_result),
+        );
+        assert!(db.is_add_block_disabled());
+
+        let shutdown_state = sm.transition(decide_state, StateEvent::UserQuit);
+        assert!(matches!(shutdown_state, BaseNodeState::Shutdown(_)));
+        assert!(
+            !db.is_add_block_disabled(),
+            "UserQuit must clear disable_add_block_flag on Shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_states_keep_state_info_updated_so_bootstrap_complete_does_not_restore_listening() {
+        let db = create_new_blockchain();
+        let (mut sm, _metadata_tx, status_rx) = build_test_state_machine(&db);
+
+        // Node was previously in synced Listening state before falling behind into BlockSync.
+        sm.set_state_info(StateInfo::Listening(ListeningInfo::new(true, 0, 5, false)));
+        assert!(sm.is_bootstrapped());
+        assert!(status_rx.borrow().state_info.is_synced());
+
+        let mut block_sync = BlockSync::from(Vec::<SyncPeer>::new());
+        let event = block_sync.next_event(&mut sm).await;
+        assert_eq!(event, StateEvent::BlockSyncFailed);
+        assert!(matches!(status_rx.borrow().state_info, StateInfo::SyncFailed(_)));
+
+        // Completing primary DHT bootstrap outside Listening must not clobber StatusInfo back to stale Listening.
+        sm.set_primary_bootstrap_complete(true);
+        assert!(
+            matches!(status_rx.borrow().state_info, StateInfo::SyncFailed(_)),
+            "set_primary_bootstrap_complete clobbered SyncFailed with {:?}",
+            status_rx.borrow().state_info
+        );
     }
 }
