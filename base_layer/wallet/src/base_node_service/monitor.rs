@@ -191,10 +191,11 @@ where TWalletConnectivity: WalletConnectivityInterface
 
 #[cfg(test)]
 mod test {
-    use std::{collections::VecDeque, sync::Arc, time::Duration};
+    use std::{sync::Arc, time::Duration};
 
     use anyhow::{Error, anyhow};
     use async_trait::async_trait;
+    use chrono::{DateTime, Utc};
     use minotari_node_wallet_client::BaseNodeWalletClient;
     use tari_common_types::{
         chain_metadata::ChainMetadata,
@@ -232,11 +233,11 @@ mod test {
         latency: Option<Duration>,
     }
 
-    #[derive(Clone, Default)]
+    #[derive(Clone)]
     struct MockMonitorClient {
-        steps: Arc<Mutex<VecDeque<PollStep>>>,
+        steps_rx: Arc<Mutex<mpsc::UnboundedReceiver<PollStep>>>,
         last_latency: Arc<Mutex<Option<Duration>>>,
-        completed_polls: Arc<watch::Sender<usize>>,
+        entered_polls: Arc<watch::Sender<usize>>,
     }
 
     #[async_trait]
@@ -250,13 +251,13 @@ mod test {
         }
 
         async fn get_tip_info(&self) -> Result<TipInfoResponse, Error> {
-            let mut steps = self.steps.lock().await;
-            let step = steps.pop_front().unwrap_or(PollStep {
+            let mut steps_rx = self.steps_rx.lock().await;
+            self.entered_polls.send_modify(|n| *n = n.saturating_add(1));
+            let step = steps_rx.recv().await.unwrap_or(PollStep {
                 tip: Err("exhausted".to_string()),
                 latency: None,
             });
             *self.last_latency.lock().await = step.latency;
-            self.completed_polls.send_modify(|n| *n = n.saturating_add(1));
             step.tip.map_err(Error::msg)
         }
 
@@ -335,15 +336,24 @@ mod test {
     }
 
     impl MockMonitorConnectivity {
-        fn new(steps: Vec<PollStep>) -> (Self, watch::Receiver<usize>) {
+        fn channel() -> (Self, mpsc::UnboundedSender<PollStep>, watch::Receiver<usize>) {
+            let (steps_tx, steps_rx) = mpsc::unbounded_channel();
             let (polls_tx, polls_rx) = watch::channel(0usize);
             let client = MockMonitorClient {
-                steps: Arc::new(Mutex::new(steps.into())),
+                steps_rx: Arc::new(Mutex::new(steps_rx)),
                 last_latency: Arc::new(Mutex::new(None)),
-                completed_polls: Arc::new(polls_tx),
+                entered_polls: Arc::new(polls_tx),
             };
             let (_tx, status_rx) = watch::channel(OnlineStatus::Connecting);
-            (Self { client, status_rx }, polls_rx)
+            (Self { client, status_rx }, steps_tx, polls_rx)
+        }
+
+        fn new(steps: Vec<PollStep>) -> Self {
+            let (connectivity, steps_tx, _polls_rx) = Self::channel();
+            for step in steps {
+                steps_tx.send(step).expect("receiver held by connectivity");
+            }
+            connectivity
         }
     }
 
@@ -372,10 +382,43 @@ mod test {
         }
     }
 
+    async fn wait_for_poll_entry(entered_polls_rx: &mut watch::Receiver<usize>, target_poll: usize) {
+        timeout(Duration::from_millis(500), async {
+            while *entered_polls_rx.borrow_and_update() < target_poll {
+                entered_polls_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("monitor must advance to expected poll");
+    }
+
+    async fn wait_for_utc_advance(prev: DateTime<Utc>) {
+        timeout(Duration::from_millis(250), async {
+            while Utc::now() <= prev {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("system UTC clock must advance");
+    }
+
+    async fn recv_state_changed(
+        event_rx: &mut broadcast::Receiver<Arc<BaseNodeEvent>>,
+        context: &'static str,
+    ) -> BaseNodeState {
+        let BaseNodeEvent::BaseNodeStateChanged(state) = timeout(Duration::from_millis(500), event_rx.recv())
+            .await
+            .expect(context)
+            .unwrap()
+            .as_ref()
+            .clone();
+        state
+    }
+
     #[tokio::test]
     async fn publishes_tip_when_request_latency_is_unavailable_and_when_hash_is_zero() {
         let zero_meta = ChainMetadata::new(0, FixedHash::zero(), 0, 0, 1.into(), 100).unwrap();
-        let (connectivity, mut polls_rx) = MockMonitorConnectivity::new(vec![
+        let connectivity = MockMonitorConnectivity::new(vec![
             PollStep {
                 tip: Ok(TipInfoResponse {
                     metadata: Some(zero_meta.clone()),
@@ -396,26 +439,19 @@ mod test {
             BaseNodeMonitor::new(state.clone(), connectivity, event_tx).with_poll_interval(Duration::from_millis(5));
         let handle = tokio::spawn(monitor.run(shutdown.to_signal()));
 
-        let BaseNodeEvent::BaseNodeStateChanged(first) = timeout(Duration::from_millis(250), event_rx.recv())
-            .await
-            .expect("first tip update must be published even with zero hash and None latency")
-            .unwrap()
-            .as_ref()
-            .clone();
+        let first = recv_state_changed(
+            &mut event_rx,
+            "first tip update must be published even with zero hash and None latency",
+        )
+        .await;
         assert_eq!(first.chain_metadata, Some(zero_meta));
         assert_eq!(first.is_synced, Some(false));
         assert_eq!(first.latency, None);
         assert!(first.updated.is_some());
 
-        let BaseNodeEvent::BaseNodeStateChanged(offline) = timeout(Duration::from_millis(250), event_rx.recv())
-            .await
-            .expect("outage after zero-hash tip must publish offline state")
-            .unwrap()
-            .as_ref()
-            .clone();
+        let offline = recv_state_changed(&mut event_rx, "outage after zero-hash tip must publish offline state").await;
         assert_eq!(offline, BaseNodeState::default());
 
-        let _ignore = polls_rx.borrow_and_update();
         shutdown.trigger();
         handle.await.unwrap();
     }
@@ -426,90 +462,203 @@ mod test {
         let meta_unpruned = ChainMetadata::new(10, tip_hash, 0, 0, 10.into(), 1_000).unwrap();
         let meta_pruned = ChainMetadata::new(10, tip_hash, 5, 0, 10.into(), 1_000).unwrap();
 
-        let (connectivity, mut polls_rx) = MockMonitorConnectivity::new(vec![
-            PollStep {
-                tip: Ok(TipInfoResponse {
-                    metadata: Some(meta_unpruned.clone()),
-                    is_synced: false,
-                }),
-                latency: Some(Duration::from_millis(50)),
-            },
-            PollStep {
-                tip: Ok(TipInfoResponse {
-                    metadata: Some(meta_unpruned.clone()),
-                    is_synced: true,
-                }),
-                latency: Some(Duration::from_millis(20)),
-            },
-            PollStep {
-                tip: Ok(TipInfoResponse {
-                    metadata: Some(meta_unpruned.clone()),
-                    is_synced: true,
-                }),
-                latency: Some(Duration::from_millis(7)),
-            },
-            PollStep {
-                tip: Ok(TipInfoResponse {
-                    metadata: Some(meta_pruned.clone()),
-                    is_synced: true,
-                }),
-                latency: Some(Duration::from_millis(9)),
-            },
-        ]);
+        let (connectivity, steps_tx, mut entered_polls_rx) = MockMonitorConnectivity::channel();
         let state = Arc::new(RwLock::new(BaseNodeState::default()));
         let (event_tx, mut event_rx) = broadcast::channel(16);
         let shutdown = Shutdown::new();
 
         let monitor =
-            BaseNodeMonitor::new(state.clone(), connectivity, event_tx).with_poll_interval(Duration::from_millis(10));
+            BaseNodeMonitor::new(state.clone(), connectivity, event_tx).with_poll_interval(Duration::from_millis(5));
         let handle = tokio::spawn(monitor.run(shutdown.to_signal()));
 
-        timeout(Duration::from_millis(500), async {
-            while *polls_rx.borrow_and_update() < 4 {
-                polls_rx.changed().await.unwrap();
-            }
-        })
-        .await
-        .expect("all 4 polls must execute");
-        // Let poll 4 finish applying state before shutting down.
-        let BaseNodeEvent::BaseNodeStateChanged(ev1) = timeout(Duration::from_millis(250), event_rx.recv())
-            .await
-            .expect("initial state event")
-            .unwrap()
-            .as_ref()
-            .clone();
-        let BaseNodeEvent::BaseNodeStateChanged(ev2) = timeout(Duration::from_millis(250), event_rx.recv())
-            .await
-            .expect("is_synced transition event at same tip hash")
-            .unwrap()
-            .as_ref()
-            .clone();
-        let BaseNodeEvent::BaseNodeStateChanged(ev3) = timeout(Duration::from_millis(250), event_rx.recv())
-            .await
-            .expect("pruned_height metadata transition event at same tip hash")
-            .unwrap()
-            .as_ref()
-            .clone();
+        // Poll 1: initial tip state.
+        steps_tx
+            .send(PollStep {
+                tip: Ok(TipInfoResponse {
+                    metadata: Some(meta_unpruned.clone()),
+                    is_synced: false,
+                }),
+                latency: Some(Duration::from_millis(50)),
+            })
+            .unwrap();
+        let ev1 = recv_state_changed(&mut event_rx, "initial state event").await;
+        assert_eq!(ev1.chain_metadata, Some(meta_unpruned.clone()));
+        assert_eq!(ev1.is_synced, Some(false));
+        assert_eq!(ev1.latency, Some(Duration::from_millis(50)));
+        let ev1_updated = ev1.updated.expect("initial state must record updated timestamp");
+
+        // Poll 2: `is_synced` flips at the same tip hash.
+        wait_for_utc_advance(ev1_updated).await;
+        steps_tx
+            .send(PollStep {
+                tip: Ok(TipInfoResponse {
+                    metadata: Some(meta_unpruned.clone()),
+                    is_synced: true,
+                }),
+                latency: Some(Duration::from_millis(20)),
+            })
+            .unwrap();
+        let ev2 = recv_state_changed(&mut event_rx, "is_synced transition event at same tip hash").await;
+        assert_eq!(ev2.chain_metadata, Some(meta_unpruned.clone()));
+        assert_eq!(ev2.is_synced, Some(true));
+        assert_eq!(ev2.latency, Some(Duration::from_millis(20)));
+        let ev2_updated = ev2.updated.expect("is_synced transition must record updated timestamp");
+        assert!(ev2_updated > ev1_updated);
+
+        // Poll 3: unchanged metadata and `is_synced`; pause at poll 4 entry before supplying poll 4 so poll 3's
+        // in-place refresh of `latency` and `updated` can be verified without being overwritten.
+        wait_for_utc_advance(ev2_updated).await;
+        steps_tx
+            .send(PollStep {
+                tip: Ok(TipInfoResponse {
+                    metadata: Some(meta_unpruned.clone()),
+                    is_synced: true,
+                }),
+                latency: Some(Duration::from_millis(7)),
+            })
+            .unwrap();
+        wait_for_poll_entry(&mut entered_polls_rx, 4).await;
+        assert!(
+            matches!(event_rx.try_recv(), Err(broadcast::error::TryRecvError::Empty)),
+            "unchanged poll must not emit a duplicate BaseNodeStateChanged event"
+        );
+        let poll3_state = state.read().await.clone();
+        assert_eq!(poll3_state.chain_metadata, Some(meta_unpruned));
+        assert_eq!(poll3_state.is_synced, Some(true));
+        assert_eq!(poll3_state.latency, Some(Duration::from_millis(7)));
+        let poll3_updated = poll3_state
+            .updated
+            .expect("unchanged poll must preserve updated timestamp");
+        assert!(poll3_updated > ev2_updated);
+
+        // Poll 4: `pruned_height` changes at the same tip hash.
+        wait_for_utc_advance(poll3_updated).await;
+        steps_tx
+            .send(PollStep {
+                tip: Ok(TipInfoResponse {
+                    metadata: Some(meta_pruned.clone()),
+                    is_synced: true,
+                }),
+                latency: Some(Duration::from_millis(9)),
+            })
+            .unwrap();
+        let ev3 = recv_state_changed(
+            &mut event_rx,
+            "pruned_height metadata transition event at same tip hash",
+        )
+        .await;
+        assert!(matches!(
+            event_rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert_eq!(ev3.chain_metadata, Some(meta_pruned));
+        assert_eq!(ev3.is_synced, Some(true));
+        assert_eq!(ev3.latency, Some(Duration::from_millis(9)));
+        assert!(ev3.updated.expect("metadata transition must record updated timestamp") > poll3_updated);
 
         shutdown.trigger();
         handle.await.unwrap();
 
-        assert_eq!(ev1.is_synced, Some(false));
-        assert_eq!(ev1.latency, Some(Duration::from_millis(50)));
-
-        assert_eq!(ev2.chain_metadata, Some(meta_unpruned));
-        assert_eq!(ev2.is_synced, Some(true));
-        assert_eq!(ev2.latency, Some(Duration::from_millis(20)));
-
-        assert_eq!(ev3.chain_metadata, Some(meta_pruned.clone()));
-        assert_eq!(ev3.is_synced, Some(true));
-        assert_eq!(ev3.latency, Some(Duration::from_millis(9)));
-
-        // Poll 3 (unchanged metadata and is_synced) must not emit a duplicate BaseNodeStateChanged event.
-        assert!(event_rx.try_recv().is_err());
         let final_state = state.read().await.clone();
-        assert_eq!(final_state.chain_metadata, Some(meta_pruned));
-        assert_eq!(final_state.is_synced, Some(true));
-        assert_eq!(final_state.latency, Some(Duration::from_millis(9)));
+        assert_eq!(final_state, ev3);
+    }
+
+    #[tokio::test]
+    async fn unchanged_polls_clear_stale_latency_to_none_and_republish_same_tip_after_outage() {
+        let tip_hash = FixedHash::from([0x77; FixedHash::byte_size()]);
+        let meta = ChainMetadata::new(42, tip_hash, 0, 0, 25.into(), 2_000).unwrap();
+
+        let (connectivity, steps_tx, mut entered_polls_rx) = MockMonitorConnectivity::channel();
+        let state = Arc::new(RwLock::new(BaseNodeState::default()));
+        let (event_tx, mut event_rx) = broadcast::channel(16);
+        let shutdown = Shutdown::new();
+
+        let monitor =
+            BaseNodeMonitor::new(state.clone(), connectivity, event_tx).with_poll_interval(Duration::from_millis(5));
+        let handle = tokio::spawn(monitor.run(shutdown.to_signal()));
+
+        // Poll 1: initial synced tip with measured latency.
+        steps_tx
+            .send(PollStep {
+                tip: Ok(TipInfoResponse {
+                    metadata: Some(meta.clone()),
+                    is_synced: true,
+                }),
+                latency: Some(Duration::from_millis(25)),
+            })
+            .unwrap();
+        let initial = recv_state_changed(&mut event_rx, "initial synced tip event").await;
+        let initial_updated = initial.updated.expect("initial state must record updated timestamp");
+        assert_eq!(initial.latency, Some(Duration::from_millis(25)));
+
+        // Poll 2: unchanged tip refreshes latency to `None` (clearing stale 25 ms) and advances `updated` in place.
+        wait_for_utc_advance(initial_updated).await;
+        steps_tx
+            .send(PollStep {
+                tip: Ok(TipInfoResponse {
+                    metadata: Some(meta.clone()),
+                    is_synced: true,
+                }),
+                latency: None,
+            })
+            .unwrap();
+        wait_for_poll_entry(&mut entered_polls_rx, 3).await;
+        assert!(matches!(
+            event_rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        let refreshed_none = state.read().await.clone();
+        assert_eq!(refreshed_none.chain_metadata, Some(meta.clone()));
+        assert_eq!(refreshed_none.is_synced, Some(true));
+        assert_eq!(refreshed_none.latency, None);
+        let refreshed_updated = refreshed_none.updated.expect("unchanged poll must update timestamp");
+        assert!(refreshed_updated > initial_updated);
+
+        // Poll 3 & Poll 4: missing-metadata outage resets state once; continued error does not emit duplicate event.
+        steps_tx
+            .send(PollStep {
+                tip: Ok(TipInfoResponse {
+                    metadata: None,
+                    is_synced: true,
+                }),
+                latency: None,
+            })
+            .unwrap();
+        let offline = recv_state_changed(&mut event_rx, "missing metadata must reset state").await;
+        assert_eq!(offline, BaseNodeState::default());
+
+        steps_tx
+            .send(PollStep {
+                tip: Err("still offline".to_string()),
+                latency: None,
+            })
+            .unwrap();
+        wait_for_poll_entry(&mut entered_polls_rx, 5).await;
+        assert!(matches!(
+            event_rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert_eq!(*state.read().await, BaseNodeState::default());
+
+        // Poll 5: recovery with the exact same `(meta, is_synced)` republishes fresh state.
+        wait_for_utc_advance(refreshed_updated).await;
+        steps_tx
+            .send(PollStep {
+                tip: Ok(TipInfoResponse {
+                    metadata: Some(meta.clone()),
+                    is_synced: true,
+                }),
+                latency: Some(Duration::from_millis(11)),
+            })
+            .unwrap();
+        let recovered = recv_state_changed(&mut event_rx, "recovery at unchanged tip must republish state").await;
+        assert_eq!(recovered.chain_metadata, Some(meta));
+        assert_eq!(recovered.is_synced, Some(true));
+        assert_eq!(recovered.latency, Some(Duration::from_millis(11)));
+        assert!(recovered.updated.expect("recovery must record updated timestamp") > refreshed_updated);
+
+        shutdown.trigger();
+        handle.await.unwrap();
+        assert_eq!(*state.read().await, recovered);
     }
 }
