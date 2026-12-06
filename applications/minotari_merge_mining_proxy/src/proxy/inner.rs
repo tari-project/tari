@@ -92,32 +92,106 @@ enum TemplateReservation {
     CallerReserved,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum MonerodServerState {
+    #[default]
+    Unassigned,
+    Qualifying(u64),
+    Assigned(String),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct MonerodServerSlot {
+    state: MonerodServerState,
+    next_probe_id: u64,
+}
+
+#[cfg(test)]
+impl MonerodServerSlot {
+    pub(crate) fn assigned_server(&self) -> Option<&str> {
+        match &self.state {
+            MonerodServerState::Assigned(server) => Some(server.as_str()),
+            MonerodServerState::Unassigned | MonerodServerState::Qualifying(_) => None,
+        }
+    }
+
+    pub(crate) fn is_unassigned(&self) -> bool {
+        matches!(self.state, MonerodServerState::Unassigned)
+    }
+
+    pub(crate) fn qualifying_probe_id(&self) -> Option<u64> {
+        match self.state {
+            MonerodServerState::Qualifying(probe_id) => Some(probe_id),
+            MonerodServerState::Unassigned | MonerodServerState::Assigned(_) => None,
+        }
+    }
+}
+
 struct QualifyingGuard<'a> {
     service: &'a InnerService,
+    probe_id: u64,
     armed: bool,
 }
 
 impl<'a> QualifyingGuard<'a> {
-    fn new(service: &'a InnerService) -> Self {
-        service.set_current_monerod_server_lock_busy();
-        Self { service, armed: true }
+    fn try_acquire(service: &'a InnerService) -> Option<Self> {
+        let probe_id = {
+            let mut slot = service
+                .current_monerod_server
+                .write()
+                .expect("Write lock should not fail");
+            if !matches!(slot.state, MonerodServerState::Unassigned) {
+                return None;
+            }
+            slot.next_probe_id = slot.next_probe_id.wrapping_add(1);
+            let probe_id = slot.next_probe_id;
+            slot.state = MonerodServerState::Qualifying(probe_id);
+            probe_id
+        };
+        trace!(
+            target: LOG_TARGET,
+            "Monerod status - Current: '{}#{}', Last assigned: {}",
+            BUSY_QUALIFYING,
+            probe_id,
+            mask_value(
+                "monerod_url",
+                &service
+                    .last_assigned_monerod_url
+                    .read()
+                    .expect("Read lock should not fail")
+                    .clone()
+                    .unwrap_or_default()
+            )
+        );
+        Some(Self {
+            service,
+            probe_id,
+            armed: true,
+        })
     }
 
-    fn disarm(&mut self) {
+    fn complete_with_server(&mut self, server: &str) {
         self.armed = false;
+        self.service.complete_monerod_qualification(self.probe_id, server);
+    }
+
+    fn fail(&mut self, last_assigned_server: Option<&str>) {
+        self.armed = false;
+        self.service
+            .finish_failed_monerod_qualification(self.probe_id, last_assigned_server);
     }
 }
 
 impl Drop for QualifyingGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let mut lock = self
+            let mut slot = self
                 .service
                 .current_monerod_server
                 .write()
                 .expect("Write lock should not fail");
-            if lock.as_deref() == Some(BUSY_QUALIFYING) {
-                *lock = None;
+            if slot.state == MonerodServerState::Qualifying(self.probe_id) {
+                slot.state = MonerodServerState::Unassigned;
             }
         }
     }
@@ -147,7 +221,7 @@ pub struct InnerService {
     pub(crate) base_node_client: BaseNodeGrpcClient,
     pub(crate) p2pool_client: Option<ShaP2PoolGrpcClient>,
     pub(crate) initial_sync_achieved: Arc<AtomicBool>,
-    pub(crate) current_monerod_server: Arc<RwLock<Option<String>>>,
+    pub(crate) current_monerod_server: Arc<RwLock<MonerodServerSlot>>,
     pub(crate) last_assigned_monerod_url: Arc<RwLock<Option<String>>>,
     pub(crate) randomx_factory: RandomXFactory,
     pub(crate) consensus_manager: BaseNodeConsensusManager,
@@ -320,7 +394,7 @@ impl InnerService {
             let mut base_node_client = self.base_node_client.clone();
             let p2pool_client = self.p2pool_client.clone();
             let start = Instant::now();
-            let achieved_target = if self.config.check_tari_difficulty_before_submit {
+            let achieved_difficulty = if self.config.check_tari_difficulty_before_submit {
                 trace!(target: LOG_TARGET, "Starting calculate achieved Tari difficultly");
                 let diff = monero_randomx_difficulty(
                     &tari_header,
@@ -334,10 +408,11 @@ impl InnerService {
                     diff,
                     block_data.template.tari_difficulty
                 );
-                diff.as_u64()
+                Some(diff.as_u64())
             } else {
-                block_data.template.tari_difficulty
+                None
             };
+            let achieved_target = achieved_difficulty.unwrap_or(block_data.template.tari_difficulty);
 
             let height = tari_header_mut.height;
             info!(
@@ -348,6 +423,8 @@ impl InnerService {
                 block_data.template.tari_difficulty
             );
             if achieved_target >= block_data.template.tari_difficulty {
+                let is_p2pool_submit = p2pool_client.is_some();
+                let network_difficulty = block_data.template.tari_miner_data.target_difficulty;
                 let resp = match p2pool_client {
                     Some(mut client) => {
                         info!(target: LOG_TARGET, "Submiting to p2pool");
@@ -380,7 +457,15 @@ impl InnerService {
                             height,
                             start.elapsed()
                         );
-                        self.block_templates.remove_final_block_template(&hash).await;
+                        // In P2Pool mode, sub-L1 shares (`achieved < network_difficulty`) do not solve the L1 block;
+                        // keep the template available (bounded by repository TTL cleanup) so other miners and later
+                        // shares—including a full L1 solution—are not dropped.
+                        let solved_l1_block = !is_p2pool_submit ||
+                            (network_difficulty > 0 &&
+                                achieved_difficulty.is_some_and(|achieved| achieved >= network_difficulty));
+                        if solved_l1_block {
+                            self.block_templates.remove_final_block_template(&hash).await;
+                        }
                     },
                     Err(err) => {
                         warn!(
@@ -691,67 +776,110 @@ impl InnerService {
     }
 
     fn clear_current_monerod_server_lock(&self, last_assigned_server: Option<&str>, server_with_error: Option<&str>) {
-        // Current
-        let mut lock = self.current_monerod_server.write().expect("Write lock should not fail");
-        if let Some(failed_server) = server_with_error &&
-            let Some(server) = lock.as_deref()
+        let mut slot = self.current_monerod_server.write().expect("Write lock should not fail");
+        match (&slot.state, server_with_error) {
+            // Never allow a late failure from a prior request to clobber an active qualification probe; only the
+            // owning `QualifyingGuard` may transition `Qualifying(probe_id)` out of the qualifying state.
+            (MonerodServerState::Qualifying(probe_id), failed_server) => {
+                trace!(
+                    target: LOG_TARGET,
+                    "Monerod qualification probe #{} is already in progress; ignoring error on '{}'",
+                    probe_id,
+                    failed_server.map_or_else(|| "<none>".to_string(), |s| mask_value("monerod_url", s))
+                );
+                return;
+            },
             // If the error was reported on a previously assigned server, we do not clear the lock. Comparing the full
             // server URL entry keeps multi-port endpoints on the same host and shared IP prefixes isolated.
-            && server != BUSY_QUALIFYING &&
-            server != failed_server
-        {
-            trace!(
-                target: LOG_TARGET, "A new monerod server has already been assigned. Current: '{}', server with \
-                error: '{}'",
-                mask_value("monerod_url", server),
-                mask_value("monerod_url", failed_server)
-            );
-            return;
+            (MonerodServerState::Assigned(server), Some(failed_server)) if server != failed_server => {
+                trace!(
+                    target: LOG_TARGET,
+                    "A new monerod server has already been assigned. Current: '{}', server with error: '{}'",
+                    mask_value("monerod_url", server),
+                    mask_value("monerod_url", failed_server)
+                );
+                return;
+            },
+            _ => {
+                slot.state = MonerodServerState::Unassigned;
+            },
         }
-        *lock = None;
-        drop(lock);
-        // Last assigned
         if let Some(server) = last_assigned_server {
-            let mut lock = self
+            let mut last_lock = self
                 .last_assigned_monerod_url
                 .write()
                 .expect("Write lock should not fail");
-            *lock = Some(server.to_string());
+            *last_lock = Some(server.to_string());
         }
+        let last_shown = self
+            .last_assigned_monerod_url
+            .read()
+            .expect("Read lock should not fail")
+            .clone()
+            .unwrap_or_default();
+        drop(slot);
         trace!(
-            target: LOG_TARGET, "Monerod status - Current: 'None', Last assigned: {}",
-            mask_value(
-                "monerod_url",
-                &self.last_assigned_monerod_url.read().expect("Read lock should not fail").clone().unwrap_or_default()
-            )
+            target: LOG_TARGET,
+            "Monerod status - Current: 'None', Last assigned: {}",
+            mask_value("monerod_url", &last_shown)
         );
     }
 
-    fn set_current_monerod_server_lock_busy(&self) {
-        let mut lock = self.current_monerod_server.write().expect("Write lock should not fail");
-        *lock = Some(BUSY_QUALIFYING.to_string());
-        trace!(
-            target: LOG_TARGET, "Monerod status - Current: '{}', Last assigned: {}",
-            BUSY_QUALIFYING,
-            mask_value(
-                "monerod_url",
-                &self.last_assigned_monerod_url.read().expect("Read lock should not fail").clone().unwrap_or_default()
-            )
-        );
-    }
-
-    fn update_monerod_server_locks(&self, server: &str) {
-        // Current
-        let mut lock = self.current_monerod_server.write().expect("Write lock should not fail");
-        *lock = Some(server.to_string());
-        drop(lock);
-        // Last assigned
-        let mut lock = self
+    fn complete_monerod_qualification(&self, probe_id: u64, server: &str) {
+        let mut slot = self.current_monerod_server.write().expect("Write lock should not fail");
+        if slot.state != MonerodServerState::Qualifying(probe_id) {
+            return;
+        }
+        slot.state = MonerodServerState::Assigned(server.to_string());
+        let mut last_lock = self
             .last_assigned_monerod_url
             .write()
             .expect("Write lock should not fail");
-        *lock = Some(server.to_string());
-        drop(lock);
+        *last_lock = Some(server.to_string());
+        drop(last_lock);
+        drop(slot);
+        let shown = mask_value("monerod_url", server);
+        trace!(target: LOG_TARGET, "Monerod status - Current: {}, Last assigned: {}", shown, shown);
+    }
+
+    fn finish_failed_monerod_qualification(&self, probe_id: u64, last_assigned_server: Option<&str>) {
+        let mut slot = self.current_monerod_server.write().expect("Write lock should not fail");
+        if slot.state != MonerodServerState::Qualifying(probe_id) {
+            return;
+        }
+        slot.state = MonerodServerState::Unassigned;
+        if let Some(server) = last_assigned_server {
+            let mut last_lock = self
+                .last_assigned_monerod_url
+                .write()
+                .expect("Write lock should not fail");
+            *last_lock = Some(server.to_string());
+        }
+        let last_shown = self
+            .last_assigned_monerod_url
+            .read()
+            .expect("Read lock should not fail")
+            .clone()
+            .unwrap_or_default();
+        drop(slot);
+        trace!(
+            target: LOG_TARGET,
+            "Monerod status - Current: 'None', Last assigned: {}",
+            mask_value("monerod_url", &last_shown)
+        );
+    }
+
+    #[cfg(test)]
+    fn update_monerod_server_locks(&self, server: &str) {
+        let mut slot = self.current_monerod_server.write().expect("Write lock should not fail");
+        slot.state = MonerodServerState::Assigned(server.to_string());
+        let mut last_lock = self
+            .last_assigned_monerod_url
+            .write()
+            .expect("Write lock should not fail");
+        *last_lock = Some(server.to_string());
+        drop(last_lock);
+        drop(slot);
         let shown = mask_value("monerod_url", server);
         trace!(target: LOG_TARGET, "Monerod status - Current: {}, Last assigned: {}", shown, shown);
     }
@@ -762,19 +890,18 @@ impl InnerService {
             return Ok(None);
         }
 
-        // Return the previously qualified monerod URL if it exists
+        // Return the previously qualified monerod URL if it exists, or atomically claim qualification ownership.
         let mut busy_qualifying = 0u64;
         let start_reading_lock_time = Instant::now();
-        loop {
-            let lock_contents = {
-                self.current_monerod_server
-                    .read()
-                    .expect("Read lock should not fail")
-                    .clone()
-            };
-            if let Some(server) = lock_contents {
-                // Give some time for the server to be qualified
-                if server == BUSY_QUALIFYING {
+        let mut qualifying_guard = loop {
+            let state = self
+                .current_monerod_server
+                .read()
+                .expect("Read lock should not fail")
+                .state
+                .clone();
+            match state {
+                MonerodServerState::Qualifying(_) => {
                     let time_lapsed = start_reading_lock_time.elapsed();
                     if time_lapsed > self.config.monerod_connection_timeout {
                         return Err(MmProxyError::ServersUnavailable(BUSY_QUALIFYING.to_string()));
@@ -782,30 +909,36 @@ impl InnerService {
                     trace!(
                         target: LOG_TARGET,
                         "Waiting for lock data ({} - {:.2?}), {}, {}",
-                        {busy_qualifying = busy_qualifying.saturating_add(1); busy_qualifying}, time_lapsed, BUSY_QUALIFYING, request_uri.path()
+                        {
+                            busy_qualifying = busy_qualifying.saturating_add(1);
+                            busy_qualifying
+                        },
+                        time_lapsed,
+                        BUSY_QUALIFYING,
+                        request_uri.path()
                     );
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    continue;
-                }
-                // Parse the URL if qualifying is done
-                match format!("{}{}", server, request_uri.path()).parse::<Url>() {
-                    Ok(url) => return Ok(Some((server, url))),
-                    Err(err) => {
-                        return if format!("{server}/getheight").parse::<Url>().is_ok() {
-                            Err(MmProxyError::InvalidMonerodRequest(request_uri.path().to_string()))
-                        } else {
-                            self.clear_current_monerod_server_lock(None, None);
-                            Err(err.into())
-                        };
-                    },
-                }
+                },
+                MonerodServerState::Assigned(server) => {
+                    match format!("{}{}", server, request_uri.path()).parse::<Url>() {
+                        Ok(url) => return Ok(Some((server, url))),
+                        Err(err) => {
+                            return if format!("{server}/getheight").parse::<Url>().is_ok() {
+                                Err(MmProxyError::InvalidMonerodRequest(request_uri.path().to_string()))
+                            } else {
+                                self.clear_current_monerod_server_lock(None, Some(server.as_str()));
+                                Err(err.into())
+                            };
+                        },
+                    }
+                },
+                MonerodServerState::Unassigned => {
+                    if let Some(guard) = QualifyingGuard::try_acquire(self) {
+                        break guard;
+                    }
+                },
             }
-            // If no server is qualified, proceed with qualifying
-            break;
-        }
-
-        // Set the "busy qualifying" state under an RAII guard so cancellation never wedges future requests
-        let mut qualifying_guard = QualifyingGuard::new(self);
+        };
 
         // Create an iterator to query the list, starting after the last used entry (or index 0 when unset)
         let last_used_url = self
@@ -823,8 +956,7 @@ impl InnerService {
             })
             .unwrap_or(0);
         let (left, right) = self.config.monerod_url.split_at_checked(pos).ok_or_else(|| {
-            qualifying_guard.disarm();
-            self.clear_current_monerod_server_lock(self.config.monerod_url.first().map(String::as_str), None);
+            qualifying_guard.fail(self.config.monerod_url.first().map(String::as_str));
             MmProxyError::ConversionError("last_used_url".to_string())
         })?;
         let left = left.to_vec();
@@ -837,8 +969,7 @@ impl InnerService {
             let url = match format!("{}{}", server, request_uri.path()).parse::<Url>() {
                 Ok(val) => val,
                 Err(e) => {
-                    qualifying_guard.disarm();
-                    self.clear_current_monerod_server_lock(Some(server), None);
+                    qualifying_guard.fail(Some(server));
                     return if format!("{server}/getheight").parse::<Url>().is_ok() {
                         Err(MmProxyError::InvalidMonerodRequest(request_uri.path().to_string()))
                     } else {
@@ -869,8 +1000,7 @@ impl InnerService {
                 //     "jsonrpc": "2.0"
                 // Only an actual HTTP response qualifies the server; transport/DNS/TLS errors fail over.
                 Ok(Ok(data)) => {
-                    qualifying_guard.disarm();
-                    self.update_monerod_server_locks(server);
+                    qualifying_guard.complete_with_server(server);
                     info!(
                         target: LOG_TARGET,
                         "Monerod server available (response in {:.2?}, {} bytes): {}",
@@ -899,9 +1029,8 @@ impl InnerService {
             }
         }
 
-        // Clear the "busy qualifying" state
-        qualifying_guard.disarm();
-        self.clear_current_monerod_server_lock(None, None);
+        // Clear the "busy qualifying" state only if this probe still owns it
+        qualifying_guard.fail(None);
         Err(MmProxyError::ServersUnavailable(
             self.config
                 .monerod_url
@@ -1232,7 +1361,7 @@ mod test {
             base_node_client: BaseNodeGrpcClient::from_channel(channel, &GrpcClientConfig::default()).unwrap(),
             p2pool_client: None,
             initial_sync_achieved: Arc::new(AtomicBool::new(true)),
-            current_monerod_server: Arc::new(RwLock::new(None)),
+            current_monerod_server: Arc::new(RwLock::new(MonerodServerSlot::default())),
             last_assigned_monerod_url: Arc::new(RwLock::new(None)),
             randomx_factory: RandomXFactory::new(1),
             consensus_manager,
@@ -1252,7 +1381,7 @@ mod test {
         assert!(matches!(err, MmProxyError::MonerodResponseTooLarge {
             limit: MAX_MONEROD_RESPONSE_BYTES
         }));
-        assert!(service.current_monerod_server.read().unwrap().is_none());
+        assert!(service.current_monerod_server.read().unwrap().is_unassigned());
         assert_eq!(
             service.last_assigned_monerod_url.read().unwrap().as_deref(),
             Some(format!("http://{addr}").as_str())
@@ -1396,7 +1525,7 @@ mod test {
                 base_node_client,
                 p2pool_client,
                 initial_sync_achieved: Arc::new(AtomicBool::new(true)),
-                current_monerod_server: Arc::new(RwLock::new(None)),
+                current_monerod_server: Arc::new(RwLock::new(MonerodServerSlot::default())),
                 last_assigned_monerod_url: Arc::new(RwLock::new(last_assigned)),
                 randomx_factory: RandomXFactory::new(1),
                 consensus_manager,
@@ -1437,6 +1566,7 @@ mod test {
         struct MockP2Pool {
             address: TariAddress,
             share_difficulty: u64,
+            submit_count: Arc<std::sync::atomic::AtomicUsize>,
         }
 
         #[tonic::async_trait]
@@ -1484,6 +1614,7 @@ mod test {
                 &self,
                 _request: TonicRequest<SubmitBlockRequest>,
             ) -> Result<TonicResponse<SubmitBlockResponse>, TonicStatus> {
+                self.submit_count.fetch_add(1, Ordering::SeqCst);
                 Ok(TonicResponse::new(SubmitBlockResponse {
                     block_hash: vec![0x33; 32],
                 }))
@@ -1504,12 +1635,20 @@ mod test {
             }
         }
 
-        async fn spawn_p2pool(share_difficulty: u64) -> (ShaP2PoolGrpcClient, tokio::task::JoinHandle<()>) {
+        async fn spawn_counting_p2pool(
+            share_difficulty: u64,
+        ) -> (
+            ShaP2PoolGrpcClient,
+            Arc<std::sync::atomic::AtomicUsize>,
+            tokio::task::JoinHandle<()>,
+        ) {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
+            let submit_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let mock = MockP2Pool {
                 address: TariAddress::default(),
                 share_difficulty,
+                submit_count: submit_count.clone(),
             };
             let handle = tokio::spawn(async move {
                 let _res = tonic::transport::Server::builder()
@@ -1528,6 +1667,11 @@ mod test {
                 channel,
                 ClientAuthenticationInterceptor::create(&GrpcAuthentication::None).unwrap(),
             );
+            (client, submit_count, handle)
+        }
+
+        async fn spawn_p2pool(share_difficulty: u64) -> (ShaP2PoolGrpcClient, tokio::task::JoinHandle<()>) {
+            let (client, _count, handle) = spawn_counting_p2pool(share_difficulty).await;
             (client, handle)
         }
 
@@ -1557,7 +1701,7 @@ mod test {
             let resp = svc_none.clone().handle(MonerodMethod::GetVersion, req).await.unwrap();
             assert_eq!(resp.status(), StatusCode::OK);
             assert_eq!(
-                svc_none.current_monerod_server.read().unwrap().as_deref(),
+                svc_none.current_monerod_server.read().unwrap().assigned_server(),
                 Some(format!("http://{live_addr}").as_str())
             );
 
@@ -1580,7 +1724,7 @@ mod test {
                 .unwrap();
             assert_eq!(resp2.status(), StatusCode::OK);
             assert_eq!(
-                svc_failover.current_monerod_server.read().unwrap().as_deref(),
+                svc_failover.current_monerod_server.read().unwrap().assigned_server(),
                 Some(live_url.as_str())
             );
 
@@ -1597,7 +1741,7 @@ mod test {
             cfg_ports.monerod_connection_timeout = Duration::from_millis(80);
             cfg_ports.monerod_url = StringList::from(vec![stall_url.clone(), live_url.clone()]);
             let svc_ports = make_service(cfg_ports, lazy_base_node_client(), None, None);
-            *svc_ports.current_monerod_server.write().unwrap() = Some(stall_url);
+            svc_ports.update_monerod_server_locks(&stall_url);
 
             let svc_bg = svc_ports.clone();
             let slow_req = tokio::spawn(async move {
@@ -1614,7 +1758,7 @@ mod test {
             svc_ports.update_monerod_server_locks(&live_url);
             assert!(slow_req.await.unwrap().is_err());
             assert_eq!(
-                svc_ports.current_monerod_server.read().unwrap().as_deref(),
+                svc_ports.current_monerod_server.read().unwrap().assigned_server(),
                 Some(live_url.as_str()),
                 "stale timeout from another port on the same host must not wipe the newly assigned server"
             );
@@ -1649,7 +1793,7 @@ mod test {
             .await;
             assert!(timed_out.is_err());
             assert!(
-                service.current_monerod_server.read().unwrap().is_none(),
+                service.current_monerod_server.read().unwrap().is_unassigned(),
                 "dropping an in-flight qualification probe must not leave BUSY_QUALIFYING locked"
             );
             stall_handle.abort();
@@ -2122,6 +2266,506 @@ mod test {
             assert_eq!(hdr_resp["result"]["_aux"]["chains"][0]["id"], json!(TARI_CHAIN_ID));
 
             monerod_handle.abort();
+            p2pool_handle.abort();
+            bn_handle.abort();
+        }
+
+        #[tokio::test]
+        async fn stale_monerod_errors_and_guards_preserve_active_qualification_and_selected_server() {
+            use std::sync::atomic::AtomicUsize;
+
+            let gated_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let gated_addr = gated_listener.local_addr().unwrap();
+            let gated_url = format!("http://{gated_addr}");
+            let probe_accepted = Arc::new(tokio::sync::Notify::new());
+            let release_probe = Arc::new(tokio::sync::Notify::new());
+            let probe_accepts = Arc::new(AtomicUsize::new(0));
+            let probe_accepted_srv = probe_accepted.clone();
+            let release_probe_srv = release_probe.clone();
+            let probe_accepts_srv = probe_accepts.clone();
+            let gated_handle = tokio::spawn(async move {
+                while let Ok((tcp, _)) = gated_listener.accept().await {
+                    probe_accepts_srv.fetch_add(1, Ordering::SeqCst);
+                    probe_accepted_srv.notify_waiters();
+                    release_probe_srv.notified().await;
+                    drop(tcp);
+                }
+            });
+
+            let (live_addr, live_handle) = spawn_json_monerod(|_method, _path, _body| {
+                Response::new(Full::new(Bytes::from_static(
+                    br#"{"jsonrpc":"2.0","id":0,"result":{"version":65550,"status":"OK"}}"#,
+                )))
+            })
+            .await;
+            let live_url = format!("http://{live_addr}");
+            let stale_url = "http://127.0.0.1:9".to_string();
+
+            let mut config = MergeMiningProxyConfig::default();
+            config.monerod_connection_timeout = Duration::from_secs(5);
+            config.monerod_url = StringList::from(vec![gated_url.clone(), live_url.clone()]);
+            let service = make_service(config, lazy_base_node_client(), None, Some(live_url.clone()));
+
+            let svc_probe = service.clone();
+            let probe_task = tokio::spawn(async move {
+                let req = Request::post("/json_rpc")
+                    .body(Bytes::from_static(
+                        br#"{"jsonrpc":"2.0","id":1,"method":"get_version"}"#,
+                    ))
+                    .unwrap();
+                svc_probe.handle(MonerodMethod::GetVersion, req).await
+            });
+
+            probe_accepted.notified().await;
+            assert_eq!(
+                service.current_monerod_server.read().unwrap().qualifying_probe_id(),
+                Some(1),
+                "probe #1 must hold Qualifying(1)"
+            );
+
+            // Late failures from an old request (whether on a prior server, the server being probed, or unattributed)
+            // must NOT clear Qualifying(1) or overwrite last_assigned_monerod_url.
+            let _err = service.handle_monerod_error_response(
+                Some(stale_url.as_str()),
+                MmProxyError::MonerodTimeout("stale timeout".to_string()),
+            );
+            let _err = service.handle_monerod_error_response(
+                Some(gated_url.as_str()),
+                MmProxyError::MonerodTimeout("stale same-url timeout".to_string()),
+            );
+            service.clear_current_monerod_server_lock(Some(stale_url.as_str()), None);
+            assert_eq!(
+                service.current_monerod_server.read().unwrap().qualifying_probe_id(),
+                Some(1),
+                "late errors must not clobber an active qualification probe"
+            );
+            assert_eq!(
+                service.last_assigned_monerod_url.read().unwrap().as_deref(),
+                Some(live_url.as_str()),
+                "ignored late errors must not overwrite last_assigned_monerod_url"
+            );
+
+            // A second concurrent request must wait on Qualifying(1) rather than starting an overlapping second probe.
+            let svc_waiter = service.clone();
+            let waiter_task = tokio::spawn(async move {
+                let req = Request::post("/json_rpc")
+                    .body(Bytes::from_static(
+                        br#"{"jsonrpc":"2.0","id":2,"method":"get_version"}"#,
+                    ))
+                    .unwrap();
+                svc_waiter.handle(MonerodMethod::GetVersion, req).await
+            });
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            assert_eq!(
+                probe_accepts.load(Ordering::SeqCst),
+                1,
+                "concurrent waiter must not launch an overlapping probe while Qualifying(1) is active"
+            );
+
+            // Release the gated connection so probe #1 fails over to live_url and both requests succeed.
+            release_probe.notify_waiters();
+            let resp1 = probe_task.await.unwrap().unwrap();
+            let resp2 = waiter_task.await.unwrap().unwrap();
+            assert_eq!(resp1.status(), StatusCode::OK);
+            assert_eq!(resp2.status(), StatusCode::OK);
+            assert_eq!(
+                service.current_monerod_server.read().unwrap().assigned_server(),
+                Some(live_url.as_str())
+            );
+
+            gated_handle.abort();
+            live_handle.abort();
+        }
+
+        #[tokio::test]
+        async fn qualifying_guard_probe_tokens_isolate_stale_fail_and_drop() {
+            let live_url = "http://127.0.0.1:18081".to_string();
+            let stale_url = "http://127.0.0.1:9".to_string();
+            let service = make_service(
+                MergeMiningProxyConfig::default(),
+                lazy_base_node_client(),
+                None,
+                Some(live_url.clone()),
+            );
+
+            let mut stale_guard = QualifyingGuard::try_acquire(&service).expect("must claim probe #1");
+            assert_eq!(stale_guard.probe_id, 1);
+            assert!(
+                QualifyingGuard::try_acquire(&service).is_none(),
+                "atomic try_acquire must reject concurrent probe claims"
+            );
+
+            // Advance state to Assigned(live_url); stale_guard.fail(...) and complete_with_server(...) must be no-ops.
+            service.update_monerod_server_locks(&live_url);
+            stale_guard.fail(Some(stale_url.as_str()));
+            assert_eq!(
+                service.current_monerod_server.read().unwrap().assigned_server(),
+                Some(live_url.as_str()),
+                "stale probe failure must not clobber a newly selected server"
+            );
+            assert_eq!(
+                service.last_assigned_monerod_url.read().unwrap().as_deref(),
+                Some(live_url.as_str())
+            );
+
+            // Advance to probe #2, then force-reset and acquire probe #3; dropping #2 must not clear #3.
+            service.clear_current_monerod_server_lock(None, Some(live_url.as_str()));
+            let guard2 = QualifyingGuard::try_acquire(&service).expect("must claim probe #2");
+            service.current_monerod_server.write().unwrap().state = MonerodServerState::Unassigned;
+            let mut guard3 = QualifyingGuard::try_acquire(&service).expect("must claim probe #3");
+            assert_eq!(guard3.probe_id, 3);
+            drop(guard2);
+            assert_eq!(
+                service.current_monerod_server.read().unwrap().qualifying_probe_id(),
+                Some(3),
+                "dropping stale guard #2 must not clear active probe #3"
+            );
+            service.update_monerod_server_locks(&live_url);
+            guard3.complete_with_server(&stale_url);
+            assert_eq!(
+                service.current_monerod_server.read().unwrap().assigned_server(),
+                Some(live_url.as_str()),
+                "stale probe completion must not overwrite an already-assigned server"
+            );
+        }
+
+        async fn spawn_submit_base_node() -> (
+            BaseNodeGrpcClient,
+            Arc<std::sync::atomic::AtomicUsize>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            use hyper::server::conn::http2;
+
+            #[derive(Clone)]
+            struct UnarySubmitService {
+                count: Arc<std::sync::atomic::AtomicUsize>,
+            }
+            impl tonic::server::UnaryService<GrpcBlock> for UnarySubmitService {
+                type Future = std::future::Ready<Result<TonicResponse<SubmitBlockResponse>, TonicStatus>>;
+                type Response = SubmitBlockResponse;
+
+                fn call(&mut self, _request: TonicRequest<GrpcBlock>) -> Self::Future {
+                    self.count.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Ok(TonicResponse::new(SubmitBlockResponse {
+                        block_hash: vec![0x88; 32],
+                    })))
+                }
+            }
+
+            let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let svc_count = count.clone();
+            let bn_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let bn_addr = bn_listener.local_addr().unwrap();
+            let bn_handle = tokio::spawn(async move {
+                while let Ok((tcp, _)) = bn_listener.accept().await {
+                    let unary = UnarySubmitService {
+                        count: svc_count.clone(),
+                    };
+                    tokio::spawn(async move {
+                        let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let unary = unary.clone();
+                            async move {
+                                let mut grpc = tonic::server::Grpc::new(tonic::codec::ProstCodec::default());
+                                Ok::<_, Infallible>(grpc.unary(unary, req).await)
+                            }
+                        });
+                        let _res = http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                            .serve_connection(TokioIo::new(tcp), svc)
+                            .await;
+                    });
+                }
+            });
+            let bn_endpoint = tonic::transport::Endpoint::from_shared(format!("http://{bn_addr}")).unwrap();
+            let bn_channel = loop {
+                if let Ok(ch) = bn_endpoint.connect().await {
+                    break ch;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            (
+                BaseNodeGrpcClient::from_channel(bn_channel, &GrpcClientConfig::default()).unwrap(),
+                count,
+                bn_handle,
+            )
+        }
+
+        #[tokio::test]
+        #[allow(clippy::too_many_lines)]
+        async fn p2pool_sub_l1_shares_keep_template_until_full_l1_solution() {
+            let (p2pool_client, p2pool_submits, p2pool_handle) = spawn_counting_p2pool(1).await;
+            let mut config = MergeMiningProxyConfig::default();
+            config.p2pool_enabled = true;
+            config.submit_to_origin = false;
+            config.monerod_url = StringList::default();
+            let service = make_service(config, lazy_base_node_client(), Some(p2pool_client.clone()), None);
+
+            let core_header = tari_node_components::blocks::BlockHeader::new(0);
+            let mm_hash = core_header.merge_mining_hash();
+            let seed = FixedByteArray::from_canonical_bytes(&[0x22; 32]).unwrap();
+            let aux_hashes =
+                tari_core::AuxChainHashes::try_from(vec![MoneroHash::from_slice(mm_hash.as_slice())]).unwrap();
+
+            // Deterministically evaluate fixed candidate nonces to obtain two sub-L1 shares and one higher-difficulty
+            // L1 block solution on the exact same template.
+            let mut candidates: Vec<(String, u64)> = Vec::new();
+            for nonce in 0u32..128 {
+                let (mut cand_block, _) = build_monero_block_with_nonce(vec![7, 7, 7, 7]);
+                cand_block.header.nonce = nonce;
+                monero_rx::insert_aux_chain_mr_and_info_into_block(&mut cand_block, mm_hash.as_slice(), 1, 0).unwrap();
+                let cand_hex = monero_rx::serialize_monero_block_to_hex(&cand_block).unwrap();
+                let monero_data = monero_rx::construct_monero_data(
+                    cand_block,
+                    seed.clone(),
+                    aux_hashes.clone(),
+                    mm_hash,
+                    CoinbasePrefixMode::for_height(&service.consensus_manager, 0),
+                )
+                .unwrap();
+                let mut hdr_proto = GrpcBlockHeader::from(core_header.clone());
+                replace_pow_data(&mut hdr_proto.pow.as_mut().unwrap().pow_data, &monero_data).unwrap();
+                let hdr_core: tari_node_components::blocks::BlockHeader = hdr_proto.try_into().unwrap();
+                let diff = monero_randomx_difficulty(
+                    &hdr_core,
+                    &service.randomx_factory,
+                    service.consensus_manager.get_genesis_block().hash(),
+                    &service.consensus_manager,
+                )
+                .unwrap()
+                .as_u64();
+                candidates.push((cand_hex, diff));
+
+                let max_d = candidates.iter().map(|(_, d)| *d).max().unwrap_or(0);
+                let low_cnt = candidates.iter().filter(|(_, d)| *d < max_d).count();
+                if max_d > 1 && low_cnt >= 2 {
+                    break;
+                }
+            }
+
+            let l1_network_difficulty = candidates.iter().map(|(_, d)| *d).max().unwrap();
+            assert!(l1_network_difficulty > 1);
+            let sub_l1_shares: Vec<String> = candidates
+                .iter()
+                .filter(|(_, d)| *d < l1_network_difficulty)
+                .take(2)
+                .map(|(h, _)| h.clone())
+                .collect();
+            assert_eq!(sub_l1_shares.len(), 2);
+            let share_difficulty = candidates
+                .iter()
+                .filter(|(_, d)| *d < l1_network_difficulty)
+                .map(|(_, d)| *d)
+                .min()
+                .unwrap();
+            let l1_solution_hex = candidates
+                .iter()
+                .find(|(_, d)| *d == l1_network_difficulty)
+                .map(|(h, _)| h.clone())
+                .unwrap();
+
+            let save_template = |repo: BlockTemplateRepository| {
+                let seed = seed.clone();
+                let core_header = core_header.clone();
+                let aux_hashes = aux_hashes.clone();
+                let tpl_hex = sub_l1_shares[0].clone();
+                async move {
+                    let tpl_data = crate::block_template_data::BlockTemplateDataBuilder::new()
+                        .monero_seed(seed)
+                        .tari_block(GrpcBlock {
+                            header: Some(GrpcBlockHeader::from(core_header)),
+                            body: Some(AggregateBody::default()),
+                        })
+                        .tari_miner_data(MinerData {
+                            target_difficulty: l1_network_difficulty,
+                            reward: 1_000,
+                            total_fees: 0,
+                            algo: Some(PowAlgo {
+                                pow_algo: PowAlgos::Randomxm.into(),
+                            }),
+                        })
+                        .monero_difficulty(1_000)
+                        .tari_difficulty(share_difficulty)
+                        .tari_merge_mining_hash(mm_hash)
+                        .aux_hashes(aux_hashes.clone())
+                        .build()
+                        .unwrap();
+                    repo.save_final_block_template_if_key_unique(
+                        crate::block_template_manager::FinalBlockTemplateData {
+                            template: tpl_data,
+                            target_difficulty: tari_transaction_components::tari_proof_of_work::Difficulty::from_u64(
+                                share_difficulty,
+                            )
+                            .unwrap(),
+                            blockhashing_blob: String::new(),
+                            blocktemplate_blob: tpl_hex,
+                            aux_chain_hashes: aux_hashes,
+                            aux_chain_mr: crate::block_template_manager::AuxChainMr::try_from(mm_hash.to_vec())
+                                .unwrap(),
+                        },
+                    )
+                    .await;
+                }
+            };
+
+            save_template(service.block_templates.clone()).await;
+
+            // 1. First sub-L1 P2Pool share is accepted AND keeps the template available for other miners.
+            let req_sub1 = Request::post("/json_rpc")
+                .body(Bytes::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": "p2pool-sub-1",
+                        "method": "submitblock",
+                        "params": [&sub_l1_shares[0]]
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let resp_sub1 = body_to_json(
+                service
+                    .clone()
+                    .handle(MonerodMethod::SubmitBlock, req_sub1)
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(resp_sub1["result"]["status"], json!("OK"));
+            assert_eq!(p2pool_submits.load(Ordering::SeqCst), 1);
+            assert!(
+                service.block_templates.get_final_template(&mm_hash).await.is_some(),
+                "sub-L1 P2Pool share must not delete the shared block template"
+            );
+
+            // 2. Second sub-L1 share on the same template still finds the template and is submitted to P2Pool.
+            let req_sub2 = Request::post("/json_rpc")
+                .body(Bytes::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": "p2pool-sub-2",
+                        "method": "submitblock",
+                        "params": [&sub_l1_shares[1]]
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let resp_sub2 = body_to_json(
+                service
+                    .clone()
+                    .handle(MonerodMethod::SubmitBlock, req_sub2)
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(resp_sub2["result"]["status"], json!("OK"));
+            assert_eq!(p2pool_submits.load(Ordering::SeqCst), 2);
+            assert!(service.block_templates.get_final_template(&mm_hash).await.is_some());
+
+            // 3. Full L1 block solution (`achieved >= network_difficulty`) on the same template is accepted AND evicts
+            //    the template immediately.
+            let req_l1 = Request::post("/json_rpc")
+                .body(Bytes::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": "p2pool-l1-win",
+                        "method": "submitblock",
+                        "params": [&l1_solution_hex]
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let resp_l1 = body_to_json(
+                service
+                    .clone()
+                    .handle(MonerodMethod::SubmitBlock, req_l1)
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(resp_l1["result"]["status"], json!("OK"));
+            assert_eq!(p2pool_submits.load(Ordering::SeqCst), 3);
+            assert!(
+                service.block_templates.get_final_template(&mm_hash).await.is_none(),
+                "full L1 block solution must evict the solved template immediately"
+            );
+
+            // 4. Solo / non-P2Pool mode still removes the template immediately on the first accepted block.
+            let (bn_client, bn_submits, bn_handle) = spawn_submit_base_node().await;
+            let mut solo_cfg = MergeMiningProxyConfig::default();
+            solo_cfg.p2pool_enabled = false;
+            solo_cfg.submit_to_origin = false;
+            solo_cfg.monerod_url = StringList::default();
+            let solo_service = make_service(solo_cfg, bn_client, None, None);
+            save_template(solo_service.block_templates.clone()).await;
+
+            let req_solo = Request::post("/json_rpc")
+                .body(Bytes::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": "solo-1",
+                        "method": "submitblock",
+                        "params": [&sub_l1_shares[0]]
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let resp_solo = body_to_json(
+                solo_service
+                    .clone()
+                    .handle(MonerodMethod::SubmitBlock, req_solo)
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(resp_solo["result"]["status"], json!("OK"));
+            assert_eq!(bn_submits.load(Ordering::SeqCst), 1);
+            assert!(
+                solo_service
+                    .block_templates
+                    .get_final_template(&mm_hash)
+                    .await
+                    .is_none(),
+                "non-P2Pool solo submission must remove the template immediately"
+            );
+
+            // 5. P2Pool mode with `check_tari_difficulty_before_submit = false` does not verify RandomX PoW locally and
+            //    therefore keeps the shared template available for subsequent shares.
+            let mut unchecked_cfg = MergeMiningProxyConfig::default();
+            unchecked_cfg.p2pool_enabled = true;
+            unchecked_cfg.submit_to_origin = false;
+            unchecked_cfg.check_tari_difficulty_before_submit = false;
+            unchecked_cfg.monerod_url = StringList::default();
+            let unchecked_service = make_service(unchecked_cfg, lazy_base_node_client(), Some(p2pool_client), None);
+            save_template(unchecked_service.block_templates.clone()).await;
+
+            let req_unchecked = Request::post("/json_rpc")
+                .body(Bytes::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": "p2pool-unchecked-1",
+                        "method": "submitblock",
+                        "params": [&sub_l1_shares[0]]
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let resp_unchecked = body_to_json(
+                unchecked_service
+                    .clone()
+                    .handle(MonerodMethod::SubmitBlock, req_unchecked)
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(resp_unchecked["result"]["status"], json!("OK"));
+            assert_eq!(p2pool_submits.load(Ordering::SeqCst), 4);
+            assert!(
+                unchecked_service
+                    .block_templates
+                    .get_final_template(&mm_hash)
+                    .await
+                    .is_some(),
+                "unchecked P2Pool submission must preserve the shared template"
+            );
+
             p2pool_handle.abort();
             bn_handle.abort();
         }
