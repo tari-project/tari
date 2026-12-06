@@ -235,22 +235,25 @@ where T: RpcPoolClient + From<RpcClient> + NamedProtocolService + Clone
         Ok((self.clients.last().unwrap(), self.clients.len()))
     }
 
+    #[cfg(test)]
+    pub(in crate::protocol::rpc) fn clients_ptr_and_capacity(&self) -> (*const RpcClientLease<T>, usize) {
+        (self.clients.as_ptr(), self.clients.capacity())
+    }
+
     fn prune(&mut self) {
-        let initial_len = self.clients.len();
+        let before_len = self.clients.len();
         let cap = self.clients.capacity();
-        self.clients = self.clients.drain(..).fold(Vec::with_capacity(cap), |mut vec, c| {
-            if c.is_connected() {
-                vec.push(c);
-            }
-            vec
-        });
+        self.clients.retain(|c| c.is_connected());
         debug_assert_eq!(self.clients.capacity(), cap);
-        debug!(
-            target: LOG_TARGET,
-            "Pruned {} client(s) (total connections: {})",
-            initial_len.saturating_sub(self.clients.len()),
-            self.clients.len()
-        )
+        let removed = before_len.saturating_sub(self.clients.len());
+        if removed > 0 {
+            debug!(
+                target: LOG_TARGET,
+                "Pruned {} client(s) (total connections: {})",
+                removed,
+                self.clients.len()
+            );
+        }
     }
 }
 

@@ -205,4 +205,29 @@ mod lazy_pool {
         assert!(lease4.is_connected());
         assert_eq!(mock_state.num_open_substreams(), 1);
     }
+
+    #[tokio::test]
+    async fn prune_retains_backing_buffer_in_place() {
+        let (conn, mock_state, _shutdown) = setup(2).await;
+        let mut pool = LazyPool::<GreetingClient>::new(conn, 2, Default::default());
+        let (initial_ptr, initial_cap) = pool.clients_ptr_and_capacity();
+        assert_eq!(initial_cap, 2);
+
+        let mut lease1 = pool.get_least_used_or_connect().await.unwrap();
+        let lease2 = pool.get_least_used_or_connect().await.unwrap();
+        assert_eq!(pool.clients_ptr_and_capacity(), (initial_ptr, 2));
+
+        // Repeated checkouts while all sessions remain connected must not reallocate `clients`
+        drop(lease2);
+        let lease3 = pool.get_least_used_or_connect().await.unwrap();
+        assert_eq!(pool.clients_ptr_and_capacity(), (initial_ptr, 2));
+
+        // Pruning a closed session also mutates `clients` in place without reallocating
+        lease1.close().await;
+        drop(lease1);
+        drop(lease3);
+        async_assert_eventually!(mock_state.num_open_substreams(), expect = 1);
+        let _lease4 = pool.get_least_used_or_connect().await.unwrap();
+        assert_eq!(pool.clients_ptr_and_capacity(), (initial_ptr, 2));
+    }
 }

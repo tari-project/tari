@@ -712,6 +712,22 @@ mod test {
             info.auth_methods.cookie_file.as_deref(),
             Some("/Users/alice/Library/Application Support/tor/control_auth_cookie")
         );
+
+        // PROTOCOLINFO with octal-escaped space (\040) and UTF-8 bytes in COOKIEFILE also decodes cleanly
+        mock_state
+            .set_canned_response([
+                "250-PROTOCOLINFO 1",
+                "250-AUTH METHODS=COOKIE,SAFECOOKIE \
+                 COOKIEFILE=\"/Users/alice/Library/Application\\040Support/caf\\303\\251/control_auth_cookie\"",
+                "250-VERSION Tor=\"0.4.8.12\"",
+                "250 OK",
+            ])
+            .await;
+        let info = tor.protocol_info().await.unwrap();
+        assert_eq!(
+            info.auth_methods.cookie_file.as_deref(),
+            Some("/Users/alice/Library/Application Support/café/control_auth_cookie")
+        );
     }
 
     #[tokio::test]
