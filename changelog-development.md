@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## [6.3.0-pre.8](https://github.com/tari-project/tari/compare/v6.3.0-pre.7...v6.3.0-pre.8) (2026-12-08)
+
+
+### Bug Fixes
+
+* **core:** align pruned peer sync eligibility between Listening and DecideNextSync ([#8374](https://github.com/tari-project/tari/issues/8374)) ([22cab28](https://github.com/tari-project/tari/commit/22cab28e2586ce2c9119bd81995e0af38ca0120a))
+* **core:** bound P2P wallet RPC reads to committed chain snapshots ([#8366](https://github.com/tari-project/tari/issues/8366)) ([4d41c65](https://github.com/tari-project/tari/commit/4d41c657bfe261d23080b4d4ceb6197b849611a8))
+* **liveness:** drop relayed or encrypted ping-pong messages and harden chain metadata sync ([#8355](https://github.com/tari-project/tari/issues/8355)) ([a8bce82](https://github.com/tari-project/tari/commit/a8bce82cd305c5880d1df86606052d6513df3f95))
+* **mempool:** exclude submitting peer from RPC propagation and reject kernel-less txs early ([#8376](https://github.com/tari-project/tari/issues/8376)) ([9519fdb](https://github.com/tari-project/tari/commit/9519fdbe1d0c0229b961bcce00f0f68164efbbc0)), closes [/github.com/tari-project/tari/pull/8376#discussion_r4694140297](https://github.com/tari-project//github.com/tari-project/tari/pull/8376/issues/discussion_r4694140297)
+* **merge-mining-proxy:** bound HTTP ingress, sanitize framing, and cap template cache ([#8372](https://github.com/tari-project/tari/issues/8372)) ([59c2252](https://github.com/tari-project/tari/commit/59c225298c530807a6f8f475e9d3d2b089d6b882))
+* **wallet:** verify the signed offline transaction before using it ([#8349](https://github.com/tari-project/tari/issues/8349)) ([ec378b3](https://github.com/tari-project/tari/commit/ec378b3d08369cce78ff1e853c1895a8f3885cef))
+
 ## [6.3.0-pre.7](https://github.com/tari-project/tari/compare/v6.3.0-pre.6...v6.3.0-pre.7) (2026-11-30)
 
 
