@@ -56,6 +56,26 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   `applications/minotari_console_wallet`.
 - **Recorded:** 2026-11-17.
 
+### A-WALLET-02: The wallet only credits outputs it can spend on its own
+
+- **Assumption:** The wallet counts an output as received funds only if it can spend it with its own keys alone. The
+  wallet's own outputs are recognised by opening their encrypted data with its private view key, but a holder of that
+  view key is not trusted to build outputs for it. Outputs opened with the private view key may have any script and
+  type, except that a Nop script is refused unless the output is a burn, and they get the covenant check; the scanners
+  still only store the script shapes they recognise. Outputs the user imports together with their keys are trusted as
+  described in A-GRPC-01.
+- **What that means:** Received outputs with a covenant, with a script that does not end in a key the wallet holds, or
+  of a type other than standard or coinbase, are not stored. Multisig deposits are stored for the multisig flows but are
+  not counted as spendable funds or recorded as received. Outputs stored by earlier versions are checked once against
+  the script, type, covenant and provenance rules; those that fail are marked invalid and their receive records
+  cancelled.
+- **Not covered:** Anyone other than the user being able to get an output counted in the balance, selected for
+  spending, or shown as received funds when the wallet cannot spend it alone, including through the scanners, recovery,
+  or an output put back to unspent by TXO validation.
+- **Where:** `base_layer/wallet` (`output_manager_service`, `utxo_scanner_service`, `transaction_service`),
+  `base_layer/wallet_ffi`, `applications/minotari_console_wallet`.
+- **Recorded:** 2026-12-01.
+
 ### A-SIGNER-01: Running the offline signer without a prompt is the operator's choice
 
 - **Assumption:** The offline signer can run interactively, where a person confirms each request, or

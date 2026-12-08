@@ -64,6 +64,7 @@ use tari_script::{
     ScriptContext,
     StackItem,
     TariScript,
+    htlc_script,
     push_pubkey_script,
     script,
 };
@@ -78,7 +79,11 @@ use tari_transaction_components::{
     fee::{Fee, addressed_output_memo, recipient_output_features_and_scripts_size},
     helpers::borsh::SerializedSize,
     key_manager::{RecoveryProvenance, SecretTransactionKeyManagerInterface, SerializedKeyString, TariKeyId},
-    multisig::{script::get_multi_sig_script_components, session::MultisigSession, types::GetMultisigUtxoDataOutput},
+    multisig::{
+        script::validate_multisig_spend_signature_count,
+        session::MultisigSession,
+        types::GetMultisigUtxoDataOutput,
+    },
     offline_signing::{
         models::{PaymentRecipient, SignedTransaction, SignedTransactionResult},
         offline_signer::{
@@ -133,6 +138,7 @@ use crate::{
         UtxoSelectionCriteria,
         UtxoSelectionFilter,
         error::{OutputManagerError, OutputManagerStorageError},
+        exclusive_spend::{SpendProvenance, exclusively_spendable, is_received_funds},
         handle::{OutputManagerEvent, OutputManagerHandle},
         service::UseOutput,
         storage::{OutputStatus, database::OutputBackendQuery, models::SpendingPriority},
@@ -634,18 +640,8 @@ where
 
                     let signatures = request.signatures;
 
-                    // Enforce correct signature count and ordering for the multisig script
-                    let (_ephemeral_pubkeys, threshold) =
-                        get_multi_sig_script_components(selected_utxo.wallet_output.script())
-                            .ok_or(TransactionError::BuilderError("no keys found".to_string()))?;
-
-                    if signatures.len() < threshold as usize {
-                        return Err(TransactionServiceError::Other(format!(
-                            "Insufficient signatures: need at least {}, got {}",
-                            threshold,
-                            signatures.len()
-                        )));
-                    }
+                    // Same rule as `MultisigSession::spend_multisig_utxo`: exactly `m` signatures.
+                    validate_multisig_spend_signature_count(selected_utxo.wallet_output.script(), signatures.len())?;
 
                     let mut input_stack = ExecutionStack::default();
                     for sig in signatures.clone() {
@@ -1386,6 +1382,7 @@ where
                 optional_tx_id,
                 lock_height,
                 provenance,
+                user_import,
             } => {
                 async {
                     let res = self
@@ -1400,6 +1397,7 @@ where
                             optional_tx_id,
                             lock_height,
                             provenance,
+                            user_import,
                         )
                         .await?;
                     Ok(TransactionServiceResponse::UtxoImported(res))
@@ -2266,13 +2264,12 @@ where
         let height = tip_height.saturating_add(BLOCKS_PER_DAY);
 
         // lets create the HTLC script
-        let script = script!(
-            HashSha256 PushHash(Box::new(hash)) Equal IfThen
-                PushPubKey(Box::new(destination.public_spend_key().clone()))
-            Else
-                CheckHeightVerify(height) PushPubKey(Box::new(self.resources.one_sided_tari_address.public_spend_key().clone()))
-            EndIf
-        )?;
+        let script = htlc_script(
+            hash,
+            destination.public_spend_key(),
+            height,
+            self.resources.one_sided_tari_address.public_spend_key(),
+        );
 
         // Prepare sender part of the transaction
         let covenant = Covenant::default();
@@ -4193,6 +4190,7 @@ where
     }
 
     /// Add a completed transaction to the Transaction Manager to record directly importing a spendable UTXO.
+    #[allow(clippy::too_many_lines)]
     pub async fn add_utxo_import_transaction_with_status(
         &mut self,
         value: MicroMinotari,
@@ -4205,7 +4203,8 @@ where
         optional_tx_id: Option<TxId>,
         lock_height: u64,
         provenance: RecoveryProvenance,
-    ) -> Result<TxId, TransactionServiceError> {
+        user_import: bool,
+    ) -> Result<Option<TxId>, TransactionServiceError> {
         // Faux transactions for scanned change outputs must correspond to the original transaction. Only a memo this
         // wallet wrote may describe the transaction.
         let self_authored_info = if provenance.memo_is_self_authored() {
@@ -4262,6 +4261,30 @@ where
                 &scanned_output.hash(),
             ),
         };
+        // An output the wallet keeps but that is not funds it received (a burn, a multisig deposit), or one it cannot
+        // spend alone, is never recorded as received. The wallet's own burns still keep their outbound record.
+        let spend_provenance = if user_import {
+            SpendProvenance::UserImport
+        } else {
+            provenance.into()
+        };
+        if direction == TransactionDirection::Inbound &&
+            (!is_received_funds(scanned_output.features.output_type, &scanned_output.script) ||
+                exclusively_spendable(
+                    scanned_output.features.output_type,
+                    &scanned_output.script,
+                    &scanned_output.covenant,
+                    spend_provenance,
+                )
+                .is_err())
+        {
+            debug!(
+                target: LOG_TARGET,
+                "Not recording output {} as received funds",
+                scanned_output.commitment.to_hex()
+            );
+            return Ok(None);
+        }
         // A coinbase is identified by the output itself, whichever scan found it
         let source_address_claimed = !provenance.memo_is_self_authored() &&
             source_address != TariAddress::default() &&
@@ -4305,7 +4328,7 @@ where
                 "Error sending event, usually because there are no subscribers: {e:?}"
             );
         });
-        Ok(tx_id)
+        Ok(Some(tx_id))
     }
 
     /// Submit a completed transaction to the Transaction Manager

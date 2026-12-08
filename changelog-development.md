@@ -2,6 +2,30 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## [6.3.0-pre.7](https://github.com/tari-project/tari/compare/v6.3.0-pre.6...v6.3.0-pre.7) (2026-11-30)
+
+
+### Features
+
+* **wallet:** support SOCKS proxy ([#8437](https://github.com/tari-project/tari/issues/8437)) ([57766e7](https://github.com/tari-project/tari/commit/57766e700cd1784d73e2e7dd25fcfeb6a850f150))
+
+
+### Bug Fixes
+
+* **console-wallet:** avoid mpsc::channel(0) panic when make_it_rain computes zero transactions ([#8408](https://github.com/tari-project/tari/issues/8408)) ([17fefea](https://github.com/tari-project/tari/commit/17fefeab8ee2fdc196cf764377bb8d1ca9c54e6e))
+* **grpc:** enforce exact range proof size and consensus body weight bounds at gRPC boundary ([#8413](https://github.com/tari-project/tari/issues/8413)) ([db55651](https://github.com/tari-project/tari/commit/db55651559d491bf3f1d9d59245b06090510a4a2))
+* **transaction_components:** require exactly m multisig signatures and strict script parsing ([#8331](https://github.com/tari-project/tari/issues/8331)) ([e1eb873](https://github.com/tari-project/tari/commit/e1eb873c6f50db1b82bc328606d07d8277c21622))
+* **wallet:** a one-off migration on first start marks previously stored outputs the wallet cannot spend on its own as invalid and cancels their transaction records
+* **wallet:** harden which scanned and imported outputs the wallet credits, and keep outputs it cannot spend on its own out of the balance and coin selection
+* **wallet:** keep unmined rejected transactions out of broadcast queue ([#8379](https://github.com/tari-project/tari/issues/8379)) ([5acb79f](https://github.com/tari-project/tari/commit/5acb79ffdd04952c320c5b92760c4ba9a595893d))
+
+
+### Notes
+
+* A one-off migration on first start may mark some previously imported or very old outputs as invalid.
+* Multisig deposits are no longer counted in the wallet balance or shown as received funds.
+* Do not downgrade a wallet after upgrading: outputs imported from this version on are stored with a new output source, and transactions cancelled by the migration carry a new cancellation reason (11), neither of which older versions can read.
+
 ## [6.3.0-pre.6](https://github.com/tari-project/tari/compare/v6.3.0-pre.5...v6.3.0-pre.6) (2026-11-26)
 
 

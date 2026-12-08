@@ -247,6 +247,8 @@ pub enum TransactionServiceRequest {
         optional_tx_id: Option<TxId>,
         lock_height: u64,
         provenance: RecoveryProvenance,
+        /// The user supplied the output together with its keys
+        user_import: bool,
     },
     SubmitTransactionToSelf(TxId, Transaction, MicroMinotari, MicroMinotari, MemoField),
     RestartBroadcastProtocols,
@@ -619,7 +621,8 @@ pub enum TransactionServiceResponse {
     CompletedTransactions(Vec<CompletedTransaction>),
     CompletedTransaction(Box<CompletedTransaction>),
     BaseNodePublicKeySet,
-    UtxoImported(TxId),
+    /// The id of the transaction recorded for the output, or `None` if it is not received funds and none was recorded
+    UtxoImported(Option<TxId>),
     TransactionSubmitted,
     ProtocolsRestarted,
     ReorgProcessed,
@@ -1561,7 +1564,8 @@ impl TransactionServiceHandle {
         optional_tx_id: Option<TxId>,
         lock_height: u64,
         provenance: RecoveryProvenance,
-    ) -> Result<TxId, TransactionServiceError> {
+        user_import: bool,
+    ) -> Result<Option<TxId>, TransactionServiceError> {
         match self
             .handle
             .call(TransactionServiceRequest::ImportUtxoWithStatus {
@@ -1575,6 +1579,7 @@ impl TransactionServiceHandle {
                 optional_tx_id,
                 lock_height,
                 provenance,
+                user_import,
             })
             .await
             .inspect_err(|e| warn!(target: LOG_TARGET, "TransactionServiceRequest::ImportUtxoWithStatus({e})"))??

@@ -18,7 +18,14 @@ use crate::output_manager_service::{
     input_selection::UtxoSelectionCriteria,
     service::Balance,
     storage::{
-        database::{DbKey, DbValue, OutputBackendQuery, OutputMaskVerificationRow, WriteOperation},
+        database::{
+            DbKey,
+            DbValue,
+            OutputBackendQuery,
+            OutputMaskVerificationRow,
+            OutputSpendCheckRow,
+            WriteOperation,
+        },
         models::DbWalletOutput,
         sqlite_db::{CoinBucket, ReceivedOutputInfoForBatch, SpentOutputInfoForBatch},
     },
@@ -243,6 +250,18 @@ pub trait OutputManagerBackend: Send + Sync + Clone {
         &self,
         tx_id: TxId,
     ) -> Result<Vec<OutputMaskVerificationRow>, OutputManagerStorageError>;
+    /// Fetch a batch of the columns needed to decide whether the wallet can spend an output alone, for every output
+    /// (any status). Keyset pagination as for `fetch_outputs_for_mask_verification`.
+    fn fetch_outputs_for_spend_check(
+        &self,
+        last_id: i32,
+        batch_size: i64,
+    ) -> Result<Vec<OutputSpendCheckRow>, OutputManagerStorageError>;
+    /// The spend check columns of every output (any status) received in `tx_id`.
+    fn fetch_outputs_for_spend_check_by_received_tx(
+        &self,
+        tx_id: TxId,
+    ) -> Result<Vec<OutputSpendCheckRow>, OutputManagerStorageError>;
     /// Set the status of the given outputs (by row id) to `Invalid` in a single transaction. Outputs that are already
     /// `Invalid` are left alone. Returns the number of outputs changed.
     fn mark_outputs_invalid(&self, output_ids: Vec<i32>) -> Result<usize, OutputManagerStorageError>;
