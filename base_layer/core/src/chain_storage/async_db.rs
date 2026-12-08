@@ -210,7 +210,12 @@ impl<B: BlockchainBackend + 'static> AsyncBlockchainDb<B> {
     );
 
     make_async_fn!(
-        fetch_txos_in_block_on_chain(height: u64, hash: HashOutput, end_height: u64, end_hash: HashOutput) -> Result<BlockTxos, NotServed>,
+        fetch_txos_in_block_on_chain(
+            height: u64,
+            hash: HashOutput,
+            end_height: u64,
+            end_hash: HashOutput,
+        ) -> Result<BlockTxos, NotServed>,
         "fetch_txos_in_block_on_chain"
     );
 
@@ -246,7 +251,12 @@ impl<B: BlockchainBackend + 'static> AsyncBlockchainDb<B> {
     );
 
     make_async_fn!(
-        fetch_kernels_in_block_on_chain(height: u64, hash: HashOutput, end_height: u64, end_hash: HashOutput) -> Result<Vec<TransactionKernel>, NotServed>,
+        fetch_kernels_in_block_on_chain(
+            height: u64,
+            hash: HashOutput,
+            end_height: u64,
+            end_hash: HashOutput,
+        ) -> Result<Vec<TransactionKernel>, NotServed>,
         "fetch_kernels_in_block_on_chain"
     );
 
@@ -281,8 +291,12 @@ impl<B: BlockchainBackend + 'static> AsyncBlockchainDb<B> {
             header_hash: HashOutput,
             first_height: u64,
             second_height: u64,
-        )
-            -> (Vec<TransactionOutput>, Option<BlockHeader>, Option<BlockHeader>, u64),
+        ) -> (
+            Vec<TransactionOutput>,
+            Option<BlockHeader>,
+            Option<BlockHeader>,
+            u64
+        ),
         "fetch_outputs_in_block_and_header_pair"
     );
 

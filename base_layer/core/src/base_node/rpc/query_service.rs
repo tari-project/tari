@@ -367,7 +367,9 @@ impl<B: BlockchainBackend + 'static> Service<B> {
                 // want to get in a loop where the block cannot fit into the page limit, so if the block is the same as
                 // the first one, we send it whole even though it exceeds the page. If not we remove it and let it be
                 // sent in the next request.
-                if utxos.first().ok_or(Error::General(anyhow::anyhow!("No utxos founds")))? // should never happen as we always add at least one block
+                if utxos
+                    .first()
+                    .ok_or(Error::General(anyhow::anyhow!("No utxos founds")))? // should never happen as we always add at least one block
                     .header_hash ==
                     current_header_hash.to_vec()
                 {
@@ -379,8 +381,10 @@ impl<B: BlockchainBackend + 'static> Service<B> {
                 }
                 next_header_to_request = current_header_hash.to_vec();
                 while !utxos.is_empty() &&
-                    utxos.last().ok_or(Error::General(anyhow::anyhow!("No utxos found")))? // should never happen as we always add at least one block
-                    .header_hash ==
+                    utxos
+                        .last()
+                        .ok_or(Error::General(anyhow::anyhow!("No utxos found")))? // should never happen as we always add at least one block
+                        .header_hash ==
                         current_header_hash.to_vec()
                 {
                     utxos.pop();

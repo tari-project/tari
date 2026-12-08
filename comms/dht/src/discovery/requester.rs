@@ -99,10 +99,7 @@ impl DhtDiscoveryRequester {
             ))
             .await?;
 
-        time::timeout(
-            self.discovery_timeout,
-            reply_rx
-        )
+        time::timeout(self.discovery_timeout, reply_rx)
             .await
             // Timeout?
             .map_err(|_| DhtDiscoveryError::DiscoveryTimeout)?

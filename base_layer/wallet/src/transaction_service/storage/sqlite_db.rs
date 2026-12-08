@@ -1085,7 +1085,8 @@ impl TransactionBackend for TransactionServiceSqliteDatabase {
         let acquire_lock = start.elapsed();
 
         let rows = completed_transactions::table
-            // Note: Check 'mined_in_block' as well as 'mined_height' is populated for faux transactions before it is confirmed
+            // Note: Check 'mined_in_block' as well as 'mined_height' is populated for faux transactions before it is
+            // confirmed
             .filter(completed_transactions::mined_in_block.is_not_null())
             .filter(completed_transactions::mined_height.is_not_null())
             .filter(completed_transactions::mined_height.gt(0))
@@ -3056,42 +3057,44 @@ impl UnconfirmedTransactionInfoSql {
     pub fn fetch_unconfirmed_transactions_info(
         conn: &mut SqliteConnection,
     ) -> Result<Vec<UnconfirmedTransactionInfoSql>, TransactionStorageError> {
-        let query_result = completed_transactions::table
-            .select((
-                completed_transactions::tx_id,
-                completed_transactions::status,
-                completed_transactions::transaction_signature_nonce,
-                completed_transactions::transaction_signature_key,
-                completed_transactions::payment_id,
-                completed_transactions::transaction_protocol,
-                completed_transactions::lock_height,
-                completed_transactions::mined_height,
-            ))
-            .filter(
-                completed_transactions::status
-                    // Filter out imported or scanned transactions
-                    .ne(LegacyTransactionStatus::Imported as i32)
-                    .and(completed_transactions::status.ne(LegacyTransactionStatus::OneSidedUnconfirmed as i32))
-                    .and(completed_transactions::status.ne(LegacyTransactionStatus::OneSidedConfirmed as i32))
-                    .and(completed_transactions::status.ne(LegacyTransactionStatus::OneSidedConfirmedLocked as i32))
-                    .and(completed_transactions::status.ne(LegacyTransactionStatus::CoinbaseUnconfirmed as i32))
-                    .and(completed_transactions::status.ne(LegacyTransactionStatus::CoinbaseConfirmed as i32))
-                    .and(completed_transactions::status.ne(LegacyTransactionStatus::CoinbaseConfirmedLocked as i32))
-                    .and(completed_transactions::status.ne(LegacyTransactionStatus::CoinbaseNotInBlockChain as i32))
-                    // Filter out any transaction without a kernel signature
-                    .and(completed_transactions::transaction_signature_nonce.ne(vec![0u8; 32]))
-                    .and(completed_transactions::transaction_signature_key.ne(vec![0u8; 32]))
-                    // Allow the remainder of the unconfirmed transactions
-                    .and(
-                        completed_transactions::mined_height
-                            .is_null()
-                            .or(completed_transactions::status.eq(LegacyTransactionStatus::MinedUnconfirmed as i32))
-                            .or(completed_transactions::status.eq(LegacyTransactionStatus::MinedConfirmedLocked as i32)),
-                    ),
-            )
-            .filter(completed_transactions::cancelled.is_null())
-            .order_by(completed_transactions::tx_id)
-            .load::<UnconfirmedTransactionInfoSql>(conn)?;
+        let query_result =
+            completed_transactions::table
+                .select((
+                    completed_transactions::tx_id,
+                    completed_transactions::status,
+                    completed_transactions::transaction_signature_nonce,
+                    completed_transactions::transaction_signature_key,
+                    completed_transactions::payment_id,
+                    completed_transactions::transaction_protocol,
+                    completed_transactions::lock_height,
+                    completed_transactions::mined_height,
+                ))
+                .filter(
+                    completed_transactions::status
+                        // Filter out imported or scanned transactions
+                        .ne(LegacyTransactionStatus::Imported as i32)
+                        .and(completed_transactions::status.ne(LegacyTransactionStatus::OneSidedUnconfirmed as i32))
+                        .and(completed_transactions::status.ne(LegacyTransactionStatus::OneSidedConfirmed as i32))
+                        .and(completed_transactions::status.ne(LegacyTransactionStatus::OneSidedConfirmedLocked as i32))
+                        .and(completed_transactions::status.ne(LegacyTransactionStatus::CoinbaseUnconfirmed as i32))
+                        .and(completed_transactions::status.ne(LegacyTransactionStatus::CoinbaseConfirmed as i32))
+                        .and(completed_transactions::status.ne(LegacyTransactionStatus::CoinbaseConfirmedLocked as i32))
+                        .and(completed_transactions::status.ne(LegacyTransactionStatus::CoinbaseNotInBlockChain as i32))
+                        // Filter out any transaction without a kernel signature
+                        .and(completed_transactions::transaction_signature_nonce.ne(vec![0u8; 32]))
+                        .and(completed_transactions::transaction_signature_key.ne(vec![0u8; 32]))
+                        // Allow the remainder of the unconfirmed transactions
+                        .and(
+                            completed_transactions::mined_height
+                                .is_null()
+                                .or(completed_transactions::status.eq(LegacyTransactionStatus::MinedUnconfirmed as i32))
+                                .or(completed_transactions::status
+                                    .eq(LegacyTransactionStatus::MinedConfirmedLocked as i32)),
+                        ),
+                )
+                .filter(completed_transactions::cancelled.is_null())
+                .order_by(completed_transactions::tx_id)
+                .load::<UnconfirmedTransactionInfoSql>(conn)?;
         Ok(query_result)
     }
 }
