@@ -1085,7 +1085,7 @@ mod test {
 
     use anyhow::anyhow;
     use tari_common_sqlite::sqlite_connection_pool::PooledDbConnection;
-    use tari_script::script;
+    use tari_script::TariScript;
     use tari_shutdown::ShutdownSignal;
     use tari_transaction_components::{
         MicroMinotari,
@@ -1416,7 +1416,7 @@ mod test {
         ) -> DbWalletOutput {
             let test_params = TestParams::new(&self.key_manager);
             let wallet_output = create_wallet_output_with_data(
-                script!(Nop).unwrap(),
+                TariScript::default(),
                 OutputFeatures::default(),
                 &test_params,
                 MicroMinotari::from(value),

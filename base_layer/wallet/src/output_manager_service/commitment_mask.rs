@@ -3,7 +3,8 @@
 
 //! The single commitment mask check shared by every path that decides whether a stored output may be (or stay)
 //! spendable: the one-off invalid mask migration, TXO revalidation of Invalid outputs, and manually applied
-//! validation state fixes. Keeping one implementation stops the paths from drifting apart.
+//! validation state fixes. Keeping one implementation stops the paths from drifting apart. [`blocks_revival`] also
+//! applies the exclusive spend check, so outputs the wallet cannot spend alone are never revived either.
 
 use std::fmt::{Display, Formatter};
 
@@ -12,7 +13,10 @@ use tari_common_types::types::CompressedCommitment;
 use tari_transaction_components::key_manager::{TariKeyId, TransactionKeyManagerInterface, error::KeyManagerError};
 use tari_utilities::hex::Hex;
 
-use crate::output_manager_service::storage::{OutputStatus, models::DbWalletOutput};
+use crate::output_manager_service::{
+    exclusive_spend::stored_output_exclusively_spendable,
+    storage::{OutputStatus, models::DbWalletOutput},
+};
 
 const LOG_TARGET: &str = "wallet::output_manager_service::commitment_mask";
 
@@ -112,15 +116,49 @@ pub fn mask_allows_revival<KM: TransactionKeyManagerInterface>(
 }
 
 /// `true` if moving `output` into a spendable or pending status (Unspent, UnspentMinedUnconfirmed,
-/// EncumberedToBeReceived) must be refused because its commitment mask does not verify. The check runs whatever the
-/// output's current status is: a Spent or SpentMinedUnconfirmed row can be moved back to unspent by a reorg, so it
-/// must not skip the check. Refusals are logged at warn with `context`.
+/// EncumberedToBeReceived) must be refused because its commitment mask does not verify or the wallet cannot spend it
+/// alone. The check runs whatever the output's current status is: a Spent or SpentMinedUnconfirmed row can be moved
+/// back to unspent by a reorg, so it must not skip the check. Refusals are logged at warn with `context`.
 pub fn blocks_revival<KM: TransactionKeyManagerInterface>(
     key_manager: &KM,
     output: &DbWalletOutput,
     context: &str,
 ) -> bool {
-    !mask_allows_revival(key_manager, output, context)
+    if !mask_allows_revival(key_manager, output, context) {
+        return true;
+    }
+    let wallet_output = &output.wallet_output;
+    match stored_output_exclusively_spendable(
+        key_manager,
+        output.source,
+        &output.commitment,
+        wallet_output.encrypted_data(),
+        wallet_output.features().output_type,
+        wallet_output.script(),
+        wallet_output.covenant(),
+    ) {
+        Ok(Ok(())) => false,
+        Ok(Err(reason)) => {
+            warn!(
+                target: LOG_TARGET,
+                "{context}: not moving output {} (status {}) to a spendable status: {reason}",
+                output.commitment.to_hex(),
+                output.status,
+            );
+            true
+        },
+        // Fail closed: nothing is written, and the next validation run checks again
+        Err(e) => {
+            warn!(
+                target: LOG_TARGET,
+                "{context}: not moving output {} (status {}) to a spendable status: the view key check failed ({})",
+                output.commitment.to_hex(),
+                output.status,
+                error_kind(&e),
+            );
+            true
+        },
+    }
 }
 
 /// Split `outputs` into those that may be moved to a spendable status and those that [`blocks_revival`].

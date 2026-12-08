@@ -89,14 +89,15 @@ use crate::{
 };
 
 const LOG_TARGET: &str = "wallet::transaction_service::database::wallet";
-/// A completed transaction cancelled with this reason stays cancelled: reorg handling, revalidation and mined updates
-/// leave it untouched. It was rejected because one of its outputs does not open to its encrypted value, which no
-/// chain event can change.
-const STICKY_CANCELLATION: i32 = TxCancellationReason::InvalidEncryptedValue as i32;
+/// The reasons for which [`TxCancellationReason::is_sticky`] holds, for use in queries.
+const STICKY_CANCELLATIONS: [i32; 2] = [
+    TxCancellationReason::InvalidEncryptedValue as i32,
+    TxCancellationReason::NotExclusivelySpendable as i32,
+];
 
-/// `true` for a completed transaction row that must not be un-cancelled (see [`STICKY_CANCELLATION`]).
+/// `true` for a completed transaction row that must not be un-cancelled (see [`STICKY_CANCELLATIONS`]).
 fn is_sticky_cancellation(cancelled: Option<i32>) -> bool {
-    cancelled == Some(STICKY_CANCELLATION)
+    cancelled.is_some_and(|c| STICKY_CANCELLATIONS.contains(&c))
 }
 
 // Helper functions for FixedHash <-> Vec<u8> conversion
@@ -1092,7 +1093,7 @@ impl TransactionBackend for TransactionServiceSqliteDatabase {
             .filter(
                 completed_transactions::cancelled
                     .is_null()
-                    .or(completed_transactions::cancelled.ne(STICKY_CANCELLATION)),
+                    .or(completed_transactions::cancelled.ne_all(STICKY_CANCELLATIONS)),
             )
             .order_by(completed_transactions::mined_height.desc())
             .limit(10)
@@ -1213,7 +1214,7 @@ impl TransactionBackend for TransactionServiceSqliteDatabase {
             .filter(
                 completed_transactions::cancelled
                     .is_null()
-                    .or(completed_transactions::cancelled.ne(STICKY_CANCELLATION)),
+                    .or(completed_transactions::cancelled.ne_all(STICKY_CANCELLATIONS)),
             )
             .set((
                 completed_transactions::cancelled.eq::<Option<i32>>(None),
@@ -1245,7 +1246,7 @@ impl TransactionBackend for TransactionServiceSqliteDatabase {
             .filter(
                 completed_transactions::cancelled
                     .is_null()
-                    .or(completed_transactions::cancelled.ne(STICKY_CANCELLATION)),
+                    .or(completed_transactions::cancelled.ne_all(STICKY_CANCELLATIONS)),
             )
             .set((
                 completed_transactions::cancelled.eq::<Option<i32>>(None),
@@ -1260,7 +1261,7 @@ impl TransactionBackend for TransactionServiceSqliteDatabase {
             .filter(
                 completed_transactions::cancelled
                     .is_null()
-                    .or(completed_transactions::cancelled.ne(STICKY_CANCELLATION)),
+                    .or(completed_transactions::cancelled.ne_all(STICKY_CANCELLATIONS)),
             )
             .set((
                 completed_transactions::cancelled.eq::<Option<i32>>(None),
@@ -2426,7 +2427,7 @@ impl CompletedTransactionSql {
             .first(conn)?;
         if is_sticky_cancellation(current) {
             return Err(TransactionStorageError::UnexpectedResult(format!(
-                "Transaction {tx_id} was rejected for an invalid encrypted value and cannot be changed"
+                "Transaction {tx_id} was rejected because of one of its outputs and cannot be changed"
             )));
         }
         diesel::update(completed_transactions::table.filter(completed_transactions::tx_id.eq(tx_id.as_u64() as i64)))
@@ -2515,18 +2516,33 @@ impl CompletedTransactionSql {
         conn: &mut SqliteConnection,
     ) -> Result<(), TransactionStorageError> {
         conn.transaction::<_, TransactionStorageError, _>(|conn| {
-            diesel::update(
-                completed_transactions::table
-                    .filter(completed_transactions::tx_id.eq(tx_id.as_u64() as i64))
-                    .filter(completed_transactions::cancelled.is_null()),
-            )
-            .set(UpdateCompletedTransactionSql {
+            let update = UpdateCompletedTransactionSql {
                 cancelled: Some(Some(reason as i32)),
                 status: Some(LegacyTransactionStatus::Rejected as i32),
                 rejection_reason: Some(details),
                 ..Default::default()
-            })
-            .execute(conn)
+            };
+            let by_id = completed_transactions::tx_id.eq(tx_id.as_u64() as i64);
+            if reason.is_sticky() {
+                // A sticky reason also replaces a cancellation that revalidation would undo
+                diesel::update(
+                    completed_transactions::table.filter(by_id).filter(
+                        completed_transactions::cancelled
+                            .is_null()
+                            .or(completed_transactions::cancelled.ne_all(STICKY_CANCELLATIONS)),
+                    ),
+                )
+                .set(update)
+                .execute(conn)
+            } else {
+                diesel::update(
+                    completed_transactions::table
+                        .filter(by_id)
+                        .filter(completed_transactions::cancelled.is_null()),
+                )
+                .set(update)
+                .execute(conn)
+            }
             .num_rows_affected_or_not_found(1)?;
             // A rejected transaction must not keep PayRefs that the real owner of the output could then never take
             PayrefSql::release_tx(tx_id, conn)?;
@@ -2600,7 +2616,7 @@ impl CompletedTransactionSql {
             if is_sticky_cancellation(existing_tx.cancelled) {
                 debug!(
                     target: LOG_TARGET,
-                    "update_mined_height: tx_id '{tx_id}' was rejected for an invalid encrypted value, left unchanged"
+                    "update_mined_height: tx_id '{tx_id}' was rejected because of one of its outputs, left unchanged"
                 );
                 return Ok(());
             }
@@ -2688,7 +2704,7 @@ impl CompletedTransactionSql {
             if is_sticky_cancellation(existing_tx.cancelled) {
                 debug!(
                     target: LOG_TARGET,
-                    "set_as_unmined: tx_id '{tx_id}' was rejected for an invalid encrypted value, left unchanged"
+                    "set_as_unmined: tx_id '{tx_id}' was rejected because of one of its outputs, left unchanged"
                 );
                 // The row stays as it is, but its PayRefs must go: a PayRef is only refreshed by its owner, so one
                 // kept here would block the transaction that really owns the output.
@@ -3977,6 +3993,18 @@ mod test {
     }
 
     #[test]
+    fn sticky_cancellations_match_is_sticky() {
+        for code in 0..=11u32 {
+            let reason = crate::transaction_service::storage::models::TxCancellationReason::try_from(code).unwrap();
+            assert_eq!(
+                super::STICKY_CANCELLATIONS.contains(&(code as i32)),
+                reason.is_sticky(),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
     fn rejecting_a_transaction_releases_its_payrefs() {
         let mut conn = migrated_connection();
         let (h, payref_a) = mine_a_then_b_sharing_an_output(&mut conn);
@@ -4009,7 +4037,7 @@ mod test {
         diesel::update(
             crate::schema::completed_transactions::table.filter(crate::schema::completed_transactions::tx_id.eq(1i64)),
         )
-        .set(crate::schema::completed_transactions::cancelled.eq(Some(super::STICKY_CANCELLATION)))
+        .set(crate::schema::completed_transactions::cancelled.eq(Some(super::STICKY_CANCELLATIONS[0])))
         .execute(&mut conn)
         .unwrap();
         assert!(PayrefSql::find_by_payref(&payref_a, &mut conn).unwrap().is_some());

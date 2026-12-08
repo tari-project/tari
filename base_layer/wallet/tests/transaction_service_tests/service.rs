@@ -107,15 +107,7 @@ use tari_core::base_node::{
 use tari_crypto::{commitment::HomomorphicCommitmentFactory, keys::SecretKey as SK};
 use tari_node_components::blocks::BlockHeader as NodeBlockHeader;
 use tari_p2p::Network;
-use tari_script::{
-    CompressedCheckSigSchnorrSignature,
-    ExecutionStack,
-    Opcode,
-    TariScript,
-    inputs,
-    push_pubkey_script,
-    script,
-};
+use tari_script::{CompressedCheckSigSchnorrSignature, ExecutionStack, Opcode, TariScript, inputs, push_pubkey_script};
 use tari_service_framework::{RegisterHandle, StackBuilder, reply_channel};
 use tari_shutdown::{Shutdown, ShutdownSignal};
 use tari_test_utils::random;
@@ -1217,8 +1209,10 @@ async fn imported_one_sided_output_uses_recovered_value_and_direction() {
                 None,
                 0,
                 recovered.provenance,
+                false,
             )
             .await
+            .unwrap()
             .unwrap();
 
         let tx = bob_ts.get_completed_transaction(tx_id).await.unwrap();
@@ -1231,6 +1225,122 @@ async fn imported_one_sided_output_uses_recovered_value_and_direction() {
         assert_eq!(tx.source_address, expected_source);
         assert_eq!(tx.source_address_claimed, expected_claimed);
         assert_eq!(tx.payment_id.payment_id_as_bytes(), b"ref".to_vec());
+    }
+}
+
+/// A burn, a multisig deposit or an output the wallet cannot spend alone is never recorded as received funds; a user
+/// import is, and the wallet's own burn keeps its outbound record.
+#[tokio::test]
+async fn only_funds_the_wallet_can_spend_alone_are_recorded_as_received() {
+    use tari_transaction_components::transaction_components::OutputType;
+
+    let network = Network::LocalNet;
+    let bob_node_identity = Arc::new(NodeIdentity::random(
+        &mut rand::rng(),
+        get_next_memory_address(),
+        PeerFeatures::COMMUNICATION_NODE,
+    ));
+    let shutdown = Shutdown::new();
+    let (mut bob_ts, _bob_oms, _bob_connectivity, bob_key_manager_handle, _bob_db) = setup_transaction_service(
+        bob_node_identity,
+        ConsensusManager::builder(network).build(),
+        CryptoFactories::default(),
+        make_wallet_database_memory_connection(),
+        shutdown.to_signal(),
+    )
+    .await;
+    let recipient_address = TariAddress::new_dual_address_with_default_features(
+        CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng())),
+        CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng())),
+        network,
+    )
+    .unwrap();
+    let output = |memo: MemoField| {
+        let (commitment_mask, script_key) = bob_key_manager_handle
+            .get_next_commitment_mask_and_script_key()
+            .unwrap();
+        output_with_memo(
+            &bob_key_manager_handle,
+            bob_key_manager_handle.get_random_key(None, None).unwrap(),
+            commitment_mask.key_id,
+            None,
+            push_pubkey_script(&script_key.pub_key),
+            MicroMinotari(7_000),
+            memo,
+        )
+        .to_transaction_output()
+        .unwrap()
+    };
+    let mut received_burn = output(MemoField::new_empty());
+    received_burn.features.output_type = OutputType::Burn;
+    let mut multisig_deposit = output(MemoField::new_empty());
+    multisig_deposit.script = TariScript::new(vec![
+        Opcode::CheckMultiSigVerify(
+            1,
+            1,
+            vec![recipient_address.public_spend_key().clone()],
+            Box::new([0u8; 32]),
+        ),
+        Opcode::PushPubKey(Box::default()),
+    ])
+    .unwrap();
+    let burn_memo = MemoField::new_transaction_info(
+        recipient_address.clone(),
+        7_000.into(),
+        25.into(),
+        false,
+        TxType::Burn,
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let mut own_burn = output(burn_memo.clone());
+    own_burn.features.output_type = OutputType::Burn;
+    let mut with_covenant = output(MemoField::new_empty());
+    with_covenant.covenant = tari_transaction_components::covenant!(identity()).unwrap();
+    let mut nop = output(MemoField::new_empty());
+    nop.script = TariScript::new(vec![Opcode::Nop]).unwrap();
+    let dh = RecoveryProvenance::DiffieHellman;
+    let inbound = Some(TransactionDirection::Inbound);
+
+    // (output, memo, provenance, user import, the direction of the record made, if any)
+    for (output, memo, provenance, user_import, recorded) in [
+        (received_burn, MemoField::new_empty(), dh, false, None),
+        (multisig_deposit, MemoField::new_empty(), dh, false, None),
+        (with_covenant, MemoField::new_empty(), dh, false, None),
+        (nop.clone(), MemoField::new_empty(), dh, false, None),
+        // A user import supplies its keys, so its Nop script is fine
+        (nop, MemoField::new_empty(), dh, true, inbound),
+        (
+            own_burn,
+            burn_memo,
+            RecoveryProvenance::OwnViewKey,
+            false,
+            Some(TransactionDirection::Outbound),
+        ),
+    ] {
+        let tx_id = bob_ts
+            .import_utxo_with_status(
+                MicroMinotari(7_000),
+                TariAddress::default(),
+                LegacyImportStatus::OneSidedUnconfirmed,
+                None,
+                None,
+                output,
+                memo,
+                None,
+                0,
+                provenance,
+                user_import,
+            )
+            .await
+            .unwrap();
+        // A refused record comes back as no transaction
+        let made = match tx_id {
+            Some(tx_id) => Some(bob_ts.get_completed_transaction(tx_id).await.unwrap().direction),
+            None => None,
+        };
+        assert_eq!(made, recorded);
     }
 }
 
@@ -1315,8 +1425,10 @@ async fn imported_change_output_keeps_transaction_info_details() {
             None,
             0,
             provenance,
+            false,
         )
         .await
+        .unwrap()
         .unwrap();
 
     let tx = bob_ts.get_completed_transaction(tx_id).await.unwrap();
@@ -1374,8 +1486,10 @@ async fn imported_change_output_keeps_transaction_info_details() {
             None,
             0,
             provenance,
+            false,
         )
         .await
+        .unwrap()
         .unwrap();
 
     let tx = bob_ts.get_completed_transaction(tx_id).await.unwrap();
@@ -1693,6 +1807,11 @@ async fn test_htlc_send_and_claim() {
 
 #[tokio::test]
 async fn test_htlc_send_and_refund() {
+    use minotari_wallet::output_manager_service::{
+        commitment_mask::blocks_revival,
+        exclusive_spend::stored_output_exclusively_spendable,
+    };
+
     let network = Network::LocalNet;
     let consensus_manager = ConsensusManager::builder(network).build();
     let factories = CryptoFactories::default();
@@ -1743,6 +1862,26 @@ async fn test_htlc_send_and_refund() {
     // The HTLC output is mined and unspent, and so spendable by the refund.
     let hash = output.hash();
     alice_db.mark_outputs_as_unspent(vec![(hash, true)]).unwrap();
+    // The stored HTLC is the wallet's own: it passes the stored-output check and may be revived
+    let stored = alice_oms
+        .get_outputs_by_commitments(vec![output.commitment.clone()])
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(matches!(
+        stored_output_exclusively_spendable(
+            &key_manager_handle,
+            stored.source,
+            &stored.commitment,
+            stored.wallet_output.encrypted_data(),
+            stored.wallet_output.features().output_type,
+            stored.wallet_output.script(),
+            stored.wallet_output.covenant(),
+        ),
+        Ok(Ok(()))
+    ));
+    assert!(!blocks_revival(&key_manager_handle, &stored, "test"));
     let balance_before = alice_oms.get_balance().await.unwrap();
     assert_eq!(balance_before.available_balance, value);
 
@@ -2661,8 +2800,10 @@ async fn test_update_faux_tx_on_oms_validation() {
             None,
             0,
             RecoveryProvenance::DiffieHellman,
+            false,
         )
         .await
+        .unwrap()
         .unwrap();
     let tx_id_2 = alice_ts_interface
         .transaction_service_handle
@@ -2677,8 +2818,10 @@ async fn test_update_faux_tx_on_oms_validation() {
             None,
             0,
             RecoveryProvenance::DiffieHellman,
+            false,
         )
         .await
+        .unwrap()
         .unwrap();
     let tx_id_3 = alice_ts_interface
         .transaction_service_handle
@@ -2693,8 +2836,10 @@ async fn test_update_faux_tx_on_oms_validation() {
             None,
             0,
             RecoveryProvenance::DiffieHellman,
+            false,
         )
         .await
+        .unwrap()
         .unwrap();
 
     for (tx_id, uo, height) in [(tx_id_1, uo_1, 10), (tx_id_2, uo_2, 10), (tx_id_3, uo_3, 5)] {
@@ -2853,8 +2998,10 @@ async fn test_update_coinbase_tx_on_oms_validation() {
             None,
             0,
             RecoveryProvenance::DiffieHellman,
+            false,
         )
         .await
+        .unwrap()
         .unwrap();
     let tx_id_2 = alice_ts_interface
         .transaction_service_handle
@@ -2869,8 +3016,10 @@ async fn test_update_coinbase_tx_on_oms_validation() {
             None,
             0,
             RecoveryProvenance::DiffieHellman,
+            false,
         )
         .await
+        .unwrap()
         .unwrap();
     let tx_id_3 = alice_ts_interface
         .transaction_service_handle
@@ -2885,8 +3034,10 @@ async fn test_update_coinbase_tx_on_oms_validation() {
             None,
             0,
             RecoveryProvenance::DiffieHellman,
+            false,
         )
         .await
+        .unwrap()
         .unwrap();
 
     for (tx_id, uo) in [(tx_id_1, uo_1), (tx_id_2, uo_2), (tx_id_3, uo_3)] {
@@ -5193,7 +5344,7 @@ async fn utxo_scanner_imports_an_owned_output_found_only_in_a_later_chunk_of_a_b
         value,
         commitment_mask_key.key_id,
         OutputFeatures::default(),
-        script!(Nop).unwrap(),
+        push_pubkey_script(&public_script_key),
         inputs!(public_script_key),
         script_key_id,
         CompressedPublicKey::default(),

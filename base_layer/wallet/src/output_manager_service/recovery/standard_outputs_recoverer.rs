@@ -35,6 +35,7 @@ use tari_utilities::{ByteArray, hex::Hex};
 
 use crate::output_manager_service::{
     error::{OutputManagerError, OutputManagerStorageError},
+    exclusive_spend::exclusively_spendable,
     handle::RecoveredOutput,
     storage::{
         OutputSource,
@@ -89,6 +90,19 @@ where
                     Some(recovered) => recovered,
                     None => continue,
                 };
+            if let Err(reason) = exclusively_spendable(
+                output.features.output_type,
+                &output.script,
+                &output.covenant,
+                provenance.into(),
+            ) {
+                warn!(
+                    target: LOG_TARGET,
+                    "Skipping recovered output {}: {reason}",
+                    output.commitment.to_hex()
+                );
+                continue;
+            }
             let (input_data, script_key) =
                 match self.find_script_key(&output.script, &commitment_mask, known_script_index, &known_scripts)? {
                     Some((input_data, script_key)) => (input_data, script_key),
