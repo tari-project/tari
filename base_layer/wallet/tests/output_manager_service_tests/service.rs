@@ -34,6 +34,7 @@ use minotari_wallet::{
         UtxoSelectionCriteria,
         config::OutputManagerServiceConfig,
         error::{OutputManagerError, OutputManagerStorageError},
+        exclusive_spend_migration::EXCLUSIVE_SPEND_MIGRATION_KEY,
         handle::{OutputManagerEvent, OutputManagerHandle},
         invalid_mask_migration::{INVALID_MASK_MIGRATION_KEY, MigrationFlagStore},
         service::OutputManagerService,
@@ -61,23 +62,25 @@ use tari_common_types::{
     types::{ComAndPubSignature, CompressedCommitment, CompressedPublicKey, FixedHash, HashOutput, PrivateKey},
 };
 use tari_crypto::keys::SecretKey as SecretKeyTrait;
-use tari_script::{ExecutionStack, TariScript, inputs, push_pubkey_script, script};
+use tari_script::{ExecutionStack, Opcode, TariScript, inputs, push_pubkey_script, script};
 use tari_service_framework::reply_channel;
 use tari_shutdown::Shutdown;
 use tari_transaction_components::{
     TransactionBuilder,
     TransactionBuilderError,
+    covenant,
     crypto_factories::CryptoFactories,
     fee::{Fee, addressed_output_memo, recipient_output_features_and_scripts_size},
     helpers::borsh::SerializedSize,
     key_manager::{TariKeyId, TransactionKeyManagerInterface},
     rpc::models::MinedUtxoInfo,
     tari_amount::{MicroMinotari, T, uT},
-    test_helpers::{TestParams, create_consensus_manager, create_wallet_output_with_data},
+    test_helpers::{UtxoTestParams, create_consensus_manager, input_with_a_script_key_not_derived_from_the_spend_key},
     transaction_builder::PendingOutput,
     transaction_components::{
         MemoField,
         OutputFeatures,
+        OutputType,
         RangeProofType,
         Transaction,
         TransactionOutput,
@@ -103,7 +106,7 @@ use tokio::{
 use crate::support::{
     base_node_http_service_mock::{HttpBaseNodeMock, MockHttpClientFactory},
     data::get_temp_sqlite_database_connection,
-    utils::{make_input, make_input_with_features},
+    utils::{OutputShape, add_shaped_output, make_input, make_input_with_features},
 };
 
 fn default_features_and_scripts_size_byte_size() -> std::io::Result<usize> {
@@ -1019,28 +1022,24 @@ async fn send_no_change() {
             .expect("Failed to get default features and scripts size byte size"),
     );
     let value1 = 5000;
-    let uo_1 = create_wallet_output_with_data(
-        script!(Nop).unwrap(),
-        OutputFeatures::default(),
-        &TestParams::new(&oms.key_manager_handle),
+    let uo_1 = make_input_with_features(
+        &mut rand::rng(),
         MicroMinotari::from(value1),
+        OutputFeatures::default(),
         oms.key_manager_handle.key_manager(),
-    )
-    .unwrap();
+    );
     oms.output_manager_handle.add_output(uo_1.clone(), None).await.unwrap();
 
     backend
         .mark_outputs_as_unspent(vec![(uo_1.output_hash(), true)])
         .unwrap();
     let value2 = 8000;
-    let uo_2 = create_wallet_output_with_data(
-        script!(Nop).unwrap(),
-        OutputFeatures::default(),
-        &TestParams::new(&oms.key_manager_handle),
+    let uo_2 = make_input_with_features(
+        &mut rand::rng(),
         MicroMinotari::from(value2),
-        &oms.key_manager_handle,
-    )
-    .unwrap();
+        OutputFeatures::default(),
+        oms.key_manager_handle.key_manager(),
+    );
     oms.output_manager_handle.add_output(uo_2.clone(), None).await.unwrap();
     backend
         .mark_outputs_as_unspent(vec![(uo_2.output_hash(), true)])
@@ -1081,27 +1080,23 @@ async fn send_not_enough_for_change() {
     let constants = create_consensus_constants(0);
     let fee_without_change = Fee::new(*constants.transaction_weight_params()).calculate(fee_per_gram, 1, 2, 1, 0);
     let value1 = MicroMinotari(500);
-    let uo_1 = create_wallet_output_with_data(
-        script!(Nop).unwrap(),
-        OutputFeatures::default(),
-        &TestParams::new(&oms.key_manager_handle),
+    let uo_1 = make_input_with_features(
+        &mut rand::rng(),
         value1,
-        &oms.key_manager_handle,
-    )
-    .unwrap();
+        OutputFeatures::default(),
+        oms.key_manager_handle.key_manager(),
+    );
     oms.output_manager_handle.add_output(uo_1.clone(), None).await.unwrap();
     backend
         .mark_outputs_as_unspent(vec![(uo_1.output_hash(), true)])
         .unwrap();
     let value2 = MicroMinotari(800);
-    let uo_2 = create_wallet_output_with_data(
-        script!(Nop).unwrap(),
-        OutputFeatures::default(),
-        &TestParams::new(&oms.key_manager_handle),
+    let uo_2 = make_input_with_features(
+        &mut rand::rng(),
         value2,
+        OutputFeatures::default(),
         oms.key_manager_handle.key_manager(),
-    )
-    .unwrap();
+    );
     oms.output_manager_handle.add_output(uo_2.clone(), None).await.unwrap();
     backend
         .mark_outputs_as_unspent(vec![(uo_2.output_hash(), true)])
@@ -1170,14 +1165,12 @@ async fn test_memo_field_affects_utxo_selection() {
     let backend2 = OutputManagerSqliteDatabase::new(connection2.clone());
     let mut oms2 = setup_output_manager_service(backend2.clone(), true).await;
 
-    let uo = create_wallet_output_with_data(
-        script!(Nop).unwrap(),
-        OutputFeatures::default(),
-        &TestParams::new(&oms2.key_manager_handle),
+    let uo = make_input_with_features(
+        &mut rand::rng(),
         tight_value,
-        &oms2.key_manager_handle,
-    )
-    .unwrap();
+        OutputFeatures::default(),
+        oms2.key_manager_handle.key_manager(),
+    );
     oms2.output_manager_handle.add_output(uo.clone(), None).await.unwrap();
     backend2
         .mark_outputs_as_unspent(vec![(uo.output_hash(), true)])
@@ -1204,14 +1197,12 @@ async fn test_memo_field_affects_utxo_selection() {
     let backend3 = OutputManagerSqliteDatabase::new(connection3.clone());
     let mut oms3 = setup_output_manager_service(backend3.clone(), true).await;
 
-    let uo2 = create_wallet_output_with_data(
-        script!(Nop).unwrap(),
-        OutputFeatures::default(),
-        &TestParams::new(&oms3.key_manager_handle),
+    let uo2 = make_input_with_features(
+        &mut rand::rng(),
         tight_value,
-        &oms3.key_manager_handle,
-    )
-    .unwrap();
+        OutputFeatures::default(),
+        oms3.key_manager_handle.key_manager(),
+    );
     oms3.output_manager_handle.add_output(uo2.clone(), None).await.unwrap();
     backend3
         .mark_outputs_as_unspent(vec![(uo2.output_hash(), true)])
@@ -2579,7 +2570,7 @@ async fn scan_for_recovery_test() {
             MicroMinotari::from(amount),
             commitment_mask_key.key_id,
             features,
-            script!(Nop).unwrap(),
+            push_pubkey_script(&public_script_key),
             inputs!(public_script_key),
             script_key_id,
             CompressedPublicKey::default(),
@@ -2676,7 +2667,7 @@ async fn scanning_skips_outputs_with_an_invalid_sender_offset_key() {
         MicroMinotari::from(1000),
         commitment_mask_key.key_id,
         OutputFeatures::default(),
-        script!(Nop).unwrap(),
+        push_pubkey_script(&public_script_key),
         inputs!(public_script_key),
         script_key_id,
         CompressedPublicKey::default(),
@@ -2845,13 +2836,10 @@ fn production_estimate(
     Fee::new(*constants.transaction_weight_params()).calculate(fee_per_gram, 1, 1, 1, size)
 }
 
+/// The spend hands its only sender offset key back and has no change, so the input's script key must not be derived
+/// from the spend key.
 async fn spendable_input(key_manager: &MemoryKeyManager, value: MicroMinotari) -> WalletOutput {
-    make_input(
-        &mut rand::rng(),
-        value,
-        &OutputFeatures::default(),
-        key_manager.key_manager(),
-    )
+    input_with_a_script_key_not_derived_from_the_spend_key(UtxoTestParams::with_value(value), key_manager.key_manager())
 }
 
 /// Drives the production fee estimate for a whole-input spend against a real `TransactionBuilder`:
@@ -4140,6 +4128,78 @@ async fn test_reinstate_cancelled_inbound_refuses_bad_mask_outputs() {
     assert_eq!(stored_status(&connection, &tampered), OutputStatus::CancelledInbound);
 }
 
+/// A coin join needs an explicit list of outputs: an empty one would select every unspent output.
+#[tokio::test]
+async fn coin_join_refuses_an_empty_commitment_list() {
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let backend = OutputManagerSqliteDatabase::new(connection);
+    let mut oms = setup_output_manager_service(backend.clone(), true).await;
+    spendable_test_input(&mut oms, &backend, MicroMinotari::from(5_000)).await;
+    let result = oms
+        .output_manager_handle
+        .create_coin_join(vec![], MicroMinotari::from(1), MemoField::new_empty())
+        .await;
+    assert!(
+        matches!(result, Err(OutputManagerError::NoCommitmentsProvided)),
+        "got {result:?}"
+    );
+}
+
+/// Scraping the wallet only spends outputs the wallet can spend alone: a stored burn, an output with a covenant and a
+/// multisig deposit are left where they are.
+#[tokio::test]
+async fn scrape_wallet_skips_outputs_it_cannot_spend_alone() {
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let backend = OutputManagerSqliteDatabase::new(connection.clone());
+    let mut oms = setup_output_manager_service(backend.clone(), true).await;
+    let spendable = spendable_test_input(&mut oms, &backend, MicroMinotari::from(5_000)).await;
+    // (type, source, with a covenant, with a Nop script)
+    for (output_type, source, with_covenant, nop) in [
+        (OutputType::Burn, OutputSource::Standard, false, false),
+        (OutputType::Standard, OutputSource::Multisig, false, false),
+        (OutputType::Standard, OutputSource::Standard, true, false),
+        (OutputType::Standard, OutputSource::Standard, false, true),
+    ] {
+        let uo = make_input_with_features(
+            &mut rand::rng(),
+            MicroMinotari::from(1_000),
+            OutputFeatures {
+                output_type,
+                ..Default::default()
+            },
+            oms.key_manager_handle.key_manager(),
+        );
+        let kmo = DbWalletOutput::from_wallet_output(uo, None, source, None, None);
+        OutputManagerDatabase::new(backend.clone())
+            .add_unspent_output(kmo.clone(), &oms.key_manager_handle)
+            .unwrap();
+        backend.mark_outputs_as_unspent(vec![(kmo.hash, true)]).unwrap();
+        if with_covenant {
+            let mut conn = connection.get_pooled_connection().unwrap();
+            diesel::update(outputs::table.filter(outputs::commitment.eq(kmo.commitment.to_vec())))
+                .set(outputs::covenant.eq(borsh::to_vec(&covenant!(identity()).unwrap()).unwrap()))
+                .execute(&mut conn)
+                .unwrap();
+        }
+        if nop {
+            let mut conn = connection.get_pooled_connection().unwrap();
+            diesel::update(outputs::table.filter(outputs::commitment.eq(kmo.commitment.to_vec())))
+                .set(outputs::script.eq(script!(Nop).unwrap().to_bytes()))
+                .execute(&mut conn)
+                .unwrap();
+        }
+    }
+
+    let batches = oms
+        .output_manager_handle
+        .scrape_wallet(MicroMinotari::from(1))
+        .await
+        .unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].1.get_total_input_value().unwrap(), spendable.value());
+    assert_eq!(oms.output_manager_handle.get_unspent_outputs().await.unwrap().len(), 4);
+}
+
 #[tokio::test]
 async fn test_scrape_wallet_batches_and_empty_wallet() {
     let (connection, _tempdir) = get_temp_sqlite_database_connection();
@@ -4222,4 +4282,401 @@ async fn test_scrape_wallet_batches_and_empty_wallet() {
     assert_ne!(chunked_batches[0].0, chunked_batches[1].0);
     assert_ne!(chunked_batches[1].0, chunked_batches[2].0);
     assert_ne!(chunked_batches[0].0, chunked_batches[2].0);
+}
+
+#[derive(Clone, Copy)]
+enum ReceivedScript {
+    Nop,
+    Stealth,
+    Multisig,
+}
+
+/// An output received from another wallet: its encrypted data opens with the Diffie-Hellman key of `wallet`'s view key.
+async fn received_output(
+    wallet: &MemoryKeyManager,
+    output_type: OutputType,
+    script: ReceivedScript,
+    covenant: Covenant,
+) -> TransactionOutput {
+    let sender = create_new_random_key_manager().await.unwrap();
+    let mask = sender.get_random_key(None, None).unwrap();
+    let sender_offset = sender.get_random_key(None, None).unwrap();
+    let recovery_key = TariKeyId::DHEncryptedData {
+        public_key: wallet.get_view_key().pub_key,
+        private_key: sender_offset.key_id.clone().into(),
+    };
+    let stealth_key = sender
+        .stealth_address_script_spending_key(&mask.key_id, &wallet.get_spend_key().pub_key)
+        .unwrap();
+    let script = match script {
+        ReceivedScript::Nop => script!(Nop).unwrap(),
+        ReceivedScript::Stealth => push_pubkey_script(&stealth_key),
+        ReceivedScript::Multisig => TariScript::new(vec![
+            Opcode::CheckMultiSigVerify(1, 1, vec![sender.get_spend_key().pub_key], Box::new([0u8; 32])),
+            Opcode::PushPubKey(Box::new(stealth_key)),
+        ])
+        .unwrap(),
+    };
+    let value = 1000;
+    let encrypted_data = sender
+        .encrypt_data_for_recovery(&mask.key_id, Some(&recovery_key), value, MemoField::new_empty())
+        .unwrap();
+    WalletOutput::new_current_version(
+        MicroMinotari::from(value),
+        mask.key_id,
+        OutputFeatures {
+            output_type,
+            ..Default::default()
+        },
+        script,
+        ExecutionStack::default(),
+        TariKeyId::Zero,
+        sender_offset.pub_key,
+        ComAndPubSignature::default(),
+        0,
+        covenant,
+        encrypted_data,
+        MicroMinotari::zero(),
+        MemoField::new_empty(),
+        &sender,
+    )
+    .unwrap()
+    .to_transaction_output()
+    .unwrap()
+}
+
+/// An output this wallet built for itself, with a `Nop` or a `PushPubKey` script: its encrypted data opens with the
+/// private view key.
+fn own_output(
+    key_manager: &MemoryKeyManager,
+    output_type: OutputType,
+    nop: bool,
+    covenant: Covenant,
+) -> TransactionOutput {
+    let mask = key_manager.get_random_key(None, None).unwrap();
+    let script_key_id = TariKeyId::Derived {
+        key: (&mask.key_id).into(),
+    };
+    let public_script_key = key_manager.get_public_key_at_key_id(&script_key_id).unwrap();
+    let encrypted_data = key_manager
+        .encrypt_data_for_recovery(&mask.key_id, None, 1000, MemoField::new_empty())
+        .unwrap();
+    WalletOutput::new_current_version(
+        MicroMinotari::from(1000),
+        mask.key_id,
+        OutputFeatures {
+            output_type,
+            ..Default::default()
+        },
+        if nop {
+            script!(Nop).unwrap()
+        } else {
+            push_pubkey_script(&public_script_key)
+        },
+        inputs!(public_script_key),
+        script_key_id,
+        CompressedPublicKey::default(),
+        ComAndPubSignature::default(),
+        0,
+        covenant,
+        encrypted_data,
+        MicroMinotari::zero(),
+        MemoField::new_empty(),
+        key_manager,
+    )
+    .unwrap()
+    .to_transaction_output()
+    .unwrap()
+}
+
+fn assert_found_exactly(
+    db: &OutputManagerDatabase<OutputManagerSqliteDatabase>,
+    key_manager: &MemoryKeyManager,
+    found: &[minotari_wallet::output_manager_service::handle::RecoveredOutput],
+    accepted: &[TransactionOutput],
+    rejected: &[TransactionOutput],
+) {
+    let mut found = found.iter().map(|o| o.hash).collect::<Vec<_>>();
+    let mut expected = accepted.iter().map(|o| o.hash()).collect::<Vec<_>>();
+    found.sort();
+    expected.sort();
+    assert_eq!(found, expected);
+    for output in rejected {
+        assert!(
+            matches!(
+                db.fetch_by_commitment(output.commitment.clone(), key_manager),
+                Err(OutputManagerStorageError::ValueNotFound)
+            ),
+            "a rejected output was stored"
+        );
+    }
+}
+
+/// Recovery skips outputs the wallet cannot spend alone, and still finds the wallet's own.
+#[tokio::test]
+async fn recovery_only_credits_exclusively_spendable_outputs() {
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let backend = OutputManagerSqliteDatabase::new(connection);
+    let db = OutputManagerDatabase::new(backend.clone());
+    let mut oms = setup_output_manager_service(backend, true).await;
+    let km = oms.key_manager_handle.clone();
+
+    let rejected = vec![
+        received_output(&km, OutputType::Standard, ReceivedScript::Nop, Covenant::new()).await,
+        received_output(&km, OutputType::Burn, ReceivedScript::Nop, Covenant::new()).await,
+        received_output(&km, OutputType::Burn, ReceivedScript::Stealth, Covenant::new()).await,
+        own_output(&km, OutputType::Standard, false, covenant!(identity()).unwrap()),
+        // Of the wallet's own outputs, only a burn keeps a Nop script
+        own_output(&km, OutputType::Standard, true, Covenant::new()),
+    ];
+    let accepted = vec![
+        own_output(&km, OutputType::Standard, false, Covenant::new()),
+        own_output(&km, OutputType::Burn, true, Covenant::new()),
+        own_output(&km, OutputType::Coinbase, false, Covenant::new()),
+    ];
+
+    let found = oms
+        .output_manager_handle
+        .scan_for_recoverable_outputs(rejected.iter().chain(accepted.iter()).cloned().collect())
+        .await
+        .unwrap();
+    assert_found_exactly(&db, &km, &found, &accepted, &rejected);
+}
+
+/// One-sided / stealth scanning skips burns and outputs with covenants, and still finds stealth payments and coinbases.
+#[tokio::test]
+async fn one_sided_scanning_only_credits_exclusively_spendable_outputs() {
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let backend = OutputManagerSqliteDatabase::new(connection);
+    let db = OutputManagerDatabase::new(backend.clone());
+    let mut oms = setup_output_manager_service(backend, true).await;
+    let km = oms.key_manager_handle.clone();
+
+    let rejected = vec![
+        received_output(&km, OutputType::Burn, ReceivedScript::Stealth, Covenant::new()).await,
+        received_output(
+            &km,
+            OutputType::Standard,
+            ReceivedScript::Stealth,
+            covenant!(identity()).unwrap(),
+        )
+        .await,
+        received_output(
+            &km,
+            OutputType::ValidatorNodeRegistration,
+            ReceivedScript::Stealth,
+            Covenant::new(),
+        )
+        .await,
+    ];
+    let accepted = vec![
+        received_output(&km, OutputType::Standard, ReceivedScript::Stealth, Covenant::new()).await,
+        received_output(&km, OutputType::Coinbase, ReceivedScript::Stealth, Covenant::new()).await,
+    ];
+
+    let found = oms
+        .output_manager_handle
+        .scan_outputs_for_one_sided_payments(rejected.iter().chain(accepted.iter()).cloned().collect())
+        .await
+        .unwrap();
+    assert_found_exactly(&db, &km, &found, &accepted, &rejected);
+}
+
+/// Multisig scanning skips burns and outputs with covenants, and still finds multisig deposits.
+#[tokio::test]
+async fn multisig_scanning_only_credits_exclusively_spendable_outputs() {
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let backend = OutputManagerSqliteDatabase::new(connection);
+    let db = OutputManagerDatabase::new(backend.clone());
+    let mut oms = setup_output_manager_service(backend, true).await;
+    let km = oms.key_manager_handle.clone();
+
+    let rejected = vec![
+        received_output(&km, OutputType::Burn, ReceivedScript::Multisig, Covenant::new()).await,
+        received_output(
+            &km,
+            OutputType::Standard,
+            ReceivedScript::Multisig,
+            covenant!(identity()).unwrap(),
+        )
+        .await,
+    ];
+    let accepted = vec![received_output(&km, OutputType::Standard, ReceivedScript::Multisig, Covenant::new()).await];
+
+    let found = oms
+        .output_manager_handle
+        .scan_outputs_for_multisig(rejected.iter().chain(accepted.iter()).cloned().collect())
+        .await
+        .unwrap();
+    assert_found_exactly(&db, &km, &found, &accepted, &rejected);
+}
+
+/// TXO validation does not revive an Invalid output the wallet cannot spend alone, even when the base node reports it
+/// mined and unspent. The wallet's own outputs, its own L2-bound burns and user imports with a Nop script still are.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn test_txo_validation_does_not_revive_outputs_the_wallet_cannot_spend_alone() {
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let backend = OutputManagerSqliteDatabase::new(connection.clone());
+    let db = OutputManagerDatabase::new(backend.clone());
+    let mut oms = setup_output_manager_service(backend, true).await;
+    let key_manager = oms.key_manager_handle.clone();
+
+    let mut headers = HashMap::new();
+    for height in [1u64, 2] {
+        let mut header = tari_node_components::blocks::BlockHeader::new(1);
+        header.height = height;
+        headers.insert(height, header);
+    }
+    let block1 = headers[&1].hash().to_vec();
+    let block2 = Some(headers[&2].hash().to_vec());
+    oms.base_node_mock.set_blocks(headers).await.unwrap();
+    let mined1 = Some((1i64, Some(block1.clone())));
+    // A spent output still on the main chain at height 2 stops the reorg check's walk over spent outputs there
+    add_output_with_state(
+        &connection,
+        &db,
+        &key_manager,
+        900,
+        false,
+        OutputStatus::Spent,
+        mined1,
+        Some((2, block2)),
+    );
+
+    let shape = |output_type, nop, source, received, covenant| OutputShape {
+        output_type,
+        nop,
+        source,
+        received,
+        covenant,
+    };
+    // (shape, revived)
+    let cases = [
+        (
+            shape(OutputType::Standard, true, OutputSource::Standard, true, false),
+            false,
+        ),
+        (shape(OutputType::Burn, false, OutputSource::Burn, true, false), false),
+        (
+            shape(OutputType::Standard, false, OutputSource::Standard, false, true),
+            false,
+        ),
+        // Of the wallet's own outputs, only a burn keeps a Nop script
+        (
+            shape(OutputType::Standard, true, OutputSource::Standard, false, false),
+            false,
+        ),
+        (
+            shape(OutputType::Standard, false, OutputSource::StealthOneSided, true, false),
+            true,
+        ),
+        (
+            shape(OutputType::Standard, false, OutputSource::Standard, false, false),
+            true,
+        ),
+        (shape(OutputType::Burn, true, OutputSource::Standard, true, false), true),
+        (
+            shape(OutputType::Standard, true, OutputSource::Imported, true, false),
+            true,
+        ),
+    ];
+    let mut stored = Vec::new();
+    for (i, (shape, revived)) in cases.iter().enumerate() {
+        let kmo = add_shaped_output(
+            &connection,
+            &db,
+            &key_manager,
+            1000 + i as u64,
+            shape,
+            OutputStatus::Invalid,
+        );
+        let mut conn = connection.get_pooled_connection().unwrap();
+        diesel::update(outputs::table.filter(outputs::commitment.eq(kmo.commitment.to_vec())))
+            .set((
+                outputs::mined_height.eq(Some(1i64)),
+                outputs::mined_in_block.eq(Some(block1.clone())),
+            ))
+            .execute(&mut conn)
+            .unwrap();
+        stored.push((kmo, *revived));
+    }
+
+    oms.base_node_mock
+        .set_mined_utxos(
+            stored
+                .iter()
+                .map(|(kmo, _)| MinedUtxoInfo {
+                    utxo_hash: kmo.hash.to_vec(),
+                    mined_in_hash: block1.clone(),
+                    mined_in_height: 1,
+                    mined_in_timestamp: 0,
+                })
+                .collect(),
+            100,
+        )
+        .await;
+    run_txo_validation(&mut oms).await;
+
+    for (i, (kmo, revived)) in stored.iter().enumerate() {
+        let expected = if *revived {
+            OutputStatus::Unspent
+        } else {
+            OutputStatus::Invalid
+        };
+        assert_eq!(stored_status(&connection, kmo), expected, "case {i}");
+    }
+}
+
+/// The output manager service runs the exclusive spend migration on start, and outputs the user imports are tagged
+/// as such so the migration and the revival guard treat them as user supplied.
+#[tokio::test]
+async fn test_output_manager_service_runs_exclusive_spend_migration_on_start() {
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let backend = OutputManagerSqliteDatabase::new(connection.clone());
+    let db = OutputManagerDatabase::new(backend.clone());
+    let wallet_db = WalletDatabase::new(
+        WalletSqliteDatabase::new(connection.clone(), SafePassword::from("exclusive spend on start")).unwrap(),
+    );
+    let key_manager = create_new_random_key_manager().await.unwrap();
+    let received_nop = add_shaped_output(
+        &connection,
+        &db,
+        &key_manager,
+        1000,
+        &OutputShape {
+            output_type: OutputType::Standard,
+            nop: true,
+            source: OutputSource::Standard,
+            received: true,
+            covenant: false,
+        },
+        OutputStatus::Unspent,
+    );
+
+    let mut oms =
+        setup_output_manager_service_with_key_manager(backend, Some(Arc::new(wallet_db.clone())), key_manager.clone())
+            .await;
+    let imported = make_input(
+        &mut rand::rng(),
+        MicroMinotari::from(2000),
+        &OutputFeatures::default(),
+        key_manager.key_manager(),
+    );
+    oms.output_manager_handle
+        .add_unvalidated_output(TxId::from(7u64), imported.clone(), None)
+        .await
+        .unwrap();
+
+    assert_eq!(stored_status(&connection, &received_nop), OutputStatus::Invalid);
+    assert_eq!(
+        wallet_db
+            .get_client_key_value(EXCLUSIVE_SPEND_MIGRATION_KEY.to_string())
+            .unwrap(),
+        Some("1".to_string())
+    );
+    let stored = db
+        .fetch_by_commitment(imported.commitment().clone(), &key_manager)
+        .unwrap();
+    assert_eq!(stored.source, OutputSource::Imported);
 }

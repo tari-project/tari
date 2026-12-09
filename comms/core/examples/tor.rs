@@ -241,12 +241,12 @@ async fn setup_node_with_tor<P: Into<tor::PortMapping>>(
             MSG_PROTOCOL_ID.clone(),
             event_tx,
             pipeline::Builder::new()
-            // Outbound messages will be forwarded "as is" to outbound messaging
-            .with_outbound_pipeline(outbound_rx, identity)
-            .max_concurrent_inbound_tasks(1)
-            // Inbound messages will be forwarded "as is" to inbound_tx
-            .with_inbound_pipeline(SinkService::new(inbound_tx))
-            .build(),
+                // Outbound messages will be forwarded "as is" to outbound messaging
+                .with_outbound_pipeline(outbound_rx, identity)
+                .max_concurrent_inbound_tasks(1)
+                // Inbound messages will be forwarded "as is" to inbound_tx
+                .with_inbound_pipeline(SinkService::new(inbound_tx))
+                .build(),
         ))
         .spawn_with_transport(transport)
         .await?;
