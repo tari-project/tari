@@ -40,8 +40,8 @@ use minotari_wallet::{
         storage::{
             OutputSource,
             OutputStatus,
-            database::{OutputManagerBackend, OutputManagerDatabase},
-            models::KnownOneSidedPaymentScript,
+            database::{OutputBackendQuery, OutputManagerBackend, OutputManagerDatabase},
+            models::{DbWalletOutput, KnownOneSidedPaymentScript},
             sqlite_db::{OutputManagerSqliteDatabase, ReceivedOutputInfoForBatch, SpentOutputInfoForBatch},
         },
     },
@@ -3685,6 +3685,107 @@ async fn replace_by_fee_failing_to_build_leaves_the_original_intact() {
         "{result:?}"
     );
     assert_original_intact(&mut alice, &uo, tx_id).await;
+}
+
+/// A replacement that is built but cannot be swapped in, here because a child transaction already spends the
+/// original's change, leaves the original untouched and no short-term lock behind.
+#[tokio::test]
+async fn replace_by_fee_failing_at_the_swap_leaves_the_original_intact() {
+    let factories = CryptoFactories::default();
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(factories, connection, None).await;
+    let (uo, tx_id) = replaceable_one_sided_transaction(&mut alice).await;
+    // Spending a pending change output needs as much available, else the selection reports the funds as pending
+    let spare = make_input(
+        &mut rand::rng(),
+        MicroMinotari(1_000_000),
+        &OutputFeatures::default(),
+        alice.key_manager_handle.key_manager(),
+    );
+    alice
+        .output_manager_service_handle
+        .add_output(spare.clone(), None)
+        .await
+        .unwrap();
+    alice
+        .oms_db
+        .mark_outputs_as_unspent(vec![(spare.output_hash(), true)])
+        .unwrap();
+    let key_manager = alice.key_manager_handle.key_manager();
+    let own_address = TariAddress::new_dual_address_with_default_features(
+        key_manager.get_view_key().pub_key,
+        key_manager.get_spend_key().pub_key,
+        Network::LocalNet,
+    )
+    .unwrap();
+    let child_tx_id = alice
+        .transaction_service_handle
+        .user_pay_for_fee(tx_id, own_address, MicroMinotari(5_000))
+        .await
+        .unwrap();
+    let change_status = |outputs: Vec<DbWalletOutput>| {
+        outputs
+            .into_iter()
+            .filter(|o| o.received_in_tx_id == Some(tx_id))
+            .map(|o| (o.status, o.spent_in_tx_id))
+            .collect::<Vec<_>>()
+    };
+    let change_before = change_status(
+        alice
+            .output_manager_service_handle
+            .fetch_outputs_by_tx_id(tx_id)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(change_before, vec![(
+        OutputStatus::EncumberedToBeSpent,
+        Some(child_tx_id)
+    )]);
+
+    let result = alice
+        .transaction_service_handle
+        .replace_by_fee(tx_id, MicroMinotari(1_000))
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(TransactionServiceError::OutputManagerError(
+                OutputManagerError::OutputManagerStorageError(OutputManagerStorageError::OutputAlreadySpent)
+            ))
+        ),
+        "{result:?}"
+    );
+
+    let original = TransactionDatabase::new(alice.ts_db.clone())
+        .get_completed_transaction_cancelled_or_not(tx_id)
+        .unwrap();
+    assert_eq!(original.cancelled, None);
+    assert_eq!(
+        output_status(&mut alice, &uo).await,
+        (OutputStatus::EncumberedToBeSpent, Some(tx_id))
+    );
+    assert_eq!(
+        change_status(
+            alice
+                .output_manager_service_handle
+                .fetch_outputs_by_tx_id(tx_id)
+                .await
+                .unwrap()
+        ),
+        change_before
+    );
+    let short_term = alice
+        .output_manager_service_handle
+        .get_outputs_by_query(OutputBackendQuery {
+            status: vec![
+                OutputStatus::ShortTermEncumberedToBeSpent,
+                OutputStatus::ShortTermEncumberedToBeReceived,
+            ],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(short_term.is_empty());
 }
 
 /// A replacement takes over the original's input, cancels its change and the original itself.
