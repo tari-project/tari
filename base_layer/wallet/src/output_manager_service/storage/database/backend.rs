@@ -131,18 +131,24 @@ pub trait OutputManagerBackend: Send + Sync + Clone {
     /// This method encumbers the specified outputs into a `PendingTransactionOutputs` record. This is a short term
     /// encumberance in case the app is closed or crashes before transaction neogtiation is complete. These will be
     /// cleared on startup of the service.
+    /// With `replacing`, outputs in `outputs_to_send` still locked to that transaction are accepted and left locked to
+    /// it.
     fn short_term_encumber_outputs(
         &self,
         tx_id: TxId,
+        replacing: Option<TxId>,
         outputs_to_send: &[DbWalletOutput],
         outputs_to_receive: &[DbWalletOutput],
     ) -> Result<(), OutputManagerStorageError>;
     /// This method confirms that a transaction negotiation is complete and outputs can be fully encumbered. This
     /// reserves these outputs until the transaction is confirmed or cancelled
+    /// With `replacing`, the same database transaction moves that transaction's inputs to this one and cancels its
+    /// change.
     fn confirm_encumbered_outputs(
         &self,
         tx_id: TxId,
         tx_id_update: Option<TxId>,
+        replacing: Option<TxId>,
         change_outputs_to_update: &[DbWalletOutput],
     ) -> Result<(), OutputManagerStorageError>;
     /// Clear all pending transaction encumberances marked as short term. These are the result of an unfinished
