@@ -6689,7 +6689,7 @@ pub unsafe extern "C" fn wallet_get_utxos(
 
         let page = i64::from_usize(page).unwrap_or(i64::MAX);
         let page_size = i64::from_usize(page_size).unwrap_or(i64::MAX);
-        let dust_threshold = i64::from_u64(dust_threshold).unwrap_or(0);
+        let dust_threshold = i64::from_u64(dust_threshold).unwrap_or(i64::MAX);
 
         // NOTE: `states` is borrowed, never consumed - it stays owned by the caller, who is
         // responsible for destroying it with `destroy_tari_vector()`.
@@ -11502,6 +11502,94 @@ mod test {
             private_key_destroy(secret_key_alice);
             wallet_db_config_destroy(alice_config);
             wallet_destroy(alice_wallet);
+        }
+    }
+
+    #[test]
+    fn test_wallet_get_utxos_saturates_dust_threshold_above_i64_max() {
+        unsafe {
+            let mut error = 0;
+            let error_ptr = &mut error as *mut c_int;
+            let mut recovery_in_progress = true;
+            let recovery_in_progress_ptr = &mut recovery_in_progress as *mut bool;
+
+            let db_name = CString::new(random::string(8).as_str()).unwrap();
+            let temp_dir = tempdir().unwrap();
+            let db_path = CString::new(temp_dir.path().to_str().unwrap()).unwrap();
+            let network = CString::new(NETWORK_STRING).unwrap();
+            let passphrase = CString::new("Satoshi Nakamoto").unwrap();
+            let http_base_node_address = CString::new("http://127.0.0.1:2222").unwrap();
+
+            let config = wallet_db_config_create(db_name.as_ptr(), db_path.as_ptr(), error_ptr);
+            assert_eq!(error, 0);
+
+            let void_ptr: *mut c_void = &mut (5) as *mut _ as *mut c_void;
+            let wallet = wallet_create(
+                void_ptr,
+                config,
+                ptr::null(),
+                0,
+                0,
+                0,
+                passphrase.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                network.as_ptr(),
+                http_base_node_address.as_ptr(),
+                0,
+                received_tx_callback,
+                received_tx_reply_callback,
+                received_tx_finalized_callback,
+                broadcast_callback,
+                mined_callback,
+                mined_unconfirmed_callback,
+                scanned_callback,
+                scanned_unconfirmed_callback,
+                transaction_send_result_callback,
+                tx_cancellation_callback,
+                txo_validation_complete_callback,
+                balance_updated_callback,
+                transaction_validation_complete_callback,
+                connectivity_status_callback,
+                wallet_scanned_height_callback,
+                base_node_state_callback,
+                recovery_in_progress_ptr,
+                error_ptr,
+            );
+            assert_eq!(error, 0);
+
+            let runtime = &(*wallet).runtime;
+            let key_manager = &mut (*wallet).wallet.key_manager_service;
+            for i in 1..=3u8 {
+                let uout = create_test_input(
+                    (1000u64 * u64::from(i)).into(),
+                    0,
+                    key_manager.key_manager(),
+                    vec![i, i + 1],
+                    None,
+                );
+                runtime
+                    .block_on((*wallet).wallet.output_manager_service.add_output(uout, None))
+                    .unwrap();
+            }
+
+            for dust_threshold in [i64::MAX as u64 + 1, u64::MAX] {
+                let outputs = wallet_get_utxos(
+                    wallet,
+                    0,
+                    20,
+                    TariUtxoSort::ValueAsc,
+                    ptr::null_mut(),
+                    dust_threshold,
+                    error_ptr,
+                );
+                assert_eq!(error, 0);
+                assert_eq!((*outputs).len, 0);
+                destroy_tari_vector(outputs);
+            }
+
+            wallet_db_config_destroy(config);
+            wallet_destroy(wallet);
         }
     }
 
