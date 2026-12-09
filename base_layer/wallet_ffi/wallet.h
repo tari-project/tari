@@ -155,6 +155,11 @@ struct TransactionSendStatus;
 struct UnblindedOutput;
 
 /**
+ * A list of all the Console Wallet GRPC methods that can be enabled/disabled.
+ */
+struct WalletGrpcMethod;
+
+/**
  * -------------------------------- Vector ------------------------------------------------ ///
  */
 struct TariVector {
@@ -251,6 +256,8 @@ struct TariPaymentRecord {
   unsigned long long mined_timestamp;
   unsigned int direction;
 };
+
+
 
 
 
@@ -2290,6 +2297,7 @@ bool completed_transaction_is_outbound(TariCompletedTransaction *tx,
  * |   8 | FeeTooLow           |
  * |   9 | AlreadyMined        |
  * |  10 | InvalidEncryptedValue (an output does not open to its encrypted value) |
+ * |  11 | NotExclusivelySpendable (an output cannot be spent by this wallet alone) |
  * # Safety
  * None
  */
@@ -2846,6 +2854,7 @@ void wallet_db_config_destroy(struct TariWalletDbConfig *wc);
  *     FeeTooLow,              // 8
  *     AlreadyMined,           // 9
  *     InvalidEncryptedValue,  // 10
+ *     NotExclusivelySpendable, // 11
  * }
  * `callback_txo_validation_complete` - The callback function pointer matching the function signature. This is called
  * when a TXO validation process is completed. The request_key is used to identify which request this

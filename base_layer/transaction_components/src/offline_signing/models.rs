@@ -40,11 +40,15 @@ use crate::{
 /// signer can verify the payload was not tampered with in transit.
 const VERSION_5: &str = "5.0.0";
 /// Version 6 adds `payload_key_id` and `expires_at`, both covered by the payload signature.
-const SUPPORTED_VERSION: &str = "6.0.0";
+const VERSION_6: &str = "6.0.0";
+/// Version 7 adds `payload_signature` to the `Signed*` results, so the online wallet can tell that a result was
+/// changed on its way back. The `Prepare*` results are the same as in version 6.
+const SUPPORTED_VERSION: &str = "7.0.0";
 
 pub fn get_supported_versions() -> Vec<Version> {
     vec![
         Version::parse(VERSION_5).unwrap(),
+        Version::parse(VERSION_6).unwrap(),
         Version::parse(SUPPORTED_VERSION).unwrap(),
     ]
 }
@@ -52,6 +56,11 @@ pub fn get_supported_versions() -> Vec<Version> {
 /// Whether a payload of `version` carries `payload_key_id` and `expires_at`.
 pub fn has_payload_auth_fields(version: &Version) -> bool {
     version.major >= 6
+}
+
+/// Whether the signer signs its result for a request of `version`. A result carries the version of its request.
+pub fn has_result_signature(version: &Version) -> bool {
+    version.major >= 7
 }
 
 pub fn get_latest_version() -> Version {
@@ -180,6 +189,70 @@ fn borsh_canonical<T: BorshSerialize>(
             "A version {version} payload cannot carry a payload key id or an expiry"
         )));
     }
+    Ok(buf)
+}
+
+/// Which signer flow produced a signed result. Each kind has its own label in the signed bytes, so a signature over
+/// a result is not valid for a `Prepare*` payload signed with the same key, and a multisig deposit result and the
+/// other two kinds are not valid for each other. The wallet does not tell a one-sided payment from a multisig
+/// withdraw: the two requests have the same bytes and are read back as the same type, so it accepts either label
+/// for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignedResultKind {
+    OneSided,
+    DepositMultisig,
+    WithdrawMultisig,
+}
+
+impl SignedResultKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::OneSided => "tari.offline_signing.signed_one_sided",
+            Self::DepositMultisig => "tari.offline_signing.signed_deposit_multisig",
+            Self::WithdrawMultisig => "tari.offline_signing.signed_withdraw_multisig",
+        }
+    }
+}
+
+/// Canonical Borsh bytes for a signed result: the request as the signer verified it (its canonical bytes and its
+/// payload signature), every field of the signed transaction, and the signing receipt.
+pub fn borsh_canonical_signed(
+    kind: SignedResultKind,
+    version: &Version,
+    request_canonical: &[u8],
+    request_signature: &PayloadIntegritySignature,
+    signed: &SignedTransaction,
+    receipt: Option<&SigningReceipt>,
+) -> Result<Vec<u8>, TransactionError> {
+    let receipt = receipt.map(|receipt| {
+        (
+            u64::from(receipt.tx_id),
+            receipt.payload_hash,
+            match receipt.confirmation {
+                ConfirmationKind::Prompt => 0u8,
+                ConfirmationKind::NoPrompt => 1u8,
+            },
+            receipt.signed_at,
+        )
+    });
+    let mut buf = Vec::new();
+    BorshSerialize::serialize(
+        &(
+            kind.label(),
+            version.to_string(),
+            request_canonical,
+            request_signature,
+            &signed.transaction,
+            &signed.sent_hashes,
+            &signed.outputs,
+            &signed.change_hashes,
+            &signed.change_output,
+            u64::from(signed.tx_id),
+            receipt,
+        ),
+        &mut buf,
+    )
+    .map_err(|e| TransactionError::SerializationError(e.to_string()))?;
     Ok(buf)
 }
 
@@ -364,16 +437,9 @@ impl HasVersion for PrepareWithdrawMultisigTransactionResult {
 /// `prepare_*` functions in [`crate::offline_signing::offline_signer`] do not check); a payload refused by the signer
 /// has to be prepared again with a smaller amount.
 ///
-/// The rule closes one way for the online wallet, which holds the view key, to recover the spend key: through the
-/// script offset of a transaction without change. The transaction publishes
-/// `script offset = sum(input script keys) - sum(sender offset keys)`, and every input script key is
-/// `H(mask) + spend key` with a mask the online wallet knows. Each recipient output in `outputs` carries its sender
-/// offset key id inside its `commitment_mask_key_id` (the `DHCommitmentMask` wrapper), wrapped under the view key, so
-/// the online wallet can learn those sender offset keys. The
-/// change output's sender offset key is generated and used inside the signer and never leaves it (`change_output`
-/// carries only its public key), so with a change output present that sum always has a term the online wallet cannot
-/// learn, and it cannot solve for the spend key. Outputs that arrived fully formed in the payload also have their
-/// sender offset keys replaced inside the signer, and those are not returned either; the rule does not rely on them.
+/// The change output's sender offset key never leaves the signer, which is what the builder's sender offset key
+/// invariant needs here: the recipient outputs' keys are handed back to the online wallet. See "One sender offset key
+/// the host cannot learn" on [`crate::TransactionBuilder`].
 ///
 /// This only addresses recovery through the script offset. It does not make it safe to treat the online wallet as
 /// untrusted in general: anyone holding the view key can produce a payload that passes the integrity check, so the
@@ -399,8 +465,10 @@ pub enum ConfirmationKind {
     NoPrompt,
 }
 
-/// A record of what the offline signer approved and signed. It is not signed, so anyone handling the result can
-/// rewrite it: it is not proof of approval and nothing should trust it as such.
+/// A record of what the offline signer approved and signed. In a version 7 result it is covered by the result's
+/// `payload_signature`, so it cannot be changed without the key that signed the request. In a result for a version 5
+/// or 6 request it is not signed and anyone handling the file can rewrite it. Either way it is not proof of approval:
+/// the online wallet holds the signing key too.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SigningReceipt {
     pub tx_id: TxId,
@@ -419,6 +487,9 @@ pub struct SignedOneSidedTransactionResult {
     /// Absent from results written by signers that predate it.
     #[serde(default)]
     pub receipt: Option<SigningReceipt>,
+    /// Signature over [`borsh_canonical_signed`] by the key that signed `request`. Set from version 7 on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_signature: Option<PayloadIntegritySignature>,
 }
 
 impl TransactionResult for SignedOneSidedTransactionResult {}
@@ -437,6 +508,9 @@ pub struct SignedOneSidedDepositMultisigTransactionResult {
     /// Absent from results written by signers that predate it.
     #[serde(default)]
     pub receipt: Option<SigningReceipt>,
+    /// Signature over [`borsh_canonical_signed`] by the key that signed `request`. Set from version 7 on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_signature: Option<PayloadIntegritySignature>,
 }
 
 impl TransactionResult for SignedOneSidedDepositMultisigTransactionResult {}
@@ -455,6 +529,9 @@ pub struct SignedOneSidedWithdrawMultisigTransactionResult {
     /// Absent from results written by signers that predate it.
     #[serde(default)]
     pub receipt: Option<SigningReceipt>,
+    /// Signature over [`borsh_canonical_signed`] by the key that signed `request`. Set from version 7 on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_signature: Option<PayloadIntegritySignature>,
 }
 
 impl TransactionResult for SignedOneSidedWithdrawMultisigTransactionResult {}
@@ -462,5 +539,58 @@ impl TransactionResult for SignedOneSidedWithdrawMultisigTransactionResult {}
 impl HasVersion for SignedOneSidedWithdrawMultisigTransactionResult {
     fn get_version(&self) -> &Version {
         &self.version
+    }
+}
+
+/// A signed result as the online wallet reads it back to broadcast it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SignedTransactionResult {
+    /// A one-sided payment or a multisig withdraw. The two files have the same fields.
+    OneSided(SignedOneSidedTransactionResult),
+    DepositMultisig(SignedOneSidedDepositMultisigTransactionResult),
+}
+
+impl SignedTransactionResult {
+    /// Reads any of the three signed results. Only a multisig deposit request has `public_keys`; reading one as
+    /// another kind changes the request's canonical bytes, so its payload signature no longer verifies.
+    pub fn from_json(s: &str) -> Result<Self, TransactionError> {
+        let value: serde_json::Value = serde_json::from_str(s).map_err(parse_error)?;
+        if value.pointer("/request/info/public_keys").is_some() {
+            SignedOneSidedDepositMultisigTransactionResult::from_json(s).map(Self::DepositMultisig)
+        } else {
+            SignedOneSidedTransactionResult::from_json(s).map(Self::OneSided)
+        }
+    }
+
+    /// When the request expires, as unix seconds. `0` for a version 5 request, which has no expiry.
+    pub fn expires_at(&self) -> u64 {
+        match self {
+            Self::OneSided(result) => result.request.expires_at,
+            Self::DepositMultisig(result) => result.request.expires_at,
+        }
+    }
+
+    /// The request's id and transaction info, and the signed transaction.
+    pub fn into_parts(self) -> (TxId, OneSidedTransactionInfo, SignedTransaction) {
+        match self {
+            Self::OneSided(result) => (result.request.tx_id, result.request.info, result.signed_transaction),
+            Self::DepositMultisig(result) => (
+                result.request.tx_id,
+                result.request.info.into_base(),
+                result.signed_transaction,
+            ),
+        }
+    }
+}
+
+impl From<SignedOneSidedTransactionResult> for SignedTransactionResult {
+    fn from(result: SignedOneSidedTransactionResult) -> Self {
+        Self::OneSided(result)
+    }
+}
+
+impl From<SignedOneSidedDepositMultisigTransactionResult> for SignedTransactionResult {
+    fn from(result: SignedOneSidedDepositMultisigTransactionResult) -> Self {
+        Self::DepositMultisig(result)
     }
 }

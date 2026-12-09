@@ -61,6 +61,7 @@ use crate::{
                 OutputBackendQuery,
                 OutputManagerBackend,
                 OutputMaskVerificationRow,
+                OutputSpendCheckRow,
                 WriteOperation,
             },
             models::{DbWalletOutput, KnownOneSidedPaymentScript},
@@ -1611,6 +1612,23 @@ impl OutputManagerBackend for OutputManagerSqliteDatabase {
     ) -> Result<Vec<OutputMaskVerificationRow>, OutputManagerStorageError> {
         let mut conn = self.database_connection.get_pooled_connection()?;
         OutputSql::fetch_for_mask_verification_by_received_tx(tx_id, &mut conn)
+    }
+
+    fn fetch_outputs_for_spend_check(
+        &self,
+        last_id: i32,
+        batch_size: i64,
+    ) -> Result<Vec<OutputSpendCheckRow>, OutputManagerStorageError> {
+        let mut conn = self.database_connection.get_pooled_connection()?;
+        OutputSql::fetch_for_spend_check(last_id, batch_size, &mut conn)
+    }
+
+    fn fetch_outputs_for_spend_check_by_received_tx(
+        &self,
+        tx_id: TxId,
+    ) -> Result<Vec<OutputSpendCheckRow>, OutputManagerStorageError> {
+        let mut conn = self.database_connection.get_pooled_connection()?;
+        OutputSql::fetch_for_spend_check_by_received_tx(tx_id, &mut conn)
     }
 
     fn mark_outputs_invalid(&self, output_ids: Vec<i32>) -> Result<usize, OutputManagerStorageError> {
