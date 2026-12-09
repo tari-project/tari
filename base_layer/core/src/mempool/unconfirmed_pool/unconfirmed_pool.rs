@@ -2776,7 +2776,10 @@ impl UnconfirmedPool {
     /// with other transactions to [UnconfirmedPool::prune_indexes]
     fn take_transaction(&mut self, tx_key: TransactionKey) -> Option<PrioritizedTransaction> {
         let prioritized_transaction = self.tx_by_key.remove(&tx_key)?;
-        self.tx_by_priority.remove(&prioritized_transaction.priority);
+        // Priorities are unique (they end with the pool key), but only the entry of this transaction is removed
+        if self.tx_by_priority.get(&prioritized_transaction.priority) == Some(&tx_key) {
+            self.tx_by_priority.remove(&prioritized_transaction.priority);
+        }
         if let Some(set) = kernel_set(&prioritized_transaction.transaction) &&
             self.tx_by_kernel_set.get(&set) == Some(&tx_key)
         {
@@ -7860,6 +7863,75 @@ mod test {
                 assert!(pool.check_data_consistency());
             }
 
+            /// Two different transactions of two kernels each, with the same fees, weight and nonces, whose kernel
+            /// signature scalars have the same sum: the kernel contents a priority used to be built from
+            // Scalar arithmetic modulo the group order, and test maturities far from overflowing
+            #[allow(clippy::arithmetic_side_effects)]
+            fn same_kernel_sums(base: &Transaction) -> (Arc<Transaction>, Arc<Transaction>) {
+                use tari_common_types::types::{CompressedCommitment, CompressedSignature};
+                use tari_crypto::keys::SecretKey;
+                let build = |n: u64, scalars: [PrivateKey; 2]| {
+                    let parts = [synthetic_tx(base, n, 10), synthetic_tx(base, n + 1, 10)];
+                    let outputs = parts.iter().map(|part| part.body.outputs()[0].clone()).collect();
+                    let kernels = parts
+                        .iter()
+                        .zip(scalars)
+                        .map(|(part, scalar)| {
+                            let mut kernel = part.body.kernels()[0].clone();
+                            kernel.excess =
+                                CompressedCommitment::from_compressed_key(crate::test_helpers::new_public_key());
+                            kernel.excess_sig = CompressedSignature::new(
+                                kernel.excess_sig.get_compressed_public_nonce().clone(),
+                                scalar,
+                            );
+                            kernel
+                        })
+                        .collect();
+                    Arc::new(Transaction::new(
+                        vec![],
+                        outputs,
+                        kernels,
+                        Default::default(),
+                        Default::default(),
+                    ))
+                };
+                let a = PrivateKey::random(&mut rand::rng());
+                let b = PrivateKey::random(&mut rand::rng());
+                let d = PrivateKey::random(&mut rand::rng());
+                let first = build(0, [a.clone(), b.clone()]);
+                let second = build(2, [&a + &d, &b - &d]);
+                (first, second)
+            }
+
+            #[test]
+            fn transactions_with_the_same_kernel_sums_keep_their_own_priorities() {
+                let base = base();
+                let (first, second) = same_kernel_sums(&base);
+                let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+                // The same second is what made the priorities of such transactions equal; retried in case the second
+                // changed in between, although the priorities no longer depend on it
+                for _ in 0..3 {
+                    let mut pool = UnconfirmedPool::new(UnconfirmedPoolConfig::default());
+                    let start = now();
+                    assert_eq!(insert(&mut pool, &first), InsertOutcome::Inserted);
+                    assert_eq!(insert(&mut pool, &second), InsertOutcome::Inserted);
+                    if now() != start {
+                        continue;
+                    }
+                    assert_eq!(pool.tx_by_priority.len(), 2);
+                    assert!(pool.check_data_consistency());
+
+                    // Removing either leaves the other selectable
+                    let first_key = key_of(&pool, &first);
+                    let second_key = key_of(&pool, &second);
+                    pool.remove_transactions([first_key]).unwrap();
+                    assert!(pool.check_data_consistency());
+                    assert_eq!(pool.tx_by_priority.values().collect::<Vec<_>>(), vec![&second_key]);
+                    return;
+                }
+                panic!("the clock second changed on every attempt");
+            }
+
             #[test]
             fn an_equal_priority_transaction_evicts_at_capacity() {
                 let base = base();
@@ -7872,7 +7944,8 @@ mod test {
                 for _ in 0..3 {
                     let mut pool = full_pool(1, &[&held]);
                     let start = now();
-                    let priority = PrioritizedTransaction::new(0, &weight, incoming.clone(), None)
+                    // Priorities end with the pool key, so the incoming transaction's key is used to make them equal
+                    let priority = PrioritizedTransaction::new(pool.key_counter, &weight, incoming.clone(), None)
                         .unwrap()
                         .priority;
                     let key = key_of(&pool, &held);
