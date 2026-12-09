@@ -3806,6 +3806,7 @@ async fn replace_by_fee_moves_the_inputs_and_cancels_the_original() {
     let ts_db = TransactionDatabase::new(alice.ts_db.clone());
     let original = ts_db.get_completed_transaction_cancelled_or_not(tx_id).unwrap();
     assert_eq!(original.cancelled, Some(TxCancellationReason::Replaced));
+    assert_eq!(original.rejection_reason, Some(format!("Replaced by {new_tx_id}")));
     assert_eq!(
         output_status(&mut alice, &uo).await,
         (OutputStatus::EncumberedToBeSpent, Some(new_tx_id))

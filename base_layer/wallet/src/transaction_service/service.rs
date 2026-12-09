@@ -2502,11 +2502,11 @@ where
             // The original's broadcast protocol stops on its next loop once it is cancelled.
             // TODO: if the original is mined instead of the replacement it stays cancelled; reconcile it (un-cancel the
             // original, cancel the replacement) - spec B, "replace_by_fee: build first, swap atomically".
-            if let Err(e) =
-                self.resources
-                    .db
-                    .reject_completed_transaction(original, TxCancellationReason::Replaced, None)
-            {
+            if let Err(e) = self.resources.db.reject_completed_transaction(
+                original,
+                TxCancellationReason::Replaced,
+                Some(format!("Replaced by {}", finalized.tx_id)),
+            ) {
                 warn!(target: LOG_TARGET, "Failed to cancel TxId: {original} replaced by {}: {e:?}", finalized.tx_id);
             }
         }
@@ -4425,6 +4425,10 @@ where
         let payment_id = original_transaction.payment_id.clone();
 
         let original_inputs = original_transaction.get_input_commitments_from_completed_transaction()?;
+        // The swap moves every input locked to the original, so the replacement must spend all of them
+        if original_inputs.len() != original_transaction.transaction.body.inputs().len() {
+            return Err(TransactionServiceError::InvalidTransactionInputs);
+        }
         let fee = original_transaction.fee.saturating_add(fee_increase);
 
         // Calculate transaction weight and fee_per_gram from total fee using original transaction
