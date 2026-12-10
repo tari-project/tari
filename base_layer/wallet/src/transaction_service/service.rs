@@ -2570,7 +2570,6 @@ where
     async fn send_one_sided_or_stealth(
         &mut self,
         dest_address: TariAddress,
-        amount: MicroMinotari,
         inputs: OneSidedInputs,
         output_features: OutputFeatures,
         transaction_broadcast_join_handles: &mut FuturesUnordered<
@@ -2578,7 +2577,7 @@ where
         >,
         mut payment_id: MemoField,
     ) -> Result<TxId, TransactionServiceError> {
-        debug!(target: LOG_TARGET, "Sending one sided transaction to {dest_address} with amount {amount}");
+        debug!(target: LOG_TARGET, "Sending one sided transaction to {dest_address}");
         self.verify_send(&dest_address, TariAddressFeatures::create_one_sided_only())?;
         if let OneSidedInputs::Select { selection_criteria, .. } = &inputs &&
             selection_criteria.range_limit.is_some()
@@ -2614,8 +2613,9 @@ where
             OneSidedInputs::Select { replacing, .. } => *replacing,
             OneSidedInputs::Sweep { .. } => None,
         };
-        let mut tx_builder = match inputs {
+        let (mut tx_builder, amount) = match inputs {
             OneSidedInputs::Select {
+                amount,
                 selection_criteria,
                 fee_per_gram,
                 replacing,
@@ -2666,18 +2666,23 @@ where
                         }
                     }
                 }
-                tx_builder
+                (tx_builder, amount)
             },
             OneSidedInputs::Sweep { commitments, fee } => {
                 // The memo as the recipient output will carry it, with the fee set below
                 let mut memo = payment_id.clone();
                 memo.set_fee(fee);
-                self.resources
+                let tx_builder = self
+                    .resources
                     .output_manager_service
                     .prepare_sweep_to_recipient(temp_tx_id, commitments, fee, memo)
-                    .await?
+                    .await?;
+                // The stored values the output manager checked the fee against, so nothing is left for change
+                let amount = tx_builder.get_total_input_value()?.saturating_sub(fee);
+                (tx_builder, amount)
             },
         };
+        debug!(target: LOG_TARGET, "One sided transaction to {dest_address} with amount {amount}");
         let fee_estimate = tx_builder.get_fee_estimate_without_change()?;
         payment_id.set_fee(fee_estimate);
 
@@ -3189,8 +3194,8 @@ where
     ) -> Result<TxId, TransactionServiceError> {
         self.send_one_sided_or_stealth(
             destination,
-            amount,
             OneSidedInputs::Select {
+                amount,
                 selection_criteria,
                 fee_per_gram,
                 replacing: None,
@@ -3933,8 +3938,8 @@ where
     ) -> Result<TxId, TransactionServiceError> {
         self.send_one_sided_or_stealth(
             destination,
-            amount,
             OneSidedInputs::Select {
+                amount,
                 selection_criteria,
                 fee_per_gram,
                 replacing: None,
@@ -4696,8 +4701,8 @@ where
         let new_tx_id = self
             .send_one_sided_or_stealth(
                 destination,
-                original_amount,
                 OneSidedInputs::Select {
+                    amount: original_amount,
                     selection_criteria: UtxoSelectionCriteria::must_include(original_inputs),
                     fee_per_gram,
                     replacing: Some(tx_id),
@@ -4786,7 +4791,6 @@ where
         let new_tx_id = self
             .send_one_sided_or_stealth(
                 destination,
-                total_amount.saturating_sub(fee),
                 OneSidedInputs::Sweep {
                     commitments: spendable_outputs,
                     fee,
@@ -5285,12 +5289,13 @@ where
 /// Where the inputs of a one-sided send come from.
 enum OneSidedInputs {
     Select {
+        amount: MicroMinotari,
         selection_criteria: UtxoSelectionCriteria,
         fee_per_gram: MicroMinotari,
         /// The unmined transaction this one replaces, spending exactly its inputs
         replacing: Option<TxId>,
     },
-    /// Exactly these outputs, paying exactly `fee`, with no change.
+    /// Exactly these outputs, paying exactly `fee`, with no change: the recipient gets everything else.
     Sweep {
         commitments: Vec<CompressedCommitment>,
         fee: MicroMinotari,
