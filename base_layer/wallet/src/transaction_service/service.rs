@@ -2391,6 +2391,7 @@ where
             JoinHandle<Result<TxId, TransactionServiceProtocolError<TxId>>>,
         >,
         mut payment_id: MemoField,
+        replacing: Option<TxId>,
     ) -> Result<TxId, TransactionServiceError> {
         debug!(target: LOG_TARGET, "Sending one sided transaction to {dest_address} with amount {amount}");
         self.verify_send(&dest_address, TariAddressFeatures::create_one_sided_only())?;
@@ -2422,20 +2423,33 @@ where
                 },
             )
             .map_err(TransactionServiceError::InvalidPaymentId)?;
-        let mut tx_builder = self
-            .resources
-            .output_manager_service
-            .prepare_transaction_to_send(
-                temp_tx_id,
-                amount,
-                selection_criteria.clone(),
-                output_features.clone(),
-                fee_per_gram,
-                script,
-                covenant,
-                payment_id.clone(),
-            )
-            .await?;
+        let mut tx_builder = match replacing {
+            // A replacement spends exactly the original's inputs, which stay locked to the original until the swap
+            Some(original) => {
+                let UtxoSelectionFilter::MustInclude { commitments } = &selection_criteria.filter else {
+                    return Err(TransactionServiceError::InvalidTransactionInputs);
+                };
+                self.resources
+                    .output_manager_service
+                    .prepare_replacement_transaction_to_send(temp_tx_id, original, commitments.clone(), fee_per_gram)
+                    .await?
+            },
+            None => {
+                self.resources
+                    .output_manager_service
+                    .prepare_transaction_to_send(
+                        temp_tx_id,
+                        amount,
+                        selection_criteria.clone(),
+                        output_features.clone(),
+                        fee_per_gram,
+                        script,
+                        covenant,
+                        payment_id.clone(),
+                    )
+                    .await?
+            },
+        };
         if let UtxoSelectionFilter::MustInclude { commitments } = selection_criteria.filter {
             let inputs = tx_builder.inputs();
             for commitment in commitments {
@@ -2483,9 +2497,21 @@ where
         let change = finalized.change.clone().map(|change| vec![change]);
         self.resources
             .output_manager_service
-            .confirm_pending_transaction(temp_tx_id, Some(finalized.tx_id), change)
+            .confirm_replacement_transaction(temp_tx_id, Some(finalized.tx_id), replacing, change)
             .await
             .map_err(|e| TransactionServiceProtocolError::new(finalized.tx_id, e.into()))?;
+        if let Some(original) = replacing {
+            // The original's broadcast protocol stops on its next loop once it is cancelled.
+            // TODO: if the original is mined instead of the replacement it stays cancelled; reconcile it (un-cancel the
+            // original, cancel the replacement) - spec B, "replace_by_fee: build first, swap atomically".
+            if let Err(e) = self.resources.db.reject_completed_transaction(
+                original,
+                TxCancellationReason::Replaced,
+                Some(format!("Replaced by {}", finalized.tx_id)),
+            ) {
+                warn!(target: LOG_TARGET, "Failed to cancel TxId: {original} replaced by {}: {e:?}", finalized.tx_id);
+            }
+        }
         let sent_hashes = finalized.sent_output_hashes.clone();
         let change_hashes = finalized.change_output_hashes.clone();
         self.submit_transaction(
@@ -2954,6 +2980,7 @@ where
             fee_per_gram,
             transaction_broadcast_join_handles,
             payment_id,
+            None,
         )
         .await
     }
@@ -3695,6 +3722,7 @@ where
             fee_per_gram,
             transaction_broadcast_join_handles,
             payment_id,
+            None,
         )
         .await
     }
@@ -4400,6 +4428,10 @@ where
         let payment_id = original_transaction.payment_id.clone();
 
         let original_inputs = original_transaction.get_input_commitments_from_completed_transaction()?;
+        // The swap moves every input locked to the original, so the replacement must spend all of them
+        if original_inputs.len() != original_transaction.transaction.body.inputs().len() {
+            return Err(TransactionServiceError::InvalidTransactionInputs);
+        }
         let fee = original_transaction.fee.saturating_add(fee_increase);
 
         // Calculate transaction weight and fee_per_gram from total fee using original transaction
@@ -4418,19 +4450,40 @@ where
             "Replace-by-fee: Creating replacement for transaction {tx_id} with total fee {fee} (weight: {weight_in_grams} grams, fee_per_gram: {fee_per_gram})"
         );
 
-        // Cancel the original transaction to free its inputs in the output manager before creating the replacement
-        self.cancel_transaction(tx_id, TxCancellationReason::UserCancelled)
-            .await;
+        // The replacement spends exactly the original's inputs, so the fee can only come out of the original's change
+        let inputs = self
+            .resources
+            .output_manager_service
+            .get_outputs_by_commitments(original_inputs.clone())
+            .await?;
+        if inputs.len() != original_inputs.len() {
+            return Err(OutputManagerError::NoUtxosSelected {
+                criteria: UtxoSelectionCriteria::must_include(original_inputs),
+            }
+            .into());
+        }
+        let available = inputs
+            .iter()
+            .map(|o| o.wallet_output.value())
+            .sum::<MicroMinotari>()
+            .saturating_sub(original_amount);
+        if available < fee {
+            return Err(TransactionServiceError::FeeIncreaseExceedsChange {
+                available,
+                required: fee,
+            });
+        }
 
         let new_tx_id = self
-            .send_one_sided_transaction(
+            .send_one_sided_or_stealth(
                 destination,
                 original_amount,
                 UtxoSelectionCriteria::must_include(original_inputs),
                 OutputFeatures::default(),
                 fee_per_gram,
-                payment_id,
                 transaction_broadcast_join_handles,
+                payment_id,
+                Some(tx_id),
             )
             .await?;
 
