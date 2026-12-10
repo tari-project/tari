@@ -19,14 +19,18 @@
 //  SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
 //  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 //  USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-use std::iter;
+use std::{io, iter, mem};
 
 use log::*;
 use monero::{
     VarInt,
     blockdata::transaction::{ExtraField, RawExtraField, SubField},
     consensus,
-    consensus::Encodable,
+    consensus::{
+        Decodable,
+        Encodable,
+        encode::{self, MAX_VEC_MEM_ALLOC_SIZE},
+    },
     cryptonote::hash::Hashable,
 };
 use primitive_types::U256;
@@ -139,7 +143,7 @@ fn get_random_x_difficulty(input: &[u8], vm: &RandomXVMInstance) -> Result<(Diff
 // does not represent the original extra field. As per Monero consensus rules, an error here will not represent a
 // failure to deserialize a block, so no need to error here.
 fn parse_extra_field_truncate_on_error(raw_extra_field: &RawExtraField) -> ExtraField {
-    match ExtraField::try_parse(raw_extra_field) {
+    match parse_extra_field(raw_extra_field) {
         Ok(val) => val,
         Err(val) => {
             warn!(
@@ -150,6 +154,68 @@ fn parse_extra_field_truncate_on_error(raw_extra_field: &RawExtraField) -> Extra
             val
         },
     }
+}
+
+/// Same result as [`ExtraField::try_parse`] (same `Ok`/`Err`, same sub-fields), but never reserves more `Vec`
+/// capacity than there are bytes left to read. monero's generic `Vec<T>` decoder reserves capacity from the encoded
+/// length alone, which comes from untrusted input.
+///
+/// Every sub-field must leave the cursor exactly where monero's decoder would, because the loop resumes from there
+/// after a failed sub-field; a different stopping point would yield different sub-fields (and possibly a different
+/// merge mining tag) than other nodes see.
+fn parse_extra_field(raw_extra_field: &RawExtraField) -> Result<ExtraField, ExtraField> {
+    let bytes = &raw_extra_field.0;
+    let mut decoder = io::Cursor::new(bytes.as_slice());
+    let mut fields = Vec::new();
+    let mut err = false;
+    while decoder.position() < bytes.len() as u64 {
+        match decode_sub_field(&mut decoder) {
+            Ok(field) => fields.push(field),
+            Err(_) => err = true,
+        }
+    }
+    if err {
+        Err(ExtraField(fields))
+    } else {
+        Ok(ExtraField(fields))
+    }
+}
+
+/// Decodes the `Vec` sub-fields with [`decode_bounded_vec`] and hands every other tag back to monero's own
+/// `SubField` decoder, from the tag byte.
+fn decode_sub_field(decoder: &mut io::Cursor<&[u8]>) -> Result<SubField, encode::Error> {
+    let start = decoder.position();
+    match u8::consensus_decode(decoder)? {
+        0x02 => Ok(SubField::Nonce(decode_bounded_vec(decoder)?)),
+        0x04 => Ok(SubField::AdditionalPublickKey(decode_bounded_vec(decoder)?)),
+        0xde => Ok(SubField::MysteriousMinerGate(decode_bounded_vec(decoder)?)),
+        _ => {
+            decoder.set_position(start);
+            SubField::consensus_decode(decoder)
+        },
+    }
+}
+
+/// monero's `Vec<T>` decoder, except that the reservation is capped at what the remaining bytes could hold. An
+/// encoded length larger than the remaining bytes must still be read element by element, not rejected up front,
+/// so that the cursor stops in the same place as monero's decoder.
+fn decode_bounded_vec<T: Decodable>(decoder: &mut io::Cursor<&[u8]>) -> Result<Vec<T>, encode::Error> {
+    let len = usize::try_from(*VarInt::consensus_decode(decoder)?)
+        .map_err(|_| encode::Error::ParseFailed("VarInt overflows usize"))?;
+    if mem::size_of::<T>().saturating_mul(len) > MAX_VEC_MEM_ALLOC_SIZE {
+        return Err(encode::Error::ParseFailed(
+            "consensus_decode for Vec<T>: length exceeds maximum allocatable bytes",
+        ));
+    }
+    let remaining = decoder
+        .get_ref()
+        .len()
+        .saturating_sub(usize::try_from(decoder.position()).unwrap_or(usize::MAX));
+    let mut ret = Vec::with_capacity(len.min(remaining.checked_div(mem::size_of::<T>()).unwrap_or(0)));
+    for _ in 0..len {
+        ret.push(T::consensus_decode(decoder)?);
+    }
+    Ok(ret)
 }
 
 /// Validates the monero data contained in the given header, making these assetions:
@@ -180,7 +246,7 @@ pub fn verify_header_at_rules_height(
 ) -> Result<MoneroPowData, MergeMineError> {
     let monero_data = MoneroPowData::from_header_at_rules_height(header, consensus, rules_height)?;
     let expected_merge_mining_hash = header.merge_mining_hash();
-    let extra_field = ExtraField::try_parse(&monero_data.coinbase_tx_extra);
+    let extra_field = parse_extra_field(&monero_data.coinbase_tx_extra);
     let extra_field = extra_field.unwrap_or_else(|ex_field| {
         trace!(target: LOG_TARGET, "Error deserializing, Monero extra field");
         ex_field
@@ -601,7 +667,7 @@ pub fn insert_aux_chain_mr_and_info_into_block<T: AsRef<[u8]>>(
         )));
     }
     // When we insert the merge mining tag, we need to make sure that the extra field is valid.
-    let mut extra_field = ExtraField::try_parse(&block.miner_tx.prefix.extra)
+    let mut extra_field = parse_extra_field(&block.miner_tx.prefix.extra)
         .map_err(|_| MergeMineError::DeserializeError("Invalid extra field".to_string()))?;
 
     // Adding more than one merge mining tag is not allowed
@@ -759,6 +825,7 @@ mod test {
         let hex_blockhash_blob = "0c0c94debaf805beb3489c722a285c092a32e7c6893abfc7d069699c8326fc3445a749c5276b6200000000602d0d4710e2c2d38da0cce097accdf5dc18b1d34323880c1aae90ab8f6be6e201";
         let bytes = hex::decode(hex).unwrap();
         let block = deserialize::<monero::Block>(&bytes[..]).unwrap();
+        assert_parse_matches_monero(&block.miner_tx.prefix.extra);
         let header = consensus::serialize::<monero::BlockHeader>(&block.header);
         let tx_count = 1 + block.tx_hashes.len() as u64;
         let mut count = consensus::serialize::<VarInt>(&VarInt(tx_count));
@@ -2256,6 +2323,7 @@ mod test {
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         ];
         let raw_extra_field = RawExtraField(bytes);
+        assert_parse_matches_monero(&raw_extra_field);
         let res = ExtraField::try_parse(&raw_extra_field);
         assert!(res.is_err());
         let field = res.unwrap_err();
@@ -2743,5 +2811,96 @@ mod test {
         let claimed = activation + 10;
         let (post_fork, gen_hash) = merge_mined_header_with_aux_proof(&rules, claimed, honest_single_chain_aux_proof());
         verify_header_at_rules_height(&post_fork, &gen_hash, &rules, max(activation, claimed)).unwrap();
+    }
+
+    fn assert_parse_matches_monero(raw: &RawExtraField) {
+        assert_eq!(
+            parse_extra_field(raw),
+            ExtraField::try_parse(raw),
+            "extra field {}",
+            hex::encode(&raw.0)
+        );
+    }
+
+    /// Five `04 80 80 40` sub-fields (an `AdditionalPublickKey` vector claiming 1 048 576 keys) followed by a
+    /// truncated sixth, 200 bytes in all.
+    fn large_vec_length_extra() -> Vec<u8> {
+        let mut chunk = vec![0x04u8, 0x80, 0x80, 0x40];
+        chunk.extend([0x02u8; 32]);
+        let mut extra = Vec::new();
+        for _ in 0..5 {
+            extra.extend(&chunk);
+        }
+        extra.extend(&chunk[..20]);
+        assert_eq!(extra.len(), 200);
+        extra
+    }
+
+    #[test]
+    fn parse_extra_field_matches_monero_on_fixed_vectors() {
+        assert_parse_matches_monero(&RawExtraField(vec![]));
+        assert_parse_matches_monero(&RawExtraField(large_vec_length_extra()));
+
+        let block = deserialize::<monero::Block>(&hex::decode(TEST_BLOCK_TEMPLATE_BLOB).unwrap()).unwrap();
+        assert_parse_matches_monero(&block.miner_tx.prefix.extra);
+
+        // A merge mining tag followed by `0x04` sub-fields that claim more keys than the field holds.
+        let root = Hash::from_slice(&[0x11u8; 32]);
+        let mut bytes = consensus::serialize(&SubField::MergeMining(VarInt(0), root));
+        assert_eq!(bytes.len(), 35);
+        bytes.extend(&large_vec_length_extra()[..148]);
+        let raw = RawExtraField(bytes);
+        assert_parse_matches_monero(&raw);
+        let mut block = block;
+        block.miner_tx.prefix.extra = raw;
+        assert_eq!(extract_aux_merkle_root_from_block(&block).unwrap(), Some(root));
+    }
+
+    #[test]
+    fn parse_extra_field_matches_monero_on_random_inputs() {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+        // Lengths either side of the 32 MiB limit for `u8` and `PublicKey` elements, and a few others.
+        const LENGTHS: [u64; 12] = [
+            0,
+            1,
+            2,
+            31,
+            32,
+            33,
+            255,
+            33_554_432,
+            33_554_433,
+            1_048_576,
+            1_048_577,
+            u64::MAX,
+        ];
+        const TAGS: [u8; 6] = [0x00, 0x01, 0x02, 0x03, 0x04, 0xde];
+
+        let mut rng = StdRng::seed_from_u64(0x00de_c0de);
+        for _ in 0..20_000 {
+            let target_len = rng.random_range(0..=300usize);
+            let mut bytes = Vec::with_capacity(target_len);
+            while bytes.len() < target_len {
+                match rng.random_range(0..7u8) {
+                    0 | 1 => bytes.push(TAGS[rng.random_range(0..TAGS.len())]),
+                    2 => {
+                        let len = if rng.random_bool(0.8) {
+                            LENGTHS[rng.random_range(0..LENGTHS.len())]
+                        } else {
+                            rng.random()
+                        };
+                        bytes.extend(consensus::serialize(&VarInt(len)));
+                    },
+                    3 => bytes.extend([0x80, 0x80, 0x40]),
+                    4 => bytes.extend(iter::repeat_n(0u8, rng.random_range(1..=40))),
+                    5 => bytes.extend((0..rng.random_range(1..=40)).map(|_| rng.random::<u8>())),
+                    _ => bytes.extend([rng.random::<u8>(); 32]),
+                }
+            }
+            // Truncate, often mid sub-field.
+            bytes.truncate(target_len);
+            assert_parse_matches_monero(&RawExtraField(bytes));
+        }
     }
 }

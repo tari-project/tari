@@ -533,6 +533,14 @@ where
                     required_change,
                 )
                 .map(|tx_builder| OutputManagerResponse::TransactionBuilderToSend(Box::new(tx_builder))),
+            OutputManagerRequest::GetReplacementTransactionBuilder {
+                tx_id,
+                replacing,
+                inputs,
+                fee_per_gram,
+            } => self
+                .prepare_replacement_transaction_to_send(tx_id, replacing, &inputs, fee_per_gram)
+                .map(|tx_builder| OutputManagerResponse::TransactionBuilderToSend(Box::new(tx_builder))),
             OutputManagerRequest::GetTransactionBuilderRangeLimitedCoinJoin {
                 tx_id,
                 selection_criteria,
@@ -586,10 +594,11 @@ where
             OutputManagerRequest::ConfirmPendingTransaction {
                 tx_id,
                 tx_id_update,
+                replacing,
                 change_outputs,
             } => {
                 let change_outputs = change_outputs.unwrap_or(Vec::new());
-                self.confirm_encumberance(tx_id, tx_id_update, change_outputs)
+                self.confirm_encumberance(tx_id, tx_id_update, replacing, change_outputs)
                     .map(|_| OutputManagerResponse::PendingTransactionConfirmed)
             },
             OutputManagerRequest::EncumberOutputs { tx_id, commitments } => self
@@ -1307,6 +1316,37 @@ where
         Ok(builder)
     }
 
+    /// See `OutputManagerRequest::GetReplacementTransactionBuilder`.
+    fn prepare_replacement_transaction_to_send(
+        &mut self,
+        tx_id: TxId,
+        replacing: TxId,
+        inputs: &[CompressedCommitment],
+        fee_per_gram: MicroMinotari,
+    ) -> Result<TransactionBuilder<TKeyManagerInterface>, OutputManagerError> {
+        let mut builder = TransactionBuilder::new(
+            self.resources.consensus_constants.clone(),
+            self.resources.key_manager.clone(),
+            self.resources.network,
+        )?;
+        builder
+            .with_fee_per_gram(fee_per_gram)
+            .with_prevent_fee_gt_amount(self.resources.config.prevent_fee_gt_amount);
+        let mut outputs = Vec::with_capacity(inputs.len());
+        for commitment in inputs {
+            let output = self
+                .resources
+                .db
+                .fetch_by_commitment(commitment.clone(), &self.resources.key_manager)?;
+            builder.with_input(output.wallet_output.clone())?;
+            outputs.push(output);
+        }
+        self.resources
+            .db
+            .encumber_replacement_outputs(tx_id, replacing, outputs)?;
+        Ok(builder)
+    }
+
     /// Prepare a Sender Transaction Protocol for a range limited coin-join and fee_per_gram specified. No change output
     /// will be produced.
     pub async fn prepare_range_limited_coin_join_transaction_to_send(
@@ -1642,7 +1682,7 @@ where
 
         // Finalize
         let finalized = builder.build()?;
-        self.confirm_encumberance(finalized.tx_id, None, Vec::new())?;
+        self.confirm_encumberance(finalized.tx_id, None, None, Vec::new())?;
 
         let total_metadata_ephemeral_public_key = aggregated_metadata_ephemeral_public_key_shares +
             output.metadata_signature().ephemeral_pubkey().to_public_key()?;
@@ -1834,7 +1874,7 @@ where
         tx_builder.reserve_sender_offset_keys(&[])?;
 
         let finalized = tx_builder.build()?;
-        self.confirm_encumberance(finalized.tx_id, None, Vec::new())?;
+        self.confirm_encumberance(finalized.tx_id, None, None, Vec::new())?;
         info!(target: LOG_TARGET, "Finalized partial one-side transaction TxId: {} (Trace TxId: 0)", finalized.tx_id);
         let fee = finalized.fee;
         let tx = finalized.transaction;
@@ -1935,7 +1975,7 @@ where
         self.resources
             .db
             .encumber_outputs(finalized.tx_id, input_selection.into_selected(), outputs)?;
-        self.confirm_encumberance(finalized.tx_id, None, Vec::new())?;
+        self.confirm_encumberance(finalized.tx_id, None, None, Vec::new())?;
         trace!(target: LOG_TARGET, "Finalize send-to-self transaction ({}).", finalized.tx_id);
 
         Ok((fee, finalized.transaction, finalized.tx_id))
@@ -1947,6 +1987,7 @@ where
         &mut self,
         tx_id: TxId,
         tx_id_update: Option<TxId>,
+        replacing: Option<TxId>,
         change_outputs: Vec<WalletOutput>,
     ) -> Result<(), OutputManagerError> {
         let mut change = Vec::new();
@@ -1962,7 +2003,7 @@ where
         }
         self.resources
             .db
-            .confirm_encumbered_outputs(tx_id, tx_id_update, change)?;
+            .confirm_encumbered_outputs(tx_id, tx_id_update, replacing, change)?;
         Ok(())
     }
 
@@ -2909,7 +2950,7 @@ where
         self.resources
             .db
             .encumber_outputs(tx_id, src_outputs.clone(), dest_outputs)?;
-        self.confirm_encumberance(tx_id, None, Vec::new())?;
+        self.confirm_encumberance(tx_id, None, None, Vec::new())?;
 
         trace!(
             target: LOG_TARGET,
@@ -3089,7 +3130,7 @@ where
         self.resources
             .db
             .encumber_outputs(tx_id, src_outputs.clone(), dest_outputs)?;
-        self.confirm_encumberance(tx_id, None, Vec::new())?;
+        self.confirm_encumberance(tx_id, None, None, Vec::new())?;
 
         trace!(
             target: LOG_TARGET,
@@ -3231,7 +3272,7 @@ where
         self.resources
             .db
             .encumber_outputs(tx_id, src_outputs.clone(), outputs)?;
-        self.confirm_encumberance(tx_id, None, Vec::new())?;
+        self.confirm_encumberance(tx_id, None, None, Vec::new())?;
 
         trace!(
             target: LOG_TARGET,
@@ -3428,7 +3469,7 @@ where
             self.resources
                 .db
                 .encumber_outputs(finalized.tx_id, Vec::new(), outputs)?;
-            self.confirm_encumberance(finalized.tx_id, None, Vec::new())?;
+            self.confirm_encumberance(finalized.tx_id, None, None, Vec::new())?;
 
             Ok((finalized.tx_id, fee, amount.saturating_sub(fee), finalized.transaction))
         } else {
@@ -3504,7 +3545,7 @@ where
         self.resources
             .db
             .encumber_outputs(finalized.tx_id, vec![db_output], outputs)?;
-        self.confirm_encumberance(finalized.tx_id, None, Vec::new())?;
+        self.confirm_encumberance(finalized.tx_id, None, None, Vec::new())?;
         Ok((finalized.tx_id, fee, amount.saturating_sub(fee), finalized.transaction))
     }
 
