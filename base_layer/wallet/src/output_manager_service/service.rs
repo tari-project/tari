@@ -1494,11 +1494,12 @@ where
 
         let available = builder.get_total_input_value()?;
         let remainder = available.saturating_sub(fee);
-        if fee >= available ||
-            remainder < MicroMinotari::from(self.resources.config.dust_ignore_value) ||
-            (self.resources.config.prevent_fee_gt_amount && fee > remainder)
-        {
+        if fee >= available || remainder < MicroMinotari::from(self.resources.config.dust_ignore_value) {
             return Err(OutputManagerError::FeeExceedsAvailable { available, fee });
+        }
+        // The builder makes this refusal too, but only after the outputs are encumbered
+        if self.resources.config.prevent_fee_gt_amount && fee > remainder {
+            return Err(TransactionBuilderError::FeeGreaterThanAmount { fee, sent: remainder }.into());
         }
 
         self.resources.db.encumber_outputs(tx_id, outputs, vec![])?;

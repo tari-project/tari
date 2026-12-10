@@ -927,6 +927,18 @@ async fn prepare_sweep_to_recipient_checks_maturity_and_fee() {
     );
     assert_eq!(oms.get_unspent_outputs().await.unwrap().len(), 2);
 
+    // A fee above what is sent, with a non-dust remainder, is refused while `prevent_fee_gt_amount` is on
+    let err = sweep(&mature, MicroMinotari::from(6_000)).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            OutputManagerError::TransactionBuilderError(TransactionBuilderError::FeeGreaterThanAmount { fee, sent })
+                if fee == MicroMinotari::from(6_000) && sent == MicroMinotari::from(4_000)
+        ),
+        "got {err:?}"
+    );
+    assert_eq!(oms.get_unspent_outputs().await.unwrap().len(), 2);
+
     let builder = sweep(&mature, minimum).await.unwrap();
     assert_eq!(builder.inputs().len(), 1);
     assert_eq!(oms.get_unspent_outputs().await.unwrap().len(), 1);
