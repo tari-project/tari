@@ -368,13 +368,14 @@ impl<B: BlockchainBackend + 'static> BaseNodeSyncService for BaseNodeSyncRpcServ
             .start_hash
             .try_into()
             .map_err(|_| RpcStatus::bad_request(&"Malformed starting hash received".to_string()))?;
-        let metadata = db.get_chain_metadata().await.rpc_status_internal_error(LOG_TARGET)?;
         let start_header = db
             .fetch_header_by_block_hash(hash)
             .await
             .rpc_status_internal_error(LOG_TARGET)?
             .ok_or_else(|| RpcStatus::not_found("Header not found with given hash"))?;
-        // Header sync stores headers before their block bodies, so a stored header does not mean the block is stored
+        // Header sync stores headers before their block bodies, so a stored header does not mean the block is stored.
+        // The tip is read after the header lookup so that it is at least as recent as the header.
+        let metadata = db.get_chain_metadata().await.rpc_status_internal_error(LOG_TARGET)?;
         if start_header.height > metadata.best_block_height() {
             return Err(RpcStatus::not_found("Requested start block sync hash was not found"));
         }
@@ -399,7 +400,8 @@ impl<B: BlockchainBackend + 'static> BaseNodeSyncService for BaseNodeSyncRpcServ
             .await
             .rpc_status_internal_error(LOG_TARGET)?
             .ok_or_else(|| RpcStatus::not_found("Requested end block sync hash was not found"))?;
-        // Same check as for the start header: the header may be stored without its block body
+        // Same check as for the start header, against a tip read after this header lookup
+        let metadata = db.get_chain_metadata().await.rpc_status_internal_error(LOG_TARGET)?;
         if end_header.height > metadata.best_block_height() {
             return Err(RpcStatus::not_found("Requested end block sync hash was not found"));
         }
