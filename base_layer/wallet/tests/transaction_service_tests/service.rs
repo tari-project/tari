@@ -40,8 +40,8 @@ use minotari_wallet::{
         storage::{
             OutputSource,
             OutputStatus,
-            database::{OutputManagerBackend, OutputManagerDatabase},
-            models::KnownOneSidedPaymentScript,
+            database::{OutputBackendQuery, OutputManagerBackend, OutputManagerDatabase},
+            models::{DbWalletOutput, KnownOneSidedPaymentScript},
             sqlite_db::{OutputManagerSqliteDatabase, ReceivedOutputInfoForBatch, SpentOutputInfoForBatch},
         },
     },
@@ -3577,6 +3577,248 @@ async fn replace_by_fee_fails_when_must_include_utxos_not_found() {
         "Expected OutputManagerError, got: {:?}",
         err
     );
+}
+
+/// Sends 100_000 from a single 1_000_000 input, returning the input and the transaction id.
+async fn replaceable_one_sided_transaction(ts: &mut TransactionServiceNoCommsInterface) -> (WalletOutput, TxId) {
+    let uo = make_input(
+        &mut rand::rng(),
+        MicroMinotari(1_000_000),
+        &OutputFeatures::default(),
+        ts.key_manager_handle.key_manager(),
+    );
+    ts.output_manager_service_handle
+        .add_output(uo.clone(), None)
+        .await
+        .unwrap();
+    ts.oms_db
+        .mark_outputs_as_unspent(vec![(uo.output_hash(), true)])
+        .unwrap();
+    let bob_key_manager = create_new_random_key_manager().await.unwrap();
+    let bob_address = TariAddress::new_dual_address_with_default_features(
+        bob_key_manager.get_view_key().pub_key,
+        bob_key_manager.get_spend_key().pub_key,
+        Network::LocalNet,
+    )
+    .unwrap();
+    let tx_id = ts
+        .transaction_service_handle
+        .send_one_sided_transaction(
+            bob_address,
+            MicroMinotari(100_000),
+            UtxoSelectionCriteria::default(),
+            OutputFeatures::default(),
+            MicroMinotari(5),
+            MemoField::new_empty(),
+        )
+        .await
+        .unwrap();
+    (uo, tx_id)
+}
+
+/// The statuses of the change outputs received in `tx_id`.
+async fn change_statuses(ts: &mut TransactionServiceNoCommsInterface, tx_id: TxId) -> Vec<OutputStatus> {
+    ts.output_manager_service_handle
+        .fetch_outputs_by_tx_id(tx_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|o| o.received_in_tx_id == Some(tx_id))
+        .map(|o| o.status)
+        .collect()
+}
+
+/// The original is left exactly as it was: not cancelled, its input locked to it and its change still pending.
+async fn assert_original_intact(ts: &mut TransactionServiceNoCommsInterface, uo: &WalletOutput, tx_id: TxId) {
+    let original = TransactionDatabase::new(ts.ts_db.clone())
+        .get_completed_transaction_cancelled_or_not(tx_id)
+        .unwrap();
+    assert_eq!(original.cancelled, None);
+    assert_eq!(
+        output_status(ts, uo).await,
+        (OutputStatus::EncumberedToBeSpent, Some(tx_id))
+    );
+    assert_eq!(change_statuses(ts, tx_id).await, vec![
+        OutputStatus::EncumberedToBeReceived
+    ]);
+}
+
+/// A fee increase the original's change cannot pay is refused, and the original is left untouched.
+#[tokio::test]
+async fn replace_by_fee_refuses_a_fee_increase_larger_than_the_change() {
+    let factories = CryptoFactories::default();
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(factories, connection, None).await;
+    let (uo, tx_id) = replaceable_one_sided_transaction(&mut alice).await;
+
+    let result = alice
+        .transaction_service_handle
+        .replace_by_fee(tx_id, MicroMinotari(1_000_000))
+        .await;
+    assert!(
+        matches!(result, Err(TransactionServiceError::FeeIncreaseExceedsChange { .. })),
+        "{result:?}"
+    );
+    assert_original_intact(&mut alice, &uo, tx_id).await;
+}
+
+/// A replacement that fails after its inputs were prepared, here because its fee exceeds the amount sent, leaves the
+/// original untouched.
+#[tokio::test]
+async fn replace_by_fee_failing_to_build_leaves_the_original_intact() {
+    let factories = CryptoFactories::default();
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(factories, connection, None).await;
+    let (uo, tx_id) = replaceable_one_sided_transaction(&mut alice).await;
+
+    let result = alice
+        .transaction_service_handle
+        .replace_by_fee(tx_id, MicroMinotari(150_000))
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(TransactionServiceError::TransactionBuilderError(
+                TransactionBuilderError::FeeGreaterThanAmount { .. }
+            ))
+        ),
+        "{result:?}"
+    );
+    assert_original_intact(&mut alice, &uo, tx_id).await;
+}
+
+/// A replacement that is built but cannot be swapped in, here because a child transaction already spends the
+/// original's change, leaves the original untouched and no short-term lock behind.
+#[tokio::test]
+async fn replace_by_fee_failing_at_the_swap_leaves_the_original_intact() {
+    let factories = CryptoFactories::default();
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(factories, connection, None).await;
+    let (uo, tx_id) = replaceable_one_sided_transaction(&mut alice).await;
+    // Spending a pending change output needs as much available, else the selection reports the funds as pending
+    let spare = make_input(
+        &mut rand::rng(),
+        MicroMinotari(1_000_000),
+        &OutputFeatures::default(),
+        alice.key_manager_handle.key_manager(),
+    );
+    alice
+        .output_manager_service_handle
+        .add_output(spare.clone(), None)
+        .await
+        .unwrap();
+    alice
+        .oms_db
+        .mark_outputs_as_unspent(vec![(spare.output_hash(), true)])
+        .unwrap();
+    let key_manager = alice.key_manager_handle.key_manager();
+    let own_address = TariAddress::new_dual_address_with_default_features(
+        key_manager.get_view_key().pub_key,
+        key_manager.get_spend_key().pub_key,
+        Network::LocalNet,
+    )
+    .unwrap();
+    let child_tx_id = alice
+        .transaction_service_handle
+        .user_pay_for_fee(tx_id, own_address, MicroMinotari(5_000))
+        .await
+        .unwrap();
+    let change_status = |outputs: Vec<DbWalletOutput>| {
+        outputs
+            .into_iter()
+            .filter(|o| o.received_in_tx_id == Some(tx_id))
+            .map(|o| (o.status, o.spent_in_tx_id))
+            .collect::<Vec<_>>()
+    };
+    let change_before = change_status(
+        alice
+            .output_manager_service_handle
+            .fetch_outputs_by_tx_id(tx_id)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(change_before, vec![(
+        OutputStatus::EncumberedToBeSpent,
+        Some(child_tx_id)
+    )]);
+
+    let result = alice
+        .transaction_service_handle
+        .replace_by_fee(tx_id, MicroMinotari(1_000))
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(TransactionServiceError::OutputManagerError(
+                OutputManagerError::OutputManagerStorageError(OutputManagerStorageError::OutputAlreadySpent)
+            ))
+        ),
+        "{result:?}"
+    );
+
+    let original = TransactionDatabase::new(alice.ts_db.clone())
+        .get_completed_transaction_cancelled_or_not(tx_id)
+        .unwrap();
+    assert_eq!(original.cancelled, None);
+    assert_eq!(
+        output_status(&mut alice, &uo).await,
+        (OutputStatus::EncumberedToBeSpent, Some(tx_id))
+    );
+    assert_eq!(
+        change_status(
+            alice
+                .output_manager_service_handle
+                .fetch_outputs_by_tx_id(tx_id)
+                .await
+                .unwrap()
+        ),
+        change_before
+    );
+    let short_term = alice
+        .output_manager_service_handle
+        .get_outputs_by_query(OutputBackendQuery {
+            status: vec![
+                OutputStatus::ShortTermEncumberedToBeSpent,
+                OutputStatus::ShortTermEncumberedToBeReceived,
+            ],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(short_term.is_empty());
+}
+
+/// A replacement takes over the original's input, cancels its change and the original itself.
+#[tokio::test]
+async fn replace_by_fee_moves_the_inputs_and_cancels_the_original() {
+    let factories = CryptoFactories::default();
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(factories, connection, None).await;
+    let (uo, tx_id) = replaceable_one_sided_transaction(&mut alice).await;
+    let fee_increase = MicroMinotari(1_000);
+
+    let new_tx_id = alice
+        .transaction_service_handle
+        .replace_by_fee(tx_id, fee_increase)
+        .await
+        .unwrap();
+
+    let ts_db = TransactionDatabase::new(alice.ts_db.clone());
+    let original = ts_db.get_completed_transaction_cancelled_or_not(tx_id).unwrap();
+    assert_eq!(original.cancelled, Some(TxCancellationReason::Replaced));
+    assert_eq!(original.rejection_reason, Some(format!("Replaced by {new_tx_id}")));
+    assert_eq!(
+        output_status(&mut alice, &uo).await,
+        (OutputStatus::EncumberedToBeSpent, Some(new_tx_id))
+    );
+    assert_eq!(change_statuses(&mut alice, tx_id).await, vec![
+        OutputStatus::CancelledInbound
+    ]);
+    assert_eq!(change_statuses(&mut alice, new_tx_id).await, vec![
+        OutputStatus::EncumberedToBeReceived
+    ]);
+    let replacement = ts_db.get_completed_transaction_cancelled_or_not(new_tx_id).unwrap();
+    assert!(replacement.transaction.body.get_total_fee().unwrap() >= original.fee + fee_increase);
 }
 
 /// Regression test for a bug where `TransactionServiceRequest::SignOneSidedWithdrawMultisigTransaction` re-derived
