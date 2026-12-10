@@ -34,10 +34,10 @@ pub fn protocol_string(tls_enabled: bool) -> String {
 }
 
 #[cfg(feature = "base_node")]
-pub fn is_grpc_loopback(address: &Multiaddr) -> bool {
+pub(crate) fn is_grpc_loopback(address: &Multiaddr) -> bool {
     address.iter().next().is_some_and(|protocol| match protocol {
         Protocol::Ip4(ip) => ip.is_loopback(),
-        Protocol::Ip6(ip) => ip.is_loopback(),
+        Protocol::Ip6(ip) => ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
         Protocol::Dns(name) | Protocol::Dns4(name) | Protocol::Dns6(name) => name.eq_ignore_ascii_case("localhost"),
         _ => false,
     })
@@ -53,12 +53,18 @@ pub fn validate_grpc_auth_transport(
     if tls_enabled || !matches!(authentication, GrpcAuthentication::Basic { .. }) || is_grpc_loopback(address) {
         return Ok(None);
     }
-    let msg = "Basic gRPC authentication on a non-loopback address without TLS exposes credentials in cleartext; \
-               enable TLS, bind to loopback (127.0.0.1, ::1, localhost), or set grpc_require_secure_auth=false";
     if require_secure_auth {
-        Err(msg.to_string())
+        Err(
+            "Basic gRPC authentication on a non-loopback address without TLS exposes credentials in cleartext; enable \
+             TLS, bind to loopback (127.0.0.1, ::1, localhost), or set grpc_require_secure_auth=false"
+                .to_string(),
+        )
     } else {
-        Ok(Some(msg.to_string()))
+        Ok(Some(
+            "Basic gRPC authentication on a non-loopback address without TLS exposes credentials in cleartext; enable \
+             TLS or bind to loopback (127.0.0.1, ::1, localhost) (set grpc_require_secure_auth=true to refuse startup)"
+                .to_string(),
+        ))
     }
 }
 
@@ -88,10 +94,13 @@ mod tests {
             .unwrap()
             .expect("expected warning");
         assert!(warn.contains("cleartext"));
+        assert!(warn.contains("grpc_require_secure_auth=true"));
+        assert!(!warn.contains("grpc_require_secure_auth=false"));
 
         let local_addrs = [
             "/ip4/127.0.0.1/tcp/18142",
             "/ip6/::1/tcp/18142",
+            "/ip6/::ffff:127.0.0.1/tcp/18142",
             "/dns4/localhost/tcp/18142",
         ];
         for local in local_addrs {

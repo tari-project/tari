@@ -291,6 +291,7 @@ pub fn tui_mode(handle: Handle, config: &WalletConfig, mut wallet: WalletSqlite)
             .map_err(|e| ExitError::new(ExitCode::ConfigError, e))?
             {
                 warn!(target: LOG_TARGET, "{warning}");
+                eprintln!("WARNING: {warning}");
             }
             let grpc = WalletGrpcServer::new_with_allow_methods(
                 wallet.clone(),
@@ -461,6 +462,7 @@ pub fn grpc_mode(
             .map_err(|e| ExitError::new(ExitCode::ConfigError, e))?
             {
                 warn!(target: LOG_TARGET, "{warning}");
+                eprintln!("WARNING: {warning}");
             }
 
             let mut tls_identity = None;

@@ -64,6 +64,7 @@ where D: serde::Deserializer<'de> {
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct WalletConfig {
     pub override_from: Option<String>,
     /// DEPRECATED: The p2p config settings
