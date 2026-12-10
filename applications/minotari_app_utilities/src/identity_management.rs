@@ -102,13 +102,7 @@ where
     match load_node_identity(&identity_file, transport_type, persist) {
         Ok(mut id) => {
             id.set_peer_features(peer_features);
-            apply_configured_addresses(
-                &id,
-                identity_file.as_ref(),
-                public_addresses,
-                transport_type,
-                persist,
-            );
+            apply_configured_addresses(&id, identity_file.as_ref(), public_addresses, transport_type, persist);
             Ok(Arc::new(id))
         },
         Err(IdentityError::InvalidPermissions) => Err(invalid_permissions_error(
@@ -137,10 +131,7 @@ where
             Err(ExitError::new(ExitCode::ConfigError, msg))
         },
         Err(e @ (IdentityError::Malformed { .. } | IdentityError::Io(_)))
-            if identity_file
-                .as_ref()
-                .metadata()
-                .is_ok_and(|m| m.permissions().readonly()) =>
+            if is_identity_file_read_only(identity_file.as_ref()) =>
         {
             let msg = format!(
                 "Node identity file '{}' is read-only and could not be loaded ({e}); it will not be replaced.",
@@ -198,12 +189,13 @@ fn apply_configured_addresses(
         .iter()
         .filter(|addr| !filtered_addresses.contains(addr))
         .collect();
-    if persist && identity_file.metadata().is_ok_and(|m| m.permissions().readonly()) {
+    if persist && transport_type != TransportType::Tcp && is_identity_file_read_only(identity_file) {
         if !dropped.is_empty() {
             warn!(
                 target: LOG_TARGET,
-                "Node identity file '{}' is read-only; could not remove unconfigured public addresses {dropped:?}. \
-                 Make the file writable once or add them to p2p.public_addresses.",
+                "Node identity file '{}' cannot be written; keeping unconfigured public addresses {dropped:?} (new \
+                 configured addresses also cannot be persisted while read-only). Make the file and its directory \
+                 writable once or add the addresses to p2p.public_addresses.",
                 identity_file.display(),
             );
         }
@@ -735,6 +727,61 @@ fn has_permissions<P: AsRef<Path>>(path: P, perms: u32) -> io::Result<bool> {
 #[cfg(target_family = "windows")]
 fn has_permissions<P: AsRef<Path>>(_: P, _: u32) -> io::Result<bool> {
     Ok(true)
+}
+
+/// Returns true when saving `path` would fail because the file or its parent directory is not writable (for example
+/// mode `0400`, a `:ro` bind mount or read-only filesystem, `chattr +i`, or a non-writable parent directory).
+fn is_identity_file_read_only(path: &Path) -> bool {
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if target.metadata().is_ok_and(|m| m.permissions().readonly()) {
+        return true;
+    }
+    match fs::OpenOptions::new().write(true).open(&target) {
+        Ok(_) => {},
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            return true;
+        },
+        Err(_) => {},
+    }
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    is_dir_read_only(parent)
+}
+
+#[cfg(target_family = "unix")]
+fn is_dir_read_only(dir: &Path) -> bool {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    if dir.metadata().is_ok_and(|m| m.permissions().readonly()) {
+        return true;
+    }
+    let Ok(c_dir) = CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe extern "C" {
+        fn access(pathname: *const std::ffi::c_char, mode: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // W_OK (2) | X_OK (1): saving writes `<name>.tmp` in `dir` and renames it over the identity file.
+    const W_OK_AND_X_OK: std::ffi::c_int = 3;
+    // SAFETY: `c_dir` is a valid NUL-terminated C string that outlives the `access` call.
+    if unsafe { access(c_dir.as_ptr(), W_OK_AND_X_OK) } != 0 {
+        return matches!(
+            io::Error::last_os_error().kind(),
+            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+        );
+    }
+    false
+}
+
+#[cfg(target_family = "windows")]
+fn is_dir_read_only(dir: &Path) -> bool {
+    dir.metadata().is_ok_and(|m| m.permissions().readonly())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1635,6 +1682,19 @@ mod test {
         assert!(warn_log.contains("writable"), "got: {warn_log}");
         assert!(warn_log.contains("p2p.public_addresses"), "got: {warn_log}");
 
+        // Under TCP, bootstrap does not persist the identity, so even a 0400 file replaces addresses in memory.
+        let loaded_tcp = setup_node_identity(
+            &path,
+            Vec::new(),
+            false,
+            PeerFeatures::COMMUNICATION_NODE,
+            TransportType::Tcp,
+            true,
+        )
+        .unwrap();
+        assert!(loaded_tcp.public_addresses().is_empty());
+        assert_eq!(mtime_and_inode(&path), before);
+
         // Making the file writable once allows the authoritative replace to drop the unconfigured address.
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let writable = setup_node_identity(
@@ -1647,6 +1707,56 @@ mod test {
         )
         .unwrap();
         assert_eq!(writable.public_addresses(), vec![onion]);
+    }
+
+    #[test]
+    fn identity_in_unwritable_directory_keeps_unconfigured_persisted_addresses() {
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        if unsafe { geteuid() } == 0 {
+            return;
+        }
+        let (dir, path) = temp_path();
+        let tcp: Multiaddr = "/ip4/127.0.0.1/tcp/18141".parse().unwrap();
+        let onion: Multiaddr = "/onion3/pd6sf3mqkkkfrn4rk5odgcr2j5sn7m523a4tt7pzy5hrdvhafdgn7ydt:18141"
+            .parse()
+            .unwrap();
+        let id = NodeIdentity::random_multiple_addresses(
+            &mut rand::rng(),
+            vec![tcp.clone(), onion.clone()],
+            PeerFeatures::COMMUNICATION_NODE,
+        );
+        save_as_json(&path, &id).unwrap();
+        assert!(has_permissions(&path, REQUIRED_IDENTITY_PERMS).unwrap());
+        let expected_sig = id.identity_signature_read().clone();
+        let before = mtime_and_inode(&path);
+
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let (load_res, logs) = with_captured_logs(|| {
+            setup_node_identity(
+                &path,
+                Vec::new(),
+                false,
+                PeerFeatures::COMMUNICATION_NODE,
+                TransportType::TcpTor,
+                true,
+            )
+        });
+        let save_res = load_res.as_ref().ok().map(|loaded| save_as_json(&path, &**loaded));
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+        let loaded = load_res.unwrap();
+        save_res.unwrap().unwrap();
+        assert_eq!(loaded.public_addresses(), vec![tcp.clone(), onion]);
+        assert_eq!(*loaded.identity_signature_read(), expected_sig);
+        assert_eq!(mtime_and_inode(&path), before);
+        assert!(
+            logs.iter()
+                .any(|(lvl, msg)| *lvl == Level::Warn && msg.contains(&tcp.to_string())),
+            "expected warning naming unconfigured address, got {logs:?}"
+        );
     }
 
     #[test]
