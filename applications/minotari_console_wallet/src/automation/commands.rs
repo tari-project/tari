@@ -2562,7 +2562,11 @@ pub async fn command_runner(
                 }
                 const WALLET_TLS_FILES: [&str; 4] = ["wallet_ca.pem", "wallet_ca.key", "server.pem", "server.key"];
                 check_target_files_do_not_exist(&config.config_dir, &WALLET_TLS_FILES)?;
-                let sans = if args.sans.is_empty() { default_sans() } else { args.sans };
+                let sans = if args.sans.is_empty() {
+                    default_sans()
+                } else {
+                    args.sans
+                };
                 match generate_self_signed_certs(sans) {
                     Ok((cacert, ca_key, cert, private_key)) => {
                         print_warning();
@@ -2583,7 +2587,7 @@ pub async fn command_runner(
                         println!("Certificates generated successfully.");
                         println!(
                             "To continue configuration copy the `wallet_ca.pem` to the client service's \
-                             `application/config/` directory. Restart the base node with the configuration \
+                             `application/config/` directory. Restart the wallet with the configuration \
                              grpc_tls_enabled=true"
                         );
                         println!();

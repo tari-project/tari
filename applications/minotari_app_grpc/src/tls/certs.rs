@@ -582,12 +582,9 @@ mod tests {
         write_key_to_disk(dir.path().to_path_buf(), "node_ca.key", &ca_key).unwrap();
         write_cert_to_disk(dir.path().to_path_buf(), "server.pem", &cert).unwrap();
         write_key_to_disk(dir.path().to_path_buf(), "server.key", &key).unwrap();
-        renew_leaf(
-            dir.path().to_path_buf(),
-            "node_ca.pem",
-            "node_ca.key",
-            vec!["renewed.example".into()],
-        )
+        renew_leaf(dir.path().to_path_buf(), "node_ca.pem", "node_ca.key", vec![
+            "renewed.example".into(),
+        ])
         .unwrap();
         assert_eq!(fs::read_to_string(dir.path().join("node_ca.pem")).unwrap(), ca);
         assert_eq!(fs::read_to_string(dir.path().join("node_ca.key")).unwrap(), *ca_key);
@@ -680,10 +677,12 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.path().join("server.pem")).unwrap(), cert);
         write_key_to_disk(dir.path().to_path_buf(), "server.key", &key).unwrap();
 
-        // Also test filesystem failure when server.pem is a directory
+        // Also test filesystem failure when server.pem is a directory (passing explicit SANs so publish is reached)
         fs::remove_file(dir.path().join("server.pem")).unwrap();
         fs::create_dir(dir.path().join("server.pem")).unwrap();
-        let dir_res = renew_leaf(dir.path().to_path_buf(), "node_ca.pem", "node_ca.key", vec![]);
+        let dir_res = renew_leaf(dir.path().to_path_buf(), "node_ca.pem", "node_ca.key", vec![
+            "renewed.example".into(),
+        ]);
         assert!(dir_res.is_err());
         assert_eq!(fs::read_to_string(dir.path().join("server.key")).unwrap(), *key);
         for entry in fs::read_dir(dir.path()).unwrap() {

@@ -122,8 +122,9 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   valid credentials, to the methods the operator enabled, is acting for the operator. The operator is responsible
   for the bind address, authentication, TLS and the list of enabled methods. When self-signed TLS certificates are
   generated with `create-tls-certs`, the 10-year CA signing key (`node_ca.key` or `wallet_ca.key`) is retained in the
-  application's config directory (mode `0600` on Unix) so leaf certificates (`server.pem` / `server.key`) can be
-  renewed via `create-tls-certs --renew-leaf` without re-distributing the CA certificate to clients. The operator is
+  application's config directory (mode `0600` on Unix) so the 2-year leaf certificates (`server.pem` / `server.key`) can be
+  renewed via `create-tls-certs --renew-leaf` before expiry (an expired `server.pem` prevents startup while
+  `grpc_tls_enabled = true`) without re-distributing the CA certificate to clients. The operator is
   responsible for the confidentiality of the config directory.
 - **What that means:** An authenticated wallet gRPC client can spend funds, and can release the inputs locked by a
   prepared offline-signing payload with `CancelTransaction`. An authenticated base node gRPC client
