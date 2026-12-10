@@ -120,10 +120,7 @@ impl HttpBody for AuditBody {
     type Data = <Body as HttpBody>::Data;
     type Error = <Body as HttpBody>::Error;
 
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
@@ -499,5 +496,18 @@ mod tests {
             .unwrap();
         assert_eq!(limiter.should_warn(later), Some(10));
         assert_eq!(limiter.should_warn(later), None);
+    }
+
+    #[test]
+    fn sanitize_logged_path_escapes_quotes_and_control_characters() {
+        use crate::authentication::server_auth::sanitize_logged_path;
+
+        let injected = sanitize_logged_path(Some(
+            "/x' peer='10.0.0.1'
+grpc_status='0",
+        ));
+        assert!(!injected.contains('\n'));
+        assert!(injected.contains("\\'"));
+        assert!(injected.contains("\\n"));
     }
 }

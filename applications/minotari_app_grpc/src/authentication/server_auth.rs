@@ -49,10 +49,10 @@ pub(crate) const MAX_BACKOFF: Duration = Duration::from_secs(60);
 pub(crate) const AUTH_FAILURE_WARN_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) const MAX_LOGGED_PATH_LEN: usize = 256;
 
-pub(crate) fn sanitize_logged_path(path: Option<&str>) -> &str {
+pub(crate) fn sanitize_logged_path(path: Option<&str>) -> String {
     match path {
         Some(p) => {
-            if p.len() > MAX_LOGGED_PATH_LEN {
+            let truncated = if p.len() > MAX_LOGGED_PATH_LEN {
                 let mut end = MAX_LOGGED_PATH_LEN;
                 while !p.is_char_boundary(end) && end > 0 {
                     end = end.saturating_sub(1);
@@ -60,9 +60,10 @@ pub(crate) fn sanitize_logged_path(path: Option<&str>) -> &str {
                 p.get(..end).unwrap_or_default()
             } else {
                 p
-            }
+            };
+            truncated.escape_debug().to_string()
         },
-        None => "unknown",
+        None => "unknown".to_string(),
     }
 }
 
@@ -296,7 +297,8 @@ impl ServerAuthCore {
                 now,
             )
         } else if let Some(credentials) = &self.credentials {
-            // Always enforce active IP backoff blocks, including on the health route.
+            // Enforce active IP backoff blocks whenever verify runs (including on the health route when
+            // grpc_health_requires_auth = true).
             if let Some(ip) = tracked_ip {
                 let mut tracker = match self.backoff.lock() {
                     Ok(guard) => guard,

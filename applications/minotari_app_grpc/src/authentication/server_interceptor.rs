@@ -27,7 +27,7 @@ use tonic::{Request, Status, codegen::http::header::AUTHORIZATION, service::Inte
 
 use crate::authentication::server_auth::{PresentedAuthorization, ServerAuthCore};
 
-/// Tonic Interceptor that delegates authentication to `ServerAuthCore`.
+/// Tonic `Interceptor` retained as public API alongside `GrpcAuthLayer`, delegating authentication to `ServerAuthCore`.
 #[derive(Debug, Clone)]
 pub struct ServerAuthenticationInterceptor {
     core: Arc<ServerAuthCore>,

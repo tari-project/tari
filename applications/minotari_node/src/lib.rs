@@ -780,10 +780,14 @@ mod tests {
 
             let endpoint = Endpoint::from_shared(format!("http://127.0.0.1:{port}")).unwrap();
             let mut channel = None;
-            for _ in 0..30 {
+            for _ in 0..250 {
                 if let Ok(ch) = endpoint.connect().await {
                     channel = Some(ch);
                     break;
+                }
+                if server_task.is_finished() {
+                    let res = server_task.await;
+                    panic!("run_grpc exited before accepting connections: {res:?}");
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
