@@ -358,9 +358,11 @@ impl<'a, B: BlockchainBackend + 'static> BlockSynchronizer<'a, B> {
             );
             match self.synchronize_blocks(sync_peer, client, max_latency).await {
                 Ok(_) => {
-                    // Only a peer that itself completes the sync at the raised latency limit avoids its deferred
-                    // short ban; any other peer that exceeded `max_latency` during this sync is short-banned now.
-                    self.deferred_slow_peers.retain(|(id, _)| *id != node_id);
+                    // Only a peer that itself stores blocks and completes the sync at the raised latency limit avoids
+                    // its deferred short ban; an early `Ok` when blocks were already synchronized does not excuse it.
+                    if self.received_valid_block {
+                        self.deferred_slow_peers.retain(|(id, _)| *id != node_id);
+                    }
                     self.ban_deferred_slow_peers().await;
                     self.attempts_without_block.remove(&node_id);
                     return Ok(());
@@ -409,6 +411,7 @@ impl<'a, B: BlockchainBackend + 'static> BlockSynchronizer<'a, B> {
     async fn ban_sync_peer(&mut self, node_id: &NodeId, err: &BlockSyncError) {
         warn!(target: LOG_TARGET, "{err}");
         if let Some(reason) = err.get_ban_reason() {
+            self.deferred_slow_peers.retain(|(id, _)| id != node_id);
             let duration = match reason.ban_duration {
                 BanPeriod::Short => self.config.short_ban_period,
                 BanPeriod::Long => self.config.ban_period,

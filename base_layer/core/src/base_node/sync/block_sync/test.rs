@@ -757,6 +757,7 @@ struct StreamingChainPeer {
     genesis_hash: Vec<u8>,
     chain: Vec<Arc<ChainBlock>>,
     per_block_delay: Duration,
+    empty_body_from_height: Option<u64>,
 }
 
 #[tari_comms::async_trait]
@@ -786,13 +787,17 @@ impl BaseNodeSyncService for StreamingChainPeer {
             .ok_or_else(|| RpcStatus::bad_request("start after end"))?
             .to_vec();
         let delay = self.per_block_delay;
+        let empty_body_from_height = self.empty_body_from_height;
         let (tx, rx) = mpsc::channel(slice.len().saturating_add(1));
         tokio::spawn(async move {
             for block in slice {
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
-                let response = proto::base_node::BlockBodyResponse::try_from(block.block().clone()).unwrap();
+                let mut response = proto::base_node::BlockBodyResponse::try_from(block.block().clone()).unwrap();
+                if empty_body_from_height.is_some_and(|h| block.height() >= h) {
+                    response.body = None;
+                }
                 if tx.send(Ok(response)).await.is_err() {
                     break;
                 }
@@ -854,7 +859,7 @@ async fn connect_streaming_peer(
 }
 
 #[tokio::test]
-async fn slow_peers_are_retried_with_increased_max_latency_without_being_banned() {
+async fn only_completing_slow_peer_avoids_short_ban_after_latency_backoff() {
     let (db, chain_blocks) = chain_headers_ahead_of_blocks(15);
     let genesis_hash = db.fetch_chain_header(0).unwrap().hash().to_vec();
     let tip_claim = claim_for(chain_blocks.last().unwrap());
@@ -867,6 +872,7 @@ async fn slow_peers_are_retried_with_increased_max_latency_without_being_banned(
             genesis_hash: genesis_hash.clone(),
             chain: chain_blocks.clone(),
             per_block_delay: Duration::from_millis(20),
+            empty_body_from_height: None,
         },
         tip_claim.clone(),
     )
@@ -877,6 +883,7 @@ async fn slow_peers_are_retried_with_increased_max_latency_without_being_banned(
             genesis_hash,
             chain: chain_blocks,
             per_block_delay: Duration::from_millis(20),
+            empty_body_from_height: None,
         },
         tip_claim,
     )
@@ -939,6 +946,7 @@ async fn slow_peers_are_short_banned_when_latency_backoff_aborts() {
             genesis_hash: genesis_hash_single,
             chain: chain_single,
             per_block_delay: Duration::from_millis(15),
+            empty_body_from_height: None,
         },
         tip_single_claim,
     )
@@ -985,6 +993,7 @@ async fn slow_peers_are_short_banned_when_latency_backoff_aborts() {
             genesis_hash: genesis_hash_pair.clone(),
             chain: chain_pair.clone(),
             per_block_delay: Duration::from_millis(5),
+            empty_body_from_height: None,
         },
         tip_pair_claim.clone(),
     )
@@ -995,6 +1004,7 @@ async fn slow_peers_are_short_banned_when_latency_backoff_aborts() {
             genesis_hash: genesis_hash_pair,
             chain: chain_pair,
             per_block_delay: Duration::from_millis(5),
+            empty_body_from_height: None,
         },
         tip_pair_claim,
     )
@@ -1041,7 +1051,8 @@ async fn slow_peer_is_short_banned_when_fast_peer_completes_round() {
         StreamingChainPeer {
             genesis_hash: genesis_hash.clone(),
             chain: chain_blocks.clone(),
-            per_block_delay: Duration::from_millis(20),
+            per_block_delay: Duration::from_millis(150),
+            empty_body_from_height: None,
         },
         tip_claim.clone(),
     )
@@ -1052,6 +1063,7 @@ async fn slow_peer_is_short_banned_when_fast_peer_completes_round() {
             genesis_hash,
             chain: chain_blocks,
             per_block_delay: Duration::ZERO,
+            empty_body_from_height: None,
         },
         tip_claim,
     )
@@ -1060,7 +1072,7 @@ async fn slow_peer_is_short_banned_when_fast_peer_completes_round() {
     let fast_id = fast_peer.node_id().clone();
 
     let config = BlockchainSyncConfig {
-        initial_max_sync_latency: Duration::from_millis(5),
+        initial_max_sync_latency: Duration::from_millis(50),
         max_latency_increase: Duration::from_secs(2),
         ..Default::default()
     };
@@ -1093,7 +1105,7 @@ async fn slow_peer_is_short_banned_when_fast_peer_completes_round() {
 }
 
 #[tokio::test]
-async fn slow_peer_that_drops_in_retry_round_is_still_short_banned_when_other_peer_completes() {
+async fn slow_peer_unreachable_in_retry_round_is_still_short_banned_when_other_peer_completes() {
     let (db, chain_blocks) = chain_headers_ahead_of_blocks(15);
     let genesis_hash = db.fetch_chain_header(0).unwrap().hash().to_vec();
     let tip_claim = claim_for(chain_blocks.last().unwrap());
@@ -1106,6 +1118,7 @@ async fn slow_peer_that_drops_in_retry_round_is_still_short_banned_when_other_pe
             genesis_hash: genesis_hash.clone(),
             chain: chain_blocks.clone(),
             per_block_delay: Duration::from_millis(20),
+            empty_body_from_height: None,
         },
         tip_claim.clone(),
     )
@@ -1116,6 +1129,7 @@ async fn slow_peer_that_drops_in_retry_round_is_still_short_banned_when_other_pe
             genesis_hash,
             chain: chain_blocks,
             per_block_delay: Duration::from_millis(20),
+            empty_body_from_height: None,
         },
         tip_claim,
     )
@@ -1177,4 +1191,140 @@ async fn slow_peer_that_drops_in_retry_round_is_still_short_banned_when_other_pe
         ban_reason.contains("exceeded maximum permitted sync latency"),
         "{ban_reason}"
     );
+}
+
+#[tokio::test]
+async fn deferred_slow_peer_hitting_already_synchronized_in_retry_round_is_still_short_banned() {
+    // 10 blocks total: in Round 1, peer_b streams blocks 1..=5 and hits MaxLatencyExceeded; peer_a streams the
+    // remaining blocks 6..=10 (reaching the header tip) and hits MaxLatencyExceeded after committing block 10.
+    // Round 2 tries peer_b first, which immediately hits the "Blocks already synchronized" early Ok(()) without
+    // storing any block (received_valid_block == false) and must still receive its deferred short ban.
+    let (db, chain_blocks) = chain_headers_ahead_of_blocks(10);
+    let genesis_hash = db.fetch_chain_header(0).unwrap().hash().to_vec();
+    let tip_claim = claim_for(chain_blocks.last().unwrap());
+    let (connectivity, connectivity_mock) = create_connectivity_mock();
+    let connectivity_mock = connectivity_mock.spawn();
+
+    let (peer_b, _server_b) = connect_streaming_peer(
+        &connectivity_mock,
+        StreamingChainPeer {
+            genesis_hash: genesis_hash.clone(),
+            chain: chain_blocks.clone(),
+            per_block_delay: Duration::from_millis(20),
+            empty_body_from_height: None,
+        },
+        tip_claim.clone(),
+    )
+    .await;
+    let (peer_a, _server_a) = connect_streaming_peer(
+        &connectivity_mock,
+        StreamingChainPeer {
+            genesis_hash,
+            chain: chain_blocks,
+            per_block_delay: Duration::from_millis(20),
+            empty_body_from_height: None,
+        },
+        tip_claim,
+    )
+    .await;
+    let peer_b_id = peer_b.node_id().clone();
+    let peer_a_id = peer_a.node_id().clone();
+
+    let config = BlockchainSyncConfig {
+        initial_max_sync_latency: Duration::from_millis(1),
+        max_latency_increase: Duration::from_secs(2),
+        ..Default::default()
+    };
+    let short_ban_period = config.short_ban_period;
+    let mut sync_peers = vec![peer_b, peer_a];
+    let mut attempts_without_block = HashMap::new();
+    let mut synchronizer = BlockSynchronizer::new(
+        config,
+        db.clone().into(),
+        connectivity.clone(),
+        &mut sync_peers,
+        Arc::new(MockValidator::new(true)),
+        &mut attempts_without_block,
+    );
+    synchronizer.synchronize().await.unwrap();
+
+    assert_eq!(db.get_height().unwrap(), 10);
+    assert!(sync_peers.is_empty());
+    let banned = banned_peers(connectivity, &connectivity_mock).await;
+    assert_eq!(banned.len(), 2, "{banned:?}");
+    assert!(
+        banned.iter().any(|(id, dur, reason)| {
+            *id == peer_b_id && *dur == short_ban_period && reason.contains("exceeded maximum permitted sync latency")
+        }),
+        "expected peer_b to still be short-banned after zero-block already-synchronized Ok, got {banned:?}"
+    );
+    assert!(
+        banned.iter().any(|(id, dur, reason)| {
+            *id == peer_a_id && *dur == short_ban_period && reason.contains("exceeded maximum permitted sync latency")
+        }),
+        "{banned:?}"
+    );
+}
+
+#[tokio::test]
+async fn deferred_slow_peer_banned_for_other_error_in_retry_round_is_not_banned_twice() {
+    let (db, chain_blocks) = chain_headers_ahead_of_blocks(15);
+    let genesis_hash = db.fetch_chain_header(0).unwrap().hash().to_vec();
+    let tip_claim = claim_for(chain_blocks.last().unwrap());
+    let (connectivity, connectivity_mock) = create_connectivity_mock();
+    let connectivity_mock = connectivity_mock.spawn();
+
+    let (peer_bad, _server_bad) = connect_streaming_peer(
+        &connectivity_mock,
+        StreamingChainPeer {
+            genesis_hash: genesis_hash.clone(),
+            chain: chain_blocks.clone(),
+            per_block_delay: Duration::from_millis(20),
+            empty_body_from_height: Some(6),
+        },
+        tip_claim.clone(),
+    )
+    .await;
+    let (peer_good, _server_good) = connect_streaming_peer(
+        &connectivity_mock,
+        StreamingChainPeer {
+            genesis_hash,
+            chain: chain_blocks,
+            per_block_delay: Duration::from_millis(20),
+            empty_body_from_height: None,
+        },
+        tip_claim,
+    )
+    .await;
+    let peer_bad_id = peer_bad.node_id().clone();
+    let peer_good_id = peer_good.node_id().clone();
+
+    let config = BlockchainSyncConfig {
+        initial_max_sync_latency: Duration::from_millis(1),
+        max_latency_increase: Duration::from_secs(2),
+        ..Default::default()
+    };
+    let long_ban_period = config.ban_period;
+    let mut sync_peers = vec![peer_bad, peer_good];
+    let mut attempts_without_block = HashMap::new();
+    let mut synchronizer = BlockSynchronizer::new(
+        config,
+        db.clone().into(),
+        connectivity.clone(),
+        &mut sync_peers,
+        Arc::new(MockValidator::new(true)),
+        &mut attempts_without_block,
+    );
+    synchronizer.synchronize().await.unwrap();
+
+    assert_eq!(db.get_height().unwrap(), 15);
+    assert_eq!(sync_peers.len(), 1);
+    assert_eq!(sync_peers.first().map(SyncPeer::node_id), Some(&peer_good_id));
+    let banned = banned_peers(connectivity, &connectivity_mock).await;
+    let [(banned_peer, ban_duration, ban_reason)] = banned.as_slice() else {
+        panic!("expected peer_bad to be banned exactly once (without a second deferred short ban), got {banned:?}");
+    };
+    assert_eq!(*banned_peer, peer_bad_id);
+    assert_eq!(*ban_duration, long_ban_period);
+    assert!(ban_reason.contains("Peer sent empty block"), "{ban_reason}");
 }
