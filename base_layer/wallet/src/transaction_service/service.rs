@@ -4787,9 +4787,9 @@ where
             total_amount
         );
 
-        // Only outputs the parent itself created: those received in it, or in a record of the same send (one per
-        // recipient). A body that merely lists a wallet output does not make it the parent's to spend.
-        let parent_kernel = original_transaction.transaction.first_kernel_excess_sig();
+        // Only outputs the parent itself created: those received in it, or in another unmined record of the same
+        // transaction (one per recipient). A body that merely lists a wallet output, even under a copied kernel, does
+        // not make it the parent's to spend.
         for output in self
             .resources
             .output_manager_service
@@ -4799,9 +4799,7 @@ where
             let received_in = output
                 .received_in_tx_id
                 .and_then(|id| self.db.get_completed_transaction(id).ok());
-            if parent_kernel.is_none() ||
-                received_in.is_none_or(|tx| tx.transaction.first_kernel_excess_sig() != parent_kernel)
-            {
+            if received_in.is_none_or(|tx| tx.status.is_mined() || tx.transaction != original_transaction.transaction) {
                 return Err(TransactionServiceError::InvalidArgument(format!(
                     "Output {} was not received in transaction {tx_id}",
                     output.commitment.to_hex()

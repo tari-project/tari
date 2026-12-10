@@ -4454,6 +4454,75 @@ async fn user_pay_for_fee_refuses_an_output_the_parent_did_not_create() {
     }
 }
 
+/// A parent that copies the kernel of an earlier, mined send and lists that send's change still cannot sweep it: the
+/// change was received in a different, mined transaction.
+#[tokio::test]
+async fn user_pay_for_fee_refuses_an_output_of_a_mined_transaction_with_a_copied_kernel() {
+    let (mut alice, earlier_tx_id, change) = pay_for_fee_parent(&[1_000_000, 2_000_000]).await;
+    let earlier = alice
+        .transaction_service_handle
+        .get_completed_transaction(earlier_tx_id)
+        .await
+        .unwrap();
+    TransactionDatabase::new(alice.ts_db.clone())
+        .set_transaction_mined_height(
+            earlier_tx_id,
+            10,
+            FixedHash::zero(),
+            0,
+            true,
+            LegacyTransactionStatus::MinedConfirmed,
+            10,
+        )
+        .unwrap();
+    alice.oms_db.mark_outputs_as_unspent(vec![(change.hash, true)]).unwrap();
+
+    // One record with the earlier body verbatim, one with the same kernel and an output of its own added
+    let extra = make_input(
+        &mut rand::rng(),
+        MicroMinotari(5_000),
+        &OutputFeatures::default(),
+        alice.key_manager_handle.key_manager(),
+    );
+    let mut altered = earlier.clone();
+    altered
+        .transaction
+        .body
+        .add_output(extra.to_transaction_output().unwrap());
+    let dest = TariAddress::new_dual_address_with_default_features(
+        CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng())),
+        CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng())),
+        Network::LocalNet,
+    )
+    .unwrap();
+    for mut forged in [earlier, altered] {
+        forged.tx_id = TxId::new_random();
+        alice
+            .ts_db
+            .write(WriteOperation::Insert(DbKeyValuePair::CompletedTransaction(
+                forged.tx_id,
+                Box::new(forged.clone()),
+            )))
+            .unwrap();
+        let result = alice
+            .transaction_service_handle
+            .user_pay_for_fee(forged.tx_id, dest.clone(), MicroMinotari(1_000))
+            .await;
+        assert!(
+            matches!(result, Err(TransactionServiceError::InvalidArgument(_))),
+            "got {result:?}"
+        );
+    }
+
+    let after = alice
+        .output_manager_service_handle
+        .get_outputs_by_commitments(vec![change.commitment.clone()])
+        .await
+        .unwrap();
+    assert_eq!(after[0].status, OutputStatus::Unspent);
+    assert_eq!(after[0].spent_in_tx_id, None);
+}
+
 /// Each recipient of a multi-recipient send has its own record of the one transaction, and pay-for-fee works from
 /// any of them, though the change is received only under the first.
 #[tokio::test]
