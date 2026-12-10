@@ -4787,6 +4787,28 @@ where
             total_amount
         );
 
+        // Only outputs the parent itself created: those received in it, or in a record of the same send (one per
+        // recipient). A body that merely lists a wallet output does not make it the parent's to spend.
+        let parent_kernel = original_transaction.transaction.first_kernel_excess_sig();
+        for output in self
+            .resources
+            .output_manager_service
+            .get_outputs_by_commitments(spendable_outputs.clone())
+            .await?
+        {
+            let received_in = output
+                .received_in_tx_id
+                .and_then(|id| self.db.get_completed_transaction(id).ok());
+            if parent_kernel.is_none() ||
+                received_in.is_none_or(|tx| tx.transaction.first_kernel_excess_sig() != parent_kernel)
+            {
+                return Err(TransactionServiceError::InvalidArgument(format!(
+                    "Output {} was not received in transaction {tx_id}",
+                    output.commitment.to_hex()
+                )));
+            }
+        }
+
         // The output manager refuses a fee the outputs cannot pay before anything is encumbered
         let new_tx_id = self
             .send_one_sided_or_stealth(

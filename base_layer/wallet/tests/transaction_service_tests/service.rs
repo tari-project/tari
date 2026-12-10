@@ -4395,6 +4395,123 @@ async fn user_pay_for_fee_refuses_a_fee_the_change_cannot_pay() {
     assert_eq!(after[0].spent_in_tx_id, None);
 }
 
+/// A parent body that lists one of the wallet's other outputs does not make that output the parent's to sweep: only
+/// outputs received in the parent's own send are, and anything else is refused before an output is encumbered.
+#[tokio::test]
+async fn user_pay_for_fee_refuses_an_output_the_parent_did_not_create() {
+    let (mut alice, parent_tx_id, change) = pay_for_fee_parent(&[1_000_000, 2_000_000]).await;
+    let unrelated = alice.output_manager_service_handle.get_unspent_outputs().await.unwrap();
+    assert_eq!(unrelated.len(), 1);
+    let unrelated = &unrelated[0];
+
+    // A record of the parent's send whose body also lists the unrelated output
+    let mut tampered = alice
+        .transaction_service_handle
+        .get_completed_transaction(parent_tx_id)
+        .await
+        .unwrap();
+    tampered.tx_id = TxId::new_random();
+    tampered
+        .transaction
+        .body
+        .add_output(unrelated.wallet_output.to_transaction_output().unwrap());
+    alice
+        .ts_db
+        .write(WriteOperation::Insert(DbKeyValuePair::CompletedTransaction(
+            tampered.tx_id,
+            Box::new(tampered.clone()),
+        )))
+        .unwrap();
+
+    let dest = TariAddress::new_dual_address_with_default_features(
+        CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng())),
+        CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng())),
+        Network::LocalNet,
+    )
+    .unwrap();
+    let result = alice
+        .transaction_service_handle
+        .user_pay_for_fee(tampered.tx_id, dest, MicroMinotari(1_000))
+        .await;
+    assert!(
+        matches!(result, Err(TransactionServiceError::InvalidArgument(_))),
+        "got {result:?}"
+    );
+
+    let after = alice
+        .output_manager_service_handle
+        .get_outputs_by_commitments(vec![change.commitment.clone(), unrelated.commitment.clone()])
+        .await
+        .unwrap();
+    for output in after {
+        assert_eq!(output.spent_in_tx_id, None);
+        let expected = if output.commitment == change.commitment {
+            OutputStatus::EncumberedToBeReceived
+        } else {
+            OutputStatus::Unspent
+        };
+        assert_eq!(output.status, expected);
+    }
+}
+
+/// Each recipient of a multi-recipient send has its own record of the one transaction, and pay-for-fee works from
+/// any of them, though the change is received only under the first.
+#[tokio::test]
+async fn user_pay_for_fee_works_from_a_later_recipient_record() {
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(CryptoFactories::default(), connection, None).await;
+    let uo = make_input(
+        &mut rand::rng(),
+        MicroMinotari(1_000_000),
+        &OutputFeatures::default(),
+        alice.key_manager_handle.key_manager(),
+    );
+    alice
+        .output_manager_service_handle
+        .add_output(uo.clone(), None)
+        .await
+        .unwrap();
+    alice
+        .oms_db
+        .mark_outputs_as_unspent(vec![(uo.output_hash(), true)])
+        .unwrap();
+    let mut destinations = Vec::new();
+    for _ in 0..2 {
+        let key_manager = create_new_random_key_manager().await.unwrap();
+        let address = TariAddress::new_dual_address_with_default_features(
+            key_manager.get_view_key().pub_key,
+            key_manager.get_spend_key().pub_key,
+            Network::LocalNet,
+        )
+        .unwrap();
+        destinations.push((address, MicroMinotari(100_000), MemoField::new_empty()));
+    }
+    let tx_ids = alice
+        .transaction_service_handle
+        .send_one_sided_multi_recipient_transaction(
+            destinations.clone(),
+            UtxoSelectionCriteria::default(),
+            OutputFeatures::default(),
+            MicroMinotari(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tx_ids.len(), 2);
+
+    let child_tx_id = alice
+        .transaction_service_handle
+        .user_pay_for_fee(tx_ids[1], destinations[0].0.clone(), MicroMinotari(1_000))
+        .await
+        .unwrap();
+    let child = alice
+        .transaction_service_handle
+        .get_completed_transaction(child_tx_id)
+        .await
+        .unwrap();
+    assert_eq!(child.transaction.body.inputs().len(), 1);
+    assert_eq!(child.transaction.body.get_total_fee().unwrap(), MicroMinotari(1_000));
+}
+
 /// Regression test for a bug where `TransactionServiceRequest::SignOneSidedWithdrawMultisigTransaction` re-derived
 /// a fresh `TariKeyId::DHCommitmentMask{ private_key: view_key, public_key: sender_offset_public_key }` for every
 /// withdrawn input, instead of using the key id already attached to the `WalletOutput`
