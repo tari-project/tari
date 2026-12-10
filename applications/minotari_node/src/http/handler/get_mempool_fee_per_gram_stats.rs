@@ -120,7 +120,6 @@ mod tests {
             panic!("expected error for count=21");
         };
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        let err_json = serde_json::to_value(&err).unwrap();
-        assert_eq!(err_json["error"], "count must be less than or equal to 20");
+        assert_eq!(err.error, "count must be less than or equal to 20");
     }
 }
