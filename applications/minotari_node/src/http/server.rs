@@ -56,6 +56,7 @@ use crate::{
             __path_get_tip_info,
             __path_sync_utxos_by_block,
         },
+        heavy_route::{ConnectionAbort, HeavyRouteLimits},
     },
 };
 
@@ -81,7 +82,7 @@ const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Pause after a failed accept (e.g. out of file descriptors), so the loop does not spin
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 /// The least time between two log lines of the same kind
-const LOG_INTERVAL: Duration = Duration::from_secs(10);
+pub(crate) const LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -174,6 +175,7 @@ impl<S: BaseNodeWalletQueryService> Server<S> {
             .layer(Extension(self.query_service.clone()))
             .layer(Extension(self.mempool_handle.clone()))
             .layer(Extension(Arc::new(handler::json_rpc::JsonRpcLimits::default())))
+            .layer(Extension(Arc::new(HeavyRouteLimits::default())))
             .layer(Extension(Arc::new(self.cache_cfg.clone())));
         let listen_ip = self.listen_ip;
         let address = SocketAddr::new(listen_ip, port);
@@ -188,7 +190,7 @@ impl<S: BaseNodeWalletQueryService> Server<S> {
 }
 
 /// Limits of the accept loop, in a struct so tests can shorten them
-struct ConnectionLimits {
+pub(crate) struct ConnectionLimits {
     max_connections: usize,
     header_read_timeout: Duration,
     idle_keep_alive_timeout: Duration,
@@ -211,7 +213,12 @@ impl Default for ConnectionLimits {
 /// Serves HTTP/1.1 on `listener` until `shutdown_signal`, with at most `max_connections` open at once. When full it
 /// stops accepting, so further clients wait in the listen backlog. On shutdown, connections still open after the grace
 /// period are closed before this returns.
-async fn serve(listener: TcpListener, router: Router, mut shutdown_signal: ShutdownSignal, limits: ConnectionLimits) {
+pub(crate) async fn serve(
+    listener: TcpListener,
+    router: Router,
+    mut shutdown_signal: ShutdownSignal,
+    limits: ConnectionLimits,
+) {
     let connections = Arc::new(Semaphore::new(limits.max_connections));
     let graceful = GracefulShutdown::new();
     let mut builder = http1::Builder::new();
@@ -269,21 +276,32 @@ async fn serve(listener: TcpListener, router: Router, mut shutdown_signal: Shutd
         // Best effort: it only fails for a connection that is already gone
         let _ignore = stream.set_nodelay(true);
         let stream = TimedIo::new(stream, &limits, stall_log.clone(), header_log.clone());
+        let abort = ConnectionAbort::default();
         let service = TrackRequests {
-            inner: TowerToHyperService::new(router.clone().layer(Extension(ConnectInfo(remote_addr)))),
+            inner: TowerToHyperService::new(
+                router
+                    .clone()
+                    .layer(Extension(ConnectInfo(remote_addr)))
+                    .layer(Extension(abort.clone())),
+            ),
             requests: stream.requests.clone(),
         };
         let connection = graceful.watch(builder.serve_connection(TokioIo::new(stream), service));
         let idle_log = idle_log.clone();
         tasks.spawn(async move {
-            if let Err(e) = connection.await &&
-                e.is_timeout() &&
-                let Some(suppressed) = idle_log.should_warn()
-            {
-                debug!(
-                    target: LOG_TARGET,
-                    "Closed idle wallet query HTTP keep-alive connections ({suppressed} similar not logged)"
-                );
+            tokio::select! {
+                result = connection => {
+                    if result.is_err_and(|e| e.is_timeout()) &&
+                        let Some(suppressed) = idle_log.should_warn()
+                    {
+                        debug!(
+                            target: LOG_TARGET,
+                            "Closed idle wallet query HTTP keep-alive connections ({suppressed} similar not logged)"
+                        );
+                    }
+                },
+                // Dropping the connection closes it
+                () = abort.0.notified() => {},
             }
             drop(permit);
         });
@@ -475,7 +493,7 @@ impl AsyncWrite for TimedIo {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Instant;
 
     use tari_common::configuration::Network;
@@ -496,10 +514,10 @@ mod tests {
 
     use super::*;
 
-    const SHORT: Duration = Duration::from_millis(500);
-    const LONG: Duration = Duration::from_secs(30);
+    pub(crate) const SHORT: Duration = Duration::from_millis(500);
+    pub(crate) const LONG: Duration = Duration::from_secs(30);
     /// Upper bound for what is expected after a shortened timeout, generous for loaded machines
-    const SLACK: Duration = Duration::from_secs(10);
+    pub(crate) const SLACK: Duration = Duration::from_secs(10);
 
     fn limits(max_connections: usize, header_read_timeout: Duration) -> ConnectionLimits {
         ConnectionLimits {
@@ -511,6 +529,14 @@ mod tests {
         }
     }
 
+    /// One connection at a time, closed once its writes stall for `write_stall_timeout`
+    pub(crate) fn stall_limits(write_stall_timeout: Duration) -> ConnectionLimits {
+        ConnectionLimits {
+            write_stall_timeout,
+            ..limits(1, LONG)
+        }
+    }
+
     fn ok_router() -> Router {
         Router::new()
             .route("/", get(|| async { "ok" }))
@@ -519,7 +545,7 @@ mod tests {
             .route("/big", get(|| async { "x".repeat(64 * 1024 * 1024) }))
     }
 
-    async fn start(router: Router, limits: ConnectionLimits) -> (SocketAddr, Shutdown, JoinHandle<()>) {
+    pub(crate) async fn start(router: Router, limits: ConnectionLimits) -> (SocketAddr, Shutdown, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let shutdown = Shutdown::new();
@@ -527,14 +553,14 @@ mod tests {
         (address, shutdown, server)
     }
 
-    async fn send(stream: &mut TcpStream, request: &str) {
+    pub(crate) async fn send(stream: &mut TcpStream, request: &str) {
         stream.write_all(request.as_bytes()).await.unwrap();
     }
 
     const GET_ROOT: &str = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
 
     /// Reads until the server has sent `until`, or `within` passes
-    async fn read_until(stream: &mut TcpStream, until: &str, within: Duration) -> Option<String> {
+    pub(crate) async fn read_until(stream: &mut TcpStream, until: &str, within: Duration) -> Option<String> {
         let mut response = Vec::new();
         timeout(within, async {
             let mut buf = [0u8; 1024];
@@ -752,7 +778,9 @@ mod tests {
         drop(timeout(LONG, writer).await);
     }
 
-    fn query_service(mempool: MempoolHandle) -> Arc<tari_core::base_node::rpc::query_service::Service<TempDatabase>> {
+    pub(crate) fn query_service(
+        mempool: MempoolHandle,
+    ) -> Arc<tari_core::base_node::rpc::query_service::Service<TempDatabase>> {
         let db = AsyncBlockchainDb::from(create_new_blockchain_with_network(Network::LocalNet));
         let (state_tx, _state_rx) = broadcast::channel(10);
         let (_status_tx, status_rx) = watch::channel(StatusInfo::new());

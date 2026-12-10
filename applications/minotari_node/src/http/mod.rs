@@ -16,6 +16,7 @@ use tari_shutdown::ShutdownSignal;
 pub mod handler;
 
 mod cache_config;
+pub mod heavy_route;
 pub mod server;
 pub use cache_config::HttpCacheConfig;
 
