@@ -32,7 +32,15 @@ use minotari_wallet::{
     output_manager_service::{
         RangeLimit,
         UtxoSelectionCriteria,
+        UtxoSelectionFilter,
         error::OutputManagerStorageError,
+        exclusive_spend_migration::{
+            EXCLUSIVE_SPEND_MIGRATION_KEY,
+            EXCLUSIVE_SPEND_PENDING_TXS_KEY,
+            ExclusiveSpendMigrationOutcome,
+            ExclusiveSpendMigrationSummary,
+            run_exclusive_spend_migration,
+        },
         invalid_mask_migration::{
             INVALID_MASK_MIGRATION_KEY,
             INVALID_MASK_PENDING_TXS_KEY,
@@ -69,13 +77,14 @@ use tari_common_sqlite::sqlite_connection_pool::PooledDbConnection;
 use tari_common_types::{
     tari_address::TariAddress,
     transaction::{LegacyTransactionStatus, TransactionDirection, TxId},
-    types::{FixedHash, HashOutput, PrivateKey},
+    types::{CompressedCommitment, CompressedPublicKey, FixedHash, HashOutput, PrivateKey},
 };
 use tari_crypto::keys::SecretKey;
+use tari_script::{Opcode, TariScript};
 use tari_transaction_components::{
     MicroMinotari,
-    key_manager::TariKeyId,
-    transaction_components::{MemoField, OutputFeatures, Transaction, memo_field::TxType},
+    key_manager::{TariKeyId, TransactionKeyManagerInterface},
+    transaction_components::{EncryptedData, MemoField, OutputFeatures, OutputType, Transaction, memo_field::TxType},
 };
 use tari_transaction_key_manager::legacy_key_manager::{
     LegacyTariKeyId,
@@ -84,7 +93,10 @@ use tari_transaction_key_manager::legacy_key_manager::{
 };
 use tari_utilities::{ByteArray, SafePassword, hex::Hex};
 
-use crate::support::{data::get_temp_sqlite_database_connection, utils::make_input};
+use crate::support::{
+    data::get_temp_sqlite_database_connection,
+    utils::{OutputShape, add_shaped_output, make_input},
+};
 
 #[allow(clippy::too_many_lines)]
 pub async fn test_db_backend<T: OutputManagerBackend + 'static>(backend: T) {
@@ -1324,6 +1336,223 @@ fn add_mask_test_output<KM: LegacyTransactionKeyManagerInterface>(
     kmo
 }
 
+/// A multisig deposit, or an output of a type the wallet does not receive funds in, stays stored but is not counted
+/// as available: the wallet cannot spend it alone.
+#[tokio::test]
+async fn test_only_spendable_outputs_are_available_balance() {
+    use tari_transaction_components::transaction_components::OutputType;
+
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let db = OutputManagerDatabase::new(OutputManagerSqliteDatabase::new(connection));
+    let key_manager = create_new_random_key_manager().await.unwrap();
+    for (value, source, output_type) in [
+        (1000, OutputSource::Standard, OutputType::Standard),
+        (5000, OutputSource::Multisig, OutputType::Standard),
+        (7000, OutputSource::Standard, OutputType::ValidatorNodeRegistration),
+    ] {
+        let uo = make_input(
+            &mut rand::rng(),
+            MicroMinotari::from(value),
+            &OutputFeatures {
+                output_type,
+                ..Default::default()
+            },
+            key_manager.key_manager(),
+        );
+        let kmo = DbWalletOutput::from_wallet_output(uo, None, source, None, None);
+        db.add_unspent_output(kmo.clone(), &key_manager).unwrap();
+        db.mark_outputs_as_unspent(vec![(kmo.hash, true)]).unwrap();
+    }
+    for tip in [None, Some(100)] {
+        assert_eq!(
+            db.get_balance(tip).unwrap().available_balance,
+            MicroMinotari::from(1000)
+        );
+    }
+    assert_eq!(db.fetch_all_unspent_outputs(&key_manager).unwrap().len(), 3);
+}
+
+/// Selecting specific outputs, an empty list of them, or a must-include list never returns a multisig deposit or an
+/// output of a type the wallet does not receive funds in.
+#[tokio::test]
+async fn test_specific_outputs_only_selects_spendable_outputs() {
+    use tari_transaction_components::transaction_components::OutputType;
+
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let db = OutputManagerDatabase::new(OutputManagerSqliteDatabase::new(connection));
+    let key_manager = create_new_random_key_manager().await.unwrap();
+    let mut commitments = Vec::new();
+    for (value, source, output_type) in [
+        (1000, OutputSource::Standard, OutputType::Standard),
+        (5000, OutputSource::Multisig, OutputType::Standard),
+        (7000, OutputSource::Standard, OutputType::ValidatorNodeRegistration),
+    ] {
+        let uo = make_input(
+            &mut rand::rng(),
+            MicroMinotari::from(value),
+            &OutputFeatures {
+                output_type,
+                ..Default::default()
+            },
+            key_manager.key_manager(),
+        );
+        let kmo = DbWalletOutput::from_wallet_output(uo, None, source, None, None);
+        db.add_unspent_output(kmo.clone(), &key_manager).unwrap();
+        db.mark_outputs_as_unspent(vec![(kmo.hash, true)]).unwrap();
+        commitments.push(kmo.commitment);
+    }
+    let must_include = UtxoSelectionCriteria {
+        filter: UtxoSelectionFilter::MustInclude {
+            commitments: commitments.clone(),
+        },
+        ..Default::default()
+    };
+    // An amount the must-include outputs cover, so nothing else is added to them
+    let selected = db
+        .fetch_unspent_outputs_for_spending(&must_include, MicroMinotari::from(1), None, &key_manager)
+        .unwrap();
+    assert_eq!(
+        selected.iter().map(|o| o.wallet_output.value()).collect::<Vec<_>>(),
+        vec![MicroMinotari::from(1000)]
+    );
+    for list in [commitments, vec![]] {
+        let selected = db
+            .fetch_unspent_outputs_for_spending(
+                &UtxoSelectionCriteria::specific(list),
+                MicroMinotari::zero(),
+                None,
+                &key_manager,
+            )
+            .unwrap();
+        assert_eq!(
+            selected.iter().map(|o| o.wallet_output.value()).collect::<Vec<_>>(),
+            vec![MicroMinotari::from(1000)]
+        );
+    }
+}
+
+/// A multisig deposit, or an output of a type the wallet does not receive funds in, is not counted in any incoming
+/// balance, time locked or pending.
+#[tokio::test]
+async fn test_only_spendable_outputs_are_time_locked_or_pending_balance() {
+    use tari_transaction_components::transaction_components::OutputType;
+
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let db = OutputManagerDatabase::new(OutputManagerSqliteDatabase::new(connection.clone()));
+    let key_manager = create_new_random_key_manager().await.unwrap();
+    for (source, output_type) in [
+        (OutputSource::Standard, OutputType::Standard),
+        (OutputSource::Multisig, OutputType::Standard),
+        (OutputSource::Standard, OutputType::ValidatorNodeRegistration),
+    ] {
+        for (value, maturity, status) in [
+            (1000, 1000, OutputStatus::Unspent),
+            (2000, 0, OutputStatus::UnspentMinedUnconfirmed),
+        ] {
+            let uo = make_input(
+                &mut rand::rng(),
+                MicroMinotari::from(value),
+                &OutputFeatures {
+                    maturity,
+                    output_type,
+                    ..Default::default()
+                },
+                key_manager.key_manager(),
+            );
+            let kmo = DbWalletOutput::from_wallet_output(uo, None, source, None, None);
+            db.add_unspent_output(kmo.clone(), &key_manager).unwrap();
+            let mut conn = connection.get_pooled_connection().unwrap();
+            diesel::update(outputs::table.filter(outputs::commitment.eq(&kmo.commitment.to_vec())))
+                .set(outputs::status.eq(status as i32))
+                .execute(&mut conn)
+                .unwrap();
+        }
+    }
+    let balance = db.get_balance(Some(100)).unwrap();
+    assert_eq!(balance.time_locked_balance, Some(MicroMinotari::from(1000)));
+    assert_eq!(balance.pending_incoming_balance, MicroMinotari::from(2000));
+}
+
+/// An output with a `Nop` script is only counted and selected when the user imported it.
+#[tokio::test]
+async fn test_nop_script_outputs_only_count_when_imported() {
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let db = OutputManagerDatabase::new(OutputManagerSqliteDatabase::new(connection.clone()));
+    let key_manager = create_new_random_key_manager().await.unwrap();
+    for (value, source) in [(1000, OutputSource::Standard), (3000, OutputSource::Imported)] {
+        let uo = make_input(
+            &mut rand::rng(),
+            MicroMinotari::from(value),
+            &OutputFeatures::default(),
+            key_manager.key_manager(),
+        );
+        let kmo = DbWalletOutput::from_wallet_output(uo, None, source, None, None);
+        db.add_unspent_output(kmo.clone(), &key_manager).unwrap();
+        db.mark_outputs_as_unspent(vec![(kmo.hash, true)]).unwrap();
+        let mut conn = connection.get_pooled_connection().unwrap();
+        diesel::update(outputs::table.filter(outputs::commitment.eq(&kmo.commitment.to_vec())))
+            .set(outputs::script.eq(vec![0x73u8]))
+            .execute(&mut conn)
+            .unwrap();
+    }
+    for tip in [None, Some(100)] {
+        assert_eq!(
+            db.get_balance(tip).unwrap().available_balance,
+            MicroMinotari::from(3000)
+        );
+    }
+    let selected = db
+        .fetch_unspent_outputs_for_spending(
+            &UtxoSelectionCriteria::default(),
+            MicroMinotari::zero(),
+            None,
+            &key_manager,
+        )
+        .unwrap();
+    assert_eq!(
+        selected.iter().map(|o| o.wallet_output.value()).collect::<Vec<_>>(),
+        vec![MicroMinotari::from(3000)]
+    );
+}
+
+/// Range-limited selection and the coin bucket counts leave a multisig deposit out, like every other selection.
+#[tokio::test]
+async fn test_multisig_outputs_are_not_range_selected_or_counted() {
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let db = OutputManagerDatabase::new(OutputManagerSqliteDatabase::new(connection));
+    let key_manager = create_new_random_key_manager().await.unwrap();
+    for (value, source) in [(1000, OutputSource::Standard), (500, OutputSource::Multisig)] {
+        let uo = make_input(
+            &mut rand::rng(),
+            MicroMinotari::from(value),
+            &OutputFeatures::default(),
+            key_manager.key_manager(),
+        );
+        let kmo = DbWalletOutput::from_wallet_output(uo, None, source, None, None);
+        db.add_unspent_output(kmo.clone(), &key_manager).unwrap();
+        db.mark_outputs_as_unspent(vec![(kmo.hash, true)]).unwrap();
+    }
+    let (selected, total) = db
+        .get_range_limited_outputs_for_spending(
+            &UtxoSelectionCriteria {
+                range_limit: Some(RangeLimit {
+                    range: 0u64..10_000,
+                    transaction_input_limit: 10,
+                    target_minimum_amount: 1,
+                }),
+                ..Default::default()
+            },
+            None,
+            &key_manager,
+        )
+        .unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(total, MicroMinotari::from(1000));
+    let buckets = db.count_outputs_in_ranges(vec![0..10_000], None).unwrap();
+    assert_eq!(buckets[0].number_of_outputs, 1);
+    assert_eq!(buckets[0].total_value, 1000);
+}
+
 /// Only outputs whose commitment does not open to their stored value and mask (or whose mask cannot be checked) are
 /// marked Invalid, the completion flag is set, and a second run is a no-op.
 #[tokio::test]
@@ -1793,11 +2022,15 @@ async fn test_invalid_mask_migration_cancels_coupled_transactions() {
 
     // Cancelling again is a no-op
     assert_eq!(
-        tx_db.cancel_for_invalid_encrypted_value(2u64.into()).unwrap(),
+        tx_db
+            .cancel_for_invalid_output(2u64.into(), TxCancellationReason::InvalidEncryptedValue)
+            .unwrap(),
         InvalidOutputTxOutcome::AlreadyCancelled
     );
     assert_eq!(
-        tx_db.cancel_for_invalid_encrypted_value(3u64.into()).unwrap(),
+        tx_db
+            .cancel_for_invalid_output(3u64.into(), TxCancellationReason::InvalidEncryptedValue)
+            .unwrap(),
         InvalidOutputTxOutcome::AlreadyCancelled
     );
 
@@ -1818,14 +2051,26 @@ struct FailingSink<'a, T: InvalidOutputTransactionSink> {
 }
 
 impl<T: InvalidOutputTransactionSink> InvalidOutputTransactionSink for FailingSink<'_, T> {
-    fn cancel_for_invalid_encrypted_value(&self, tx_id: TxId) -> Result<InvalidOutputTxOutcome, InvalidOutputTxError> {
+    fn cancel_for_invalid_output(
+        &self,
+        tx_id: TxId,
+        reason: TxCancellationReason,
+    ) -> Result<InvalidOutputTxOutcome, InvalidOutputTxError> {
         if tx_id == self.retryable_fail || tx_id == self.permanent_fail {
             return Err(InvalidOutputTxError {
                 retryable: tx_id == self.retryable_fail,
                 message: "simulated storage error".to_string(),
             });
         }
-        self.inner.cancel_for_invalid_encrypted_value(tx_id)
+        self.inner.cancel_for_invalid_output(tx_id, reason)
+    }
+
+    fn spent_by_own_mined_transaction(
+        &self,
+        tx_id: TxId,
+        commitment: &CompressedCommitment,
+    ) -> Result<bool, InvalidOutputTxError> {
+        self.inner.spent_by_own_mined_transaction(tx_id, commitment)
     }
 }
 
@@ -2063,7 +2308,9 @@ async fn test_invalid_mask_migration_does_not_cancel_outbound_transactions() {
     );
     // The sink itself refuses, so an id injected into the pending key cannot get it cancelled either
     assert_eq!(
-        tx_db.cancel_for_invalid_encrypted_value(5u64.into()).unwrap(),
+        tx_db
+            .cancel_for_invalid_output(5u64.into(), TxCancellationReason::InvalidEncryptedValue)
+            .unwrap(),
         InvalidOutputTxOutcome::NotInbound("completed outbound transaction")
     );
 }
@@ -2119,4 +2366,609 @@ async fn test_invalid_mask_migration_cancels_faux_records_whatever_their_directi
     let interactive = tx_db.get_completed_transaction_cancelled_or_not(8u64.into()).unwrap();
     assert_eq!(interactive.cancelled, None);
     assert_eq!(interactive.status, LegacyTransactionStatus::MinedConfirmed);
+}
+
+/// The exclusive spend migration marks every stored output the wallet cannot spend alone Invalid and cancels the
+/// transaction it was received in with a reason revalidation does not undo. The wallet's own outputs, its own L2-bound
+/// burns and user imports with a Nop script are left alone, and a second run is a no-op.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn test_exclusive_spend_migration_marks_outputs_the_wallet_cannot_spend_alone() {
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let wallet_db = WalletDatabase::new(
+        WalletSqliteDatabase::new(connection.clone(), SafePassword::from("exclusive spend migration")).unwrap(),
+    );
+    let db = OutputManagerDatabase::new(OutputManagerSqliteDatabase::new(connection.clone()));
+    let key_manager = create_new_random_key_manager().await.unwrap();
+    let mut key = [0u8; size_of::<Key>()];
+    rand::rng().fill_bytes(&mut key);
+    let tx_db = TransactionDatabase::new(TransactionServiceSqliteDatabase::new(
+        connection.clone(),
+        XChaCha20Poly1305::new(Key::from_slice(&key)),
+    ));
+
+    let shape = |output_type, nop, source, received, covenant| OutputShape {
+        output_type,
+        nop,
+        source,
+        received,
+        covenant,
+    };
+    // (shape, flagged)
+    let cases = [
+        // A received output with a Nop script
+        (
+            shape(OutputType::Standard, true, OutputSource::Standard, true, false),
+            true,
+        ),
+        // A received burn
+        (shape(OutputType::Burn, false, OutputSource::Burn, true, false), true),
+        // A covenant, even on the wallet's own output
+        (
+            shape(OutputType::Standard, true, OutputSource::Standard, false, true),
+            true,
+        ),
+        // A user import keeps the type rule
+        (shape(OutputType::Burn, true, OutputSource::Imported, true, false), true),
+        // A Nop output opened with the view key that is not a burn
+        (
+            shape(OutputType::Standard, true, OutputSource::Standard, false, false),
+            true,
+        ),
+        // A stealth / one-sided payment
+        (
+            shape(OutputType::Standard, false, OutputSource::StealthOneSided, true, false),
+            false,
+        ),
+        // A one-sided coinbase
+        (
+            shape(OutputType::Coinbase, false, OutputSource::Coinbase, true, false),
+            false,
+        ),
+        // The wallet's own burn, opened with its view key
+        (shape(OutputType::Burn, true, OutputSource::Burn, false, false), false),
+        // The wallet's own L2-bound burn, encrypted to the claim key
+        (
+            shape(OutputType::Burn, true, OutputSource::Standard, true, false),
+            false,
+        ),
+        // A user import with a Nop script
+        (
+            shape(OutputType::Standard, true, OutputSource::Imported, true, false),
+            false,
+        ),
+    ];
+    let mut stored = Vec::new();
+    for (i, (shape, flagged)) in cases.iter().enumerate() {
+        let tx_id = 100 + i as u64;
+        let kmo = add_shaped_output(
+            &connection,
+            &db,
+            &key_manager,
+            1000 + tx_id,
+            shape,
+            OutputStatus::Unspent,
+        );
+        set_received_in_tx(&connection, &kmo, i64::try_from(tx_id).unwrap(), OutputStatus::Unspent);
+        tx_db
+            .insert_completed_transaction(
+                tx_id.into(),
+                completed_inbound_tx(tx_id, LegacyTransactionStatus::OneSidedConfirmed),
+            )
+            .unwrap();
+        stored.push((kmo, tx_id, *flagged));
+    }
+
+    let outcome = run_exclusive_spend_migration(&wallet_db, Some(&tx_db), &db, &key_manager).unwrap();
+    assert_eq!(
+        outcome,
+        ExclusiveSpendMigrationOutcome::Completed(ExclusiveSpendMigrationSummary {
+            scanned: 10,
+            covenants: 1,
+            scripts_not_bound_to_wallet: 2,
+            output_types: 2,
+            marked_invalid: 5,
+            transactions_cancelled: 5,
+            ..Default::default()
+        })
+    );
+    // Revalidation does not undo the cancellations
+    tx_db.mark_all_non_coinbases_transactions_as_unvalidated().unwrap();
+    tx_db.mark_all_rejected_transactions_as_unvalidated().unwrap();
+    for (i, (kmo, tx_id, flagged)) in stored.iter().enumerate() {
+        let tx = tx_db
+            .get_completed_transaction_cancelled_or_not((*tx_id).into())
+            .unwrap();
+        if *flagged {
+            assert_eq!(stored_status(&connection, kmo), OutputStatus::Invalid, "case {i}");
+            assert_eq!(
+                tx.cancelled,
+                Some(TxCancellationReason::NotExclusivelySpendable),
+                "case {i}"
+            );
+        } else {
+            assert_eq!(stored_status(&connection, kmo), OutputStatus::Unspent, "case {i}");
+            assert_eq!(tx.cancelled, None, "case {i}");
+        }
+    }
+    assert_eq!(
+        wallet_db
+            .get_client_key_value(EXCLUSIVE_SPEND_MIGRATION_KEY.to_string())
+            .unwrap(),
+        Some("5".to_string())
+    );
+
+    // The flag stops a second run, even if a new bad output appears
+    let later = add_shaped_output(
+        &connection,
+        &db,
+        &key_manager,
+        5000,
+        &shape(OutputType::Standard, true, OutputSource::Standard, true, false),
+        OutputStatus::Unspent,
+    );
+    assert_eq!(
+        run_exclusive_spend_migration(&wallet_db, Some(&tx_db), &db, &key_manager).unwrap(),
+        ExclusiveSpendMigrationOutcome::AlreadyCompleted
+    );
+    assert_eq!(stored_status(&connection, &later), OutputStatus::Unspent);
+}
+
+/// A transaction id injected into the pending key is only cancelled if an output received in it fails the check.
+#[tokio::test]
+async fn test_exclusive_spend_migration_ignores_unverified_pending_tx_ids() {
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let wallet_db = WalletDatabase::new(
+        WalletSqliteDatabase::new(connection.clone(), SafePassword::from("exclusive spend migration")).unwrap(),
+    );
+    let db = OutputManagerDatabase::new(OutputManagerSqliteDatabase::new(connection.clone()));
+    let key_manager = create_new_random_key_manager().await.unwrap();
+    let mut key = [0u8; size_of::<Key>()];
+    rand::rng().fill_bytes(&mut key);
+    let tx_db = TransactionDatabase::new(TransactionServiceSqliteDatabase::new(
+        connection.clone(),
+        XChaCha20Poly1305::new(Key::from_slice(&key)),
+    ));
+    tx_db
+        .insert_completed_transaction(
+            9u64.into(),
+            completed_inbound_tx(9, LegacyTransactionStatus::MinedConfirmed),
+        )
+        .unwrap();
+    wallet_db
+        .set_client_key_value(EXCLUSIVE_SPEND_PENDING_TXS_KEY.to_string(), "9".to_string())
+        .unwrap();
+
+    let outcome = run_exclusive_spend_migration(&wallet_db, Some(&tx_db), &db, &key_manager).unwrap();
+    assert_eq!(
+        outcome,
+        ExclusiveSpendMigrationOutcome::Completed(ExclusiveSpendMigrationSummary {
+            transactions_rejected_unverified: 1,
+            ..Default::default()
+        })
+    );
+    let tx = tx_db.get_completed_transaction_cancelled_or_not(9u64.into()).unwrap();
+    assert_eq!(tx.cancelled, None);
+    assert!(
+        wallet_db
+            .get_client_key_value(EXCLUSIVE_SPEND_PENDING_TXS_KEY.to_string())
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A deposit record already cancelled for a reason revalidation clears (here Orphan) is re-cancelled with the sticky
+/// reason, so revalidation cannot bring it back.
+#[tokio::test]
+async fn test_exclusive_spend_migration_replaces_a_cancellation_revalidation_would_undo() {
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let wallet_db = WalletDatabase::new(
+        WalletSqliteDatabase::new(connection.clone(), SafePassword::from("exclusive spend migration")).unwrap(),
+    );
+    let db = OutputManagerDatabase::new(OutputManagerSqliteDatabase::new(connection.clone()));
+    let key_manager = create_new_random_key_manager().await.unwrap();
+    let mut key = [0u8; size_of::<Key>()];
+    rand::rng().fill_bytes(&mut key);
+    let tx_db = TransactionDatabase::new(TransactionServiceSqliteDatabase::new(
+        connection.clone(),
+        XChaCha20Poly1305::new(Key::from_slice(&key)),
+    ));
+    let received_nop = OutputShape {
+        output_type: OutputType::Standard,
+        nop: true,
+        source: OutputSource::Standard,
+        received: true,
+        covenant: false,
+    };
+    let kmo = add_shaped_output(
+        &connection,
+        &db,
+        &key_manager,
+        1000,
+        &received_nop,
+        OutputStatus::Unspent,
+    );
+    set_received_in_tx(&connection, &kmo, 3, OutputStatus::Unspent);
+    tx_db
+        .insert_completed_transaction(
+            3u64.into(),
+            completed_inbound_tx(3, LegacyTransactionStatus::OneSidedConfirmed),
+        )
+        .unwrap();
+    tx_db
+        .reject_completed_transaction(3u64.into(), TxCancellationReason::Orphan, None)
+        .unwrap();
+
+    let outcome = run_exclusive_spend_migration(&wallet_db, Some(&tx_db), &db, &key_manager).unwrap();
+    assert!(matches!(
+        outcome,
+        ExclusiveSpendMigrationOutcome::Completed(ExclusiveSpendMigrationSummary {
+            transactions_cancelled: 1,
+            ..
+        })
+    ));
+    tx_db.mark_all_rejected_transactions_as_unvalidated().unwrap();
+    let tx = tx_db.get_completed_transaction_cancelled_or_not(3u64.into()).unwrap();
+    assert_eq!(tx.cancelled, Some(TxCancellationReason::NotExclusivelySpendable));
+}
+
+/// An output whose view key check fails (here its stored commitment is not a valid point, though its encrypted data
+/// opens with the view key) cannot be told apart from a received one, so the migration leaves it as it is.
+#[tokio::test]
+async fn test_exclusive_spend_migration_leaves_unverifiable_outputs_unchanged() {
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let wallet_db = WalletDatabase::new(
+        WalletSqliteDatabase::new(connection.clone(), SafePassword::from("exclusive spend migration")).unwrap(),
+    );
+    let db = OutputManagerDatabase::new(OutputManagerSqliteDatabase::new(connection.clone()));
+    let key_manager = create_new_random_key_manager().await.unwrap();
+    let nop = OutputShape {
+        output_type: OutputType::Standard,
+        nop: true,
+        source: OutputSource::Standard,
+        received: false,
+        covenant: false,
+    };
+    let kmo = add_shaped_output(&connection, &db, &key_manager, 1000, &nop, OutputStatus::Unspent);
+    let bad_commitment = CompressedCommitment::from_vec(&vec![0xff; 32]).unwrap();
+    let encrypted_data = EncryptedData::encrypt_data(
+        &key_manager.get_private_view_key(),
+        &bad_commitment,
+        MicroMinotari::from(1000),
+        &PrivateKey::random(&mut rand::rng()),
+        MemoField::new_empty(),
+    )
+    .unwrap();
+    {
+        let mut conn = connection.get_pooled_connection().unwrap();
+        diesel::update(outputs::table.filter(outputs::commitment.eq(&kmo.commitment.to_vec())))
+            .set((
+                outputs::commitment.eq(bad_commitment.to_vec()),
+                outputs::encrypted_data.eq(encrypted_data.to_byte_vec()),
+            ))
+            .execute(&mut conn)
+            .unwrap();
+    }
+
+    let outcome = run_exclusive_spend_migration(&wallet_db, None, &db, &key_manager).unwrap();
+    assert_eq!(
+        outcome,
+        ExclusiveSpendMigrationOutcome::Completed(ExclusiveSpendMigrationSummary {
+            scanned: 1,
+            unverifiable: 1,
+            ..Default::default()
+        })
+    );
+    let mut conn = connection.get_pooled_connection().unwrap();
+    let status: i32 = outputs::table
+        .select(outputs::status)
+        .filter(outputs::commitment.eq(bad_commitment.to_vec()))
+        .first(&mut conn)
+        .unwrap();
+    assert_eq!(OutputStatus::try_from(status).unwrap(), OutputStatus::Unspent);
+}
+
+/// A transaction of this wallet with the given status and direction, spending `inputs`.
+fn own_spend(
+    tx_id: u64,
+    status: LegacyTransactionStatus,
+    direction: TransactionDirection,
+    inputs: Vec<tari_transaction_components::transaction_components::TransactionInput>,
+) -> CompletedTransaction {
+    let mut tx = completed_tx(tx_id, status, direction);
+    tx.transaction = Transaction::new(
+        inputs,
+        Vec::new(),
+        Vec::new(),
+        PrivateKey::default(),
+        PrivateKey::default(),
+    );
+    tx
+}
+
+/// A row the wallet itself spent in a mined transaction is left as it is, with its receiving record. A row spent by
+/// someone else, or whose recorded spend is stale (cancelled, not mined, or not spending it), is flagged and its
+/// receiving record cancelled.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn test_exclusive_spend_migration_leaves_outputs_the_wallet_spent() {
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let wallet_db = WalletDatabase::new(
+        WalletSqliteDatabase::new(connection.clone(), SafePassword::from("exclusive spend migration")).unwrap(),
+    );
+    let db = OutputManagerDatabase::new(OutputManagerSqliteDatabase::new(connection.clone()));
+    let key_manager = create_new_random_key_manager().await.unwrap();
+    let mut key = [0u8; size_of::<Key>()];
+    rand::rng().fill_bytes(&mut key);
+    let tx_db = TransactionDatabase::new(TransactionServiceSqliteDatabase::new(
+        connection.clone(),
+        XChaCha20Poly1305::new(Key::from_slice(&key)),
+    ));
+    let received_nop = OutputShape {
+        output_type: OutputType::Standard,
+        nop: true,
+        source: OutputSource::Standard,
+        received: true,
+        covenant: false,
+    };
+    // (spent in, flagged)
+    let cases = [
+        // Spent by this wallet in a mined transaction
+        (Some(20u64), false),
+        // Spent by this wallet in a mined spend to itself (a coin join), which is stored as inbound
+        (Some(24), false),
+        // Spent by someone else: no spend of ours recorded
+        (None, true),
+        // Stale: our spend was never mined
+        (Some(21), true),
+        // Stale: our mined spend does not spend this output
+        (Some(22), true),
+        // Stale: our spend was cancelled
+        (Some(23), true),
+    ];
+    let mut stored = Vec::new();
+    for (i, (spent_in, flagged)) in cases.iter().enumerate() {
+        let received_in = 10 + i as u64;
+        let kmo = add_shaped_output(
+            &connection,
+            &db,
+            &key_manager,
+            1000 + received_in,
+            &received_nop,
+            OutputStatus::Spent,
+        );
+        set_received_in_tx(
+            &connection,
+            &kmo,
+            i64::try_from(received_in).unwrap(),
+            OutputStatus::Spent,
+        );
+        if let Some(spent_in) = spent_in {
+            let mut conn = connection.get_pooled_connection().unwrap();
+            diesel::update(outputs::table.filter(outputs::commitment.eq(&kmo.commitment.to_vec())))
+                .set(outputs::spent_in_tx_id.eq(Some(i64::try_from(*spent_in).unwrap())))
+                .execute(&mut conn)
+                .unwrap();
+        }
+        tx_db
+            .insert_completed_transaction(
+                received_in.into(),
+                completed_inbound_tx(received_in, LegacyTransactionStatus::OneSidedConfirmed),
+            )
+            .unwrap();
+        stored.push((kmo, received_in, *flagged));
+    }
+    let input = |i: usize| stored[i].0.wallet_output.to_transaction_input(&key_manager).unwrap();
+    let outbound = TransactionDirection::Outbound;
+    for (tx_id, status, direction, inputs) in [
+        (20, LegacyTransactionStatus::MinedConfirmed, outbound, vec![input(0)]),
+        (
+            24,
+            LegacyTransactionStatus::MinedConfirmed,
+            TransactionDirection::Inbound,
+            vec![input(1)],
+        ),
+        (21, LegacyTransactionStatus::Broadcast, outbound, vec![input(3)]),
+        (22, LegacyTransactionStatus::MinedConfirmed, outbound, vec![input(0)]),
+        (23, LegacyTransactionStatus::MinedConfirmed, outbound, vec![input(5)]),
+    ] {
+        tx_db
+            .insert_completed_transaction(tx_id.into(), own_spend(tx_id, status, direction, inputs))
+            .unwrap();
+    }
+    tx_db
+        .reject_completed_transaction(23u64.into(), TxCancellationReason::UserCancelled, None)
+        .unwrap();
+
+    let outcome = run_exclusive_spend_migration(&wallet_db, Some(&tx_db), &db, &key_manager).unwrap();
+    assert_eq!(
+        outcome,
+        ExclusiveSpendMigrationOutcome::Completed(ExclusiveSpendMigrationSummary {
+            scanned: 6,
+            scripts_not_bound_to_wallet: 4,
+            skipped_spent_by_wallet: 2,
+            marked_invalid: 4,
+            transactions_cancelled: 4,
+            ..Default::default()
+        })
+    );
+    for (i, (kmo, received_in, flagged)) in stored.iter().enumerate() {
+        let tx = tx_db
+            .get_completed_transaction_cancelled_or_not((*received_in).into())
+            .unwrap();
+        if *flagged {
+            assert_eq!(stored_status(&connection, kmo), OutputStatus::Invalid, "case {i}");
+            assert_eq!(
+                tx.cancelled,
+                Some(TxCancellationReason::NotExclusivelySpendable),
+                "case {i}"
+            );
+        } else {
+            assert_eq!(stored_status(&connection, kmo), OutputStatus::Spent, "case {i}");
+            assert_eq!(tx.cancelled, None, "case {i}");
+        }
+    }
+}
+
+/// Only received outputs whose script ends in a key the scanners checked are kept. The HTLCs this wallet sends (stored
+/// with source Standard) are its own; any other shape is judged as a received output.
+#[tokio::test]
+async fn test_exclusive_spend_migration_checks_received_script_shapes() {
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let wallet_db = WalletDatabase::new(
+        WalletSqliteDatabase::new(connection.clone(), SafePassword::from("exclusive spend migration")).unwrap(),
+    );
+    let db = OutputManagerDatabase::new(OutputManagerSqliteDatabase::new(connection.clone()));
+    let key_manager = create_new_random_key_manager().await.unwrap();
+    let key = || Opcode::PushPubKey(Box::default());
+    let htlc = |refund_key: CompressedPublicKey| {
+        TariScript::new(vec![
+            Opcode::HashSha256,
+            Opcode::PushHash(Box::new([0u8; 32])),
+            Opcode::Equal,
+            Opcode::IfThen,
+            key(),
+            Opcode::Else,
+            Opcode::CheckHeightVerify(100),
+            Opcode::PushPubKey(Box::new(refund_key)),
+            Opcode::EndIf,
+        ])
+        .unwrap()
+    };
+    let own_htlc = htlc(key_manager.get_spend_key().pub_key);
+    // (source, script, flagged)
+    let cases = [
+        // The HTLCs this wallet sends, refundable with its own spend key
+        (OutputSource::Standard, own_htlc.clone(), false),
+        (OutputSource::NonStandardScript, own_htlc, false),
+        // An HTLC refundable by someone else, and legacy imports stored with source Standard
+        (OutputSource::Standard, htlc(CompressedPublicKey::default()), true),
+        (
+            OutputSource::Standard,
+            TariScript::new(vec![Opcode::CheckMultiSig(
+                1,
+                1,
+                vec![Default::default()],
+                Box::new([0u8; 32]),
+            )])
+            .unwrap(),
+            true,
+        ),
+        (OutputSource::Standard, TariScript::new(vec![]).unwrap(), true),
+        (
+            OutputSource::StealthOneSided,
+            TariScript::new(vec![key(), Opcode::Drop, key()]).unwrap(),
+            false,
+        ),
+        (
+            OutputSource::Multisig,
+            TariScript::new(vec![
+                Opcode::CheckMultiSigVerify(1, 1, vec![Default::default()], Box::new([0u8; 32])),
+                key(),
+            ])
+            .unwrap(),
+            false,
+        ),
+        (OutputSource::StealthOneSided, TariScript::new(vec![]).unwrap(), true),
+        (
+            OutputSource::OneSided,
+            TariScript::new(vec![key(), key()]).unwrap(),
+            true,
+        ),
+    ];
+    let mut stored = Vec::new();
+    for (i, (source, script, flagged)) in cases.into_iter().enumerate() {
+        let shape = OutputShape {
+            output_type: OutputType::Standard,
+            nop: false,
+            source,
+            received: true,
+            covenant: false,
+        };
+        let kmo = add_shaped_output(
+            &connection,
+            &db,
+            &key_manager,
+            1000 + i as u64,
+            &shape,
+            OutputStatus::Unspent,
+        );
+        let mut conn = connection.get_pooled_connection().unwrap();
+        diesel::update(outputs::table.filter(outputs::commitment.eq(&kmo.commitment.to_vec())))
+            .set(outputs::script.eq(script.to_bytes()))
+            .execute(&mut conn)
+            .unwrap();
+        stored.push((kmo, flagged));
+    }
+
+    let outcome = run_exclusive_spend_migration(&wallet_db, None, &db, &key_manager).unwrap();
+    assert!(matches!(
+        outcome,
+        ExclusiveSpendMigrationOutcome::Completed(ExclusiveSpendMigrationSummary {
+            scripts_not_bound_to_wallet: 5,
+            marked_invalid: 5,
+            ..
+        })
+    ));
+    for (i, (kmo, flagged)) in stored.iter().enumerate() {
+        let expected = if *flagged {
+            OutputStatus::Invalid
+        } else {
+            OutputStatus::Unspent
+        };
+        assert_eq!(stored_status(&connection, kmo), expected, "case {i}");
+    }
+}
+
+/// An output that is already Invalid and fails the check still has the record of receiving it cancelled.
+#[tokio::test]
+async fn test_exclusive_spend_migration_cancels_records_of_outputs_already_invalid() {
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let wallet_db = WalletDatabase::new(
+        WalletSqliteDatabase::new(connection.clone(), SafePassword::from("exclusive spend migration")).unwrap(),
+    );
+    let db = OutputManagerDatabase::new(OutputManagerSqliteDatabase::new(connection.clone()));
+    let key_manager = create_new_random_key_manager().await.unwrap();
+    let mut key = [0u8; size_of::<Key>()];
+    rand::rng().fill_bytes(&mut key);
+    let tx_db = TransactionDatabase::new(TransactionServiceSqliteDatabase::new(
+        connection.clone(),
+        XChaCha20Poly1305::new(Key::from_slice(&key)),
+    ));
+    let received_nop = OutputShape {
+        output_type: OutputType::Standard,
+        nop: true,
+        source: OutputSource::Standard,
+        received: true,
+        covenant: false,
+    };
+    let kmo = add_shaped_output(
+        &connection,
+        &db,
+        &key_manager,
+        1000,
+        &received_nop,
+        OutputStatus::Invalid,
+    );
+    set_received_in_tx(&connection, &kmo, 4, OutputStatus::Invalid);
+    tx_db
+        .insert_completed_transaction(
+            4u64.into(),
+            completed_inbound_tx(4, LegacyTransactionStatus::OneSidedConfirmed),
+        )
+        .unwrap();
+
+    let outcome = run_exclusive_spend_migration(&wallet_db, Some(&tx_db), &db, &key_manager).unwrap();
+    assert_eq!(
+        outcome,
+        ExclusiveSpendMigrationOutcome::Completed(ExclusiveSpendMigrationSummary {
+            scanned: 1,
+            scripts_not_bound_to_wallet: 1,
+            transactions_cancelled: 1,
+            ..Default::default()
+        })
+    );
+    assert_eq!(stored_status(&connection, &kmo), OutputStatus::Invalid);
+    let tx = tx_db.get_completed_transaction_cancelled_or_not(4u64.into()).unwrap();
+    assert_eq!(tx.cancelled, Some(TxCancellationReason::NotExclusivelySpendable));
 }

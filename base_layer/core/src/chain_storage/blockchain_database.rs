@@ -22,7 +22,7 @@
 use std::{
     cmp,
     cmp::{Ordering, max, min},
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     convert::TryFrom,
     mem,
     ops::{Bound, RangeBounds},
@@ -51,6 +51,7 @@ use serde::{Deserialize, Serialize};
 use tari_common_types::{
     chain_metadata::ChainMetadata,
     epoch::VnEpoch,
+    payment_reference::generate_payment_reference,
     types::{
         BadBlock,
         BlockHash,
@@ -127,7 +128,7 @@ use crate::{
             BLOCKCHAIN_DATABASE_PRUNED_MODE_PRUNING_INTERVAL,
             BLOCKCHAIN_DATABASE_PRUNING_HORIZON,
         },
-        db_transaction::{DbKey, DbTransaction, DbValue, HorizonSyncOutputCheckpoint},
+        db_transaction::{DbKey, DbTransaction, DbValue, HorizonStateTreeUpdate, HorizonSyncOutputCheckpoint},
         error::ChainStorageError,
         lmdb_db::{BREATHING_TIME_MS_MAX, BREATHING_TIME_MS_MIN, BlockchainCheckStatus},
         smt_hasher::ValidatorNodeJmtHasher,
@@ -170,6 +171,10 @@ const STRICT_REBUILD_THROTTLE_MS: u64 = 10;
 /// How many times the consistency check re-checks a height whose corruption does not hold under the rewind's write
 /// lock before it gives up on that height.
 const MAX_CONSISTENCY_RECHECKS: u32 = 3;
+/// About how many headers, outputs and kernels one write of a header rewind, or of removing block data above the block
+/// tip, removes. Horizon sync commits batches of
+/// this many outputs, so a write this size is known to fit. Tests use a small size to rewind in several writes.
+const HEADER_REWIND_WRITE_SIZE: usize = if cfg!(test) { 4 } else { 10_000 };
 /// Configuration for the BlockchainDatabase.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1499,94 +1504,48 @@ where B: BlockchainBackend
         hashes: Vec<HashOutput>,
     ) -> Result<Vec<Option<(TransactionOutput, bool)>>, ChainStorageError> {
         let db = self.db_read_access()?;
+        fetch_outputs_with_spend_status_up_to(&*db, hashes, u64::MAX)
+    }
 
-        let (smt_reader, current_version) = db.create_smt_reader()?;
-
-        let smt = JellyfishMerkleTree::<_, SmtHasher>::new(&smt_reader);
-        let mut result = Vec::with_capacity(hashes.len());
-        for hash in hashes {
-            // Take the last-mined entry if the hash is indexed under several headers.
-            let mut outputs = db.fetch_outputs(&hash)?;
-            outputs.sort_by_key(|o| o.mined_height);
-            let output = outputs.into_iter().next_back();
-
-            trace!(
-                target: LOG_TARGET,
-                "fetch_outputs_with_spend_status_at_tip: hash: {}, output: {:?}",
-                hash.to_hex(),
-                output
-            );
-            if let Some(mined_info) = output {
-                let smt_key = KeyHash(
-                    mined_info
-                        .output
-                        .commitment
-                        .as_bytes()
-                        .try_into()
-                        .expect("must be 32 bytes"),
-                );
-
-                let spent = smt
-                    .get(smt_key, current_version)
-                    .map_err(ChainStorageError::JellyfishMerkleTreeError)?
-                    .is_none();
-                trace!(
-                    target: LOG_TARGET,
-                    "fetch_outputs_with_spend_status_at_tip: smt_key: {smt_key:?}, spent: {spent}"
-                );
-                result.push(Some((mined_info.output, spent)));
-            } else {
-                result.push(None);
+    /// The TXOs of block `hash` at `height`: its outputs with their spend state at `end_hash`, its inputs, and for
+    /// each input the stored instance it spent, or why they are not served (see [`read_on_requested_chain`]).
+    pub fn fetch_txos_in_block_on_chain(
+        &self,
+        height: u64,
+        hash: HashOutput,
+        end_height: u64,
+        end_hash: HashOutput,
+    ) -> Result<Result<BlockTxos, NotServed>, ChainStorageError> {
+        let db = self.db_read_access()?;
+        read_on_requested_chain(&*db, height, &hash, end_height, &end_hash, |db| {
+            let outputs = db.fetch_outputs_in_block_with_spend_state(&hash, Some(&end_hash))?;
+            let inputs = db.fetch_inputs_in_block(&hash)?;
+            let mut spent = Vec::with_capacity(inputs.len());
+            for input in &inputs {
+                // The instance this block's input spent, which is not necessarily the latest one
+                let instance = db
+                    .fetch_mined_info_by_output_hash(&input.output_hash())?
+                    .into_iter()
+                    .find(|info| info.input.as_ref().is_some_and(|i| i.header_hash == hash))
+                    .and_then(|info| info.output);
+                spent.push(instance);
             }
-        }
-        Ok(result)
+            Ok((outputs, inputs, spent))
+        })
     }
 
-    pub fn fetch_outputs_mined_info(
+    /// The kernels of block `hash` at `height`, or why they are not served (see [`read_on_requested_chain`]).
+    pub fn fetch_kernels_in_block_on_chain(
         &self,
-        hashes: Vec<HashOutput>,
-    ) -> Result<Vec<Option<OutputMinedInfo>>, ChainStorageError> {
+        height: u64,
+        hash: HashOutput,
+        end_height: u64,
+        end_hash: HashOutput,
+    ) -> Result<Result<Vec<TransactionKernel>, NotServed>, ChainStorageError> {
         let db = self.db_read_access()?;
-
-        let mut result = Vec::with_capacity(hashes.len());
-        for hash in hashes {
-            // Take the last-mined entry if the hash is indexed under several headers.
-            let mut outputs = db.fetch_outputs(&hash)?;
-            outputs.sort_by_key(|o| o.mined_height);
-            result.push(outputs.into_iter().next_back());
-        }
-        Ok(result)
-    }
-
-    /// For each output hash, the latest lifecycle (see [`MinedInfo::latest`]), all read under one lock.
-    pub fn fetch_latest_mined_infos(&self, hashes: Vec<HashOutput>) -> Result<Vec<MinedInfo>, ChainStorageError> {
-        let db = self.db_read_access()?;
-
-        let mut result = Vec::with_capacity(hashes.len());
-        for hash in hashes {
-            result.push(MinedInfo::latest(db.fetch_mined_info_by_output_hash(&hash)?));
-        }
-        Ok(result)
-    }
-
-    /// For each output hash, the stored instance that an input in block `header_hash` spent.
-    pub fn fetch_outputs_spent_in_block(
-        &self,
-        hashes: Vec<HashOutput>,
-        header_hash: HashOutput,
-    ) -> Result<Vec<Option<OutputMinedInfo>>, ChainStorageError> {
-        let db = self.db_read_access()?;
-
-        let mut result = Vec::with_capacity(hashes.len());
-        for hash in hashes {
-            let instance = db
-                .fetch_mined_info_by_output_hash(&hash)?
-                .into_iter()
-                .find(|info| info.input.as_ref().is_some_and(|i| i.header_hash == header_hash))
-                .and_then(|info| info.output);
-            result.push(instance);
-        }
-        Ok(result)
+        read_on_requested_chain(&*db, height, &hash, end_height, &end_hash, |db| {
+            db.fetch_kernels_in_block(&hash)
+        })
     }
 
     pub fn fetch_kernel_by_excess_sig(
@@ -1657,18 +1616,167 @@ where B: BlockchainBackend
         fetch_header_pair(&*db, first_height, second_height)
     }
 
-    /// Returns the outputs of the block with `header_hash` and the block headers at two heights, all read under one
-    /// read lock so that they come from the same chain.
+    /// Returns the outputs of the block with `header_hash`, the block headers at two heights, and the current best
+    /// block height, all read under one read lock so that they come from the same chain.
     pub fn fetch_outputs_in_block_and_header_pair(
         &self,
         header_hash: HashOutput,
         first_height: u64,
         second_height: u64,
-    ) -> Result<(Vec<TransactionOutput>, Option<BlockHeader>, Option<BlockHeader>), ChainStorageError> {
+    ) -> Result<(Vec<TransactionOutput>, Option<BlockHeader>, Option<BlockHeader>, u64), ChainStorageError> {
         let db = self.db_read_access()?;
         let outputs = db.fetch_outputs_in_block(&header_hash)?;
         let (first, second) = fetch_header_pair(&*db, first_height, second_height)?;
-        Ok((outputs, first, second))
+        let best_block_height = db.fetch_chain_metadata()?.best_block_height();
+        Ok((outputs, first, second, best_block_height))
+    }
+
+    /// The outputs of block `hash` at `height`, or why they are not served (see [`read_on_requested_chain`]).
+    pub(crate) fn fetch_outputs_in_block_on_chain(
+        &self,
+        height: u64,
+        hash: HashOutput,
+        end_height: u64,
+        end_hash: HashOutput,
+    ) -> Result<Result<Vec<TransactionOutput>, NotServed>, ChainStorageError> {
+        let db = self.db_read_access()?;
+        let metadata = db.fetch_chain_metadata()?;
+        if !committed_outputs_are_consistent(&*db, &metadata)? {
+            return Ok(Err(NotServed::OutputRebuild));
+        }
+        read_on_requested_chain(&*db, height, &hash, end_height, &end_hash, |db| {
+            db.fetch_outputs_in_block(&hash)
+        })
+    }
+
+    /// Validates that `start_hash` and `end_hash` exist, have stored block bodies at or below the committed tip, and
+    /// that committed outputs are not currently being rebuilt by horizon sync.
+    pub(crate) fn validate_sync_utxos_by_block_range(
+        &self,
+        start_hash: HashOutput,
+        end_hash: HashOutput,
+    ) -> Result<Result<(Option<BlockHeader>, Option<BlockHeader>), NotServed>, ChainStorageError> {
+        let db = self.db_read_access()?;
+        let metadata = db.fetch_chain_metadata()?;
+        if !committed_outputs_are_consistent(&*db, &metadata)? {
+            return Ok(Err(NotServed::OutputRebuild));
+        }
+        let tip_height = metadata.best_block_height();
+        let start_header = fetch_header_by_block_hash(&*db, start_hash)?;
+        let end_header = fetch_header_by_block_hash(&*db, end_hash)?;
+        if start_header.as_ref().is_some_and(|h| h.height > tip_height) ||
+            end_header.as_ref().is_some_and(|h| h.height > tip_height)
+        {
+            return Ok(Err(NotServed::BodyNotStored));
+        }
+        Ok(Ok((start_header, end_header)))
+    }
+
+    /// Returns the block header at `height` only if `height` is at or below the committed block tip.
+    pub(crate) fn fetch_committed_header(&self, height: u64) -> Result<Option<BlockHeader>, ChainStorageError> {
+        let db = self.db_read_access()?;
+        let tip_height = db.fetch_chain_metadata()?.best_block_height();
+        if height > tip_height {
+            return Ok(None);
+        }
+        match fetch_header(&*db, height) {
+            Ok(header) => Ok(Some(header)),
+            Err(err) if err.is_value_not_found() => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Returns the current chain metadata and, for each signature, the committed block header containing its kernel (if
+    /// mined at or below the committed tip), all read under one read lock.
+    pub(crate) fn fetch_committed_kernels_info(
+        &self,
+        excess_sigs: Vec<CompressedSignature>,
+    ) -> Result<CommittedKernelsInfo, ChainStorageError> {
+        let db = self.db_read_access()?;
+        let metadata = db.fetch_chain_metadata()?;
+        let tip_height = metadata.best_block_height();
+        let mut results = Vec::with_capacity(excess_sigs.len());
+        for excess_sig in &excess_sigs {
+            let mined = match db.fetch_kernel_by_excess_sig(excess_sig)? {
+                Some((_, block_hash)) => {
+                    fetch_committed_header_by_hash(&*db, &block_hash, tip_height)?.map(|header| (block_hash, header))
+                },
+                None => None,
+            };
+            results.push(mined);
+        }
+        Ok((metadata, results))
+    }
+
+    /// Returns the unspent outputs at the committed tip for `hashes`, or `Ok(None)` if committed outputs are currently
+    /// being rebuilt by horizon sync.
+    pub(crate) fn fetch_committed_unspent_outputs(
+        &self,
+        hashes: Vec<HashOutput>,
+    ) -> Result<Option<Vec<TransactionOutput>>, ChainStorageError> {
+        let db = self.db_read_access()?;
+        let metadata = db.fetch_chain_metadata()?;
+        if !committed_outputs_are_consistent(&*db, &metadata)? {
+            return Ok(None);
+        }
+        let tip_height = metadata.best_block_height();
+        let statuses = fetch_outputs_with_spend_status_up_to(&*db, hashes, tip_height)?;
+        let outputs = statuses
+            .into_iter()
+            .flatten()
+            .filter_map(|(output, spent)| (!spent).then_some(output))
+            .collect();
+        Ok(Some(outputs))
+    }
+
+    /// Returns the chain metadata and latest committed mined info for `hashes`, or `Ok(None)` if committed outputs are
+    /// currently being rebuilt by horizon sync.
+    pub(crate) fn fetch_committed_outputs_mined_info(
+        &self,
+        hashes: Vec<HashOutput>,
+    ) -> Result<Option<CommittedOutputsMinedInfo>, ChainStorageError> {
+        let db = self.db_read_access()?;
+        let metadata = db.fetch_chain_metadata()?;
+        if !committed_outputs_are_consistent(&*db, &metadata)? {
+            return Ok(None);
+        }
+        let tip_height = metadata.best_block_height();
+        let mut result = Vec::with_capacity(hashes.len());
+        for hash in hashes {
+            result.push(fetch_latest_committed_output(&*db, &hash, tip_height)?);
+        }
+        Ok(Some((metadata, result)))
+    }
+
+    /// Returns the chain metadata and latest committed lifecycle for `hashes`, checking that `must_include_header` (if
+    /// given) is on the committed chain and that committed outputs are not being rebuilt by horizon sync.
+    pub(crate) fn fetch_committed_latest_mined_infos(
+        &self,
+        hashes: Vec<HashOutput>,
+        must_include_header: Option<HashOutput>,
+    ) -> Result<Result<CommittedQueryDeletedResult, NotServed>, ChainStorageError> {
+        let db = self.db_read_access()?;
+        let metadata = db.fetch_chain_metadata()?;
+        if !committed_outputs_are_consistent(&*db, &metadata)? {
+            return Ok(Err(NotServed::OutputRebuild));
+        }
+        let tip_height = metadata.best_block_height();
+        if let Some(required_hash) = must_include_header &&
+            fetch_committed_header_by_hash(&*db, &required_hash, tip_height)?.is_none()
+        {
+            return Ok(Err(NotServed::NotOnChain));
+        }
+        let mut result = Vec::with_capacity(hashes.len());
+        for hash in hashes {
+            let mut committed_infos = Vec::new();
+            for info in db.fetch_mined_info_by_output_hash(&hash)? {
+                if let Some(clean) = sanitize_committed_mined_info(&*db, info, tip_height)? {
+                    committed_infos.push(clean);
+                }
+            }
+            result.push(MinedInfo::latest(committed_infos));
+        }
+        Ok(Ok((metadata, result)))
     }
 
     /// Returns the block header at the given block height.
@@ -2482,14 +2590,15 @@ where B: BlockchainBackend
     /// chain to the highest pow chain
     /// This is typically used after a sync, which commits blocks without linking the orphans held on them, and when
     /// an attempted sync failed to sync to the expected height and we are not sure if the new chain is higher than
-    /// the old one. Orphans that build on the main chain tip are linked first, so that they are among the tips.
+    /// the old one. Orphans that build on any main chain block with a body at or above the pruned height are linked
+    /// first, so that they are among the tips.
     ///
     /// Returns the net change to the main chain, and the blocks that failed on the way, for the caller to publish.
     pub fn swap_to_highest_pow_chain(&self) -> Result<AddBlockOutcome, ChainStorageError> {
         let mut db = self.db_write_access()?;
         // Failing to link them only delays them to the next sync, so the swap still runs
-        if let Err(e) = link_orphans_on_tip(&mut *db, &*self.validators.header, &self.consensus_manager) {
-            warn!(target: LOG_TARGET, "Failed to link the orphans held on the main chain tip: {e}");
+        if let Err(e) = link_held_orphans(&mut *db, &*self.validators.header, &self.consensus_manager) {
+            warn!(target: LOG_TARGET, "Failed to link the orphans held on main chain blocks: {e}");
         }
         // No block is being added, so a block that fails here is nobody's fault that we could act on. Each failure is
         // logged where it happens.
@@ -2518,6 +2627,115 @@ where B: BlockchainBackend
     pub fn verify_horizon_sync_output_root(&self, expected_root: HashOutput) -> Result<(), ChainStorageError> {
         let db = self.db_read_access()?;
         db.verify_horizon_sync_output_root(expected_root)
+    }
+
+    pub fn fetch_output_smt_leaf_count(&self) -> Result<u64, ChainStorageError> {
+        let db = self.db_read_access()?;
+        db.fetch_output_smt_leaf_count()
+    }
+
+    /// Removes the kernels, inputs and block accumulated data that kernel sync stored for blocks above the block tip,
+    /// keeping their headers, so that the blocks can be added on the tip. Works from the top down in writes of about
+    /// `HEADER_REWIND_WRITE_SIZE` rows, taking the write lock for each write only.
+    pub fn delete_block_data_above_block_tip(&self) -> Result<(), ChainStorageError> {
+        let mut next_height = u64::MAX;
+        loop {
+            let mut db = self.db_write_access()?;
+            let best_block_height = db.fetch_chain_metadata()?.best_block_height();
+            // Kernel sync stores block data from the block after the tip up, and this removes it top down, so any left
+            // includes the block after the tip
+            if db
+                .fetch_block_accumulated_data_by_height(best_block_height.saturating_add(1))?
+                .is_none()
+            {
+                return Ok(());
+            }
+            // The chain may have changed since the last write, so start again from the top if there is nothing left
+            // below where it stopped
+            let last_header_height = db.fetch_last_header()?.height;
+            let mut height = cmp::min(next_height, last_header_height);
+            if height <= best_block_height {
+                height = last_header_height;
+            }
+            // Block data above the tip with no header above it is never removed, so this would not get anywhere
+            if height <= best_block_height {
+                return Err(ChainStorageError::DataInconsistencyDetected {
+                    function: "delete_block_data_above_block_tip",
+                    details: format!(
+                        "Block data is stored at height {} above the block tip, which has no header",
+                        best_block_height.saturating_add(1)
+                    ),
+                });
+            }
+            let mut txn = DbTransaction::new();
+            let mut write_size = 0usize;
+            while height > best_block_height && write_size < HEADER_REWIND_WRITE_SIZE {
+                let header = fetch_header(&*db, height)?;
+                write_size = write_size
+                    .saturating_add(1)
+                    .saturating_add(queue_block_data_removal(&*db, &mut txn, &header)?);
+                height = height.saturating_sub(1);
+            }
+            if !txn.operations().is_empty() {
+                db.write(txn)?;
+            }
+            next_height = height;
+        }
+    }
+
+    /// Whether the output tables and the output tree hold exactly what inserting the genesis block leaves
+    pub fn output_state_is_genesis(&self) -> Result<bool, ChainStorageError> {
+        let db = self.db_read_access()?;
+        output_state_is_genesis(&*db, &self.fetch_genesis_block())
+    }
+
+    /// Clears all output state and restores the genesis outputs. Clean up only finds outputs under canonical blocks,
+    /// so this is what guarantees a sync from height 1 starts from the genesis state.
+    pub fn reset_output_state_to_genesis(&self) -> Result<(), ChainStorageError> {
+        let genesis_block = self.fetch_genesis_block();
+        let mut db = self.db_write_access()?;
+        if output_state_is_genesis(&*db, &genesis_block)? {
+            debug!(target: LOG_TARGET, "Output state is already the genesis state");
+            return Ok(());
+        }
+        let genesis_header_hash = *genesis_block.hash();
+        let genesis_timestamp = genesis_block.block().header.timestamp.as_u64();
+        let spent = genesis_spent_output_hashes(&genesis_block);
+        // Cleared in its own write. If the restore below does not happen, the empty state is not the genesis state, so
+        // the next attempt, which starts from height 1 as there is no checkpoint, resets again.
+        let mut txn = DbTransaction::new();
+        txn.clear_horizon_sync_output_state();
+        db.write(txn)?;
+        let mut txn = DbTransaction::new();
+        let mut state_tree_updates = Vec::new();
+        for output in genesis_block.block().body.outputs() {
+            txn.insert_utxo(output.clone(), genesis_header_hash, 0, genesis_timestamp);
+            if output.is_burned() {
+                continue;
+            }
+            if spent.contains(&output.hash()) {
+                // Spent by the genesis block itself
+                txn.delete_utxo_commitment_index_entry(output.commitment.clone());
+                continue;
+            }
+            let key_bytes: [u8; 32] = output.commitment.as_bytes().try_into().expect("Malformed commitment");
+            state_tree_updates.push(HorizonStateTreeUpdate {
+                key: FixedHash::from(key_bytes),
+                value: Some(output.smt_hash(0)),
+                replaces_value: false,
+            });
+        }
+        if !state_tree_updates.is_empty() {
+            txn.apply_horizon_state_tree_updates(state_tree_updates);
+        }
+        db.write(txn)?;
+
+        db.verify_horizon_sync_output_root(genesis_block.header().output_mr)
+            .inspect_err(|e| {
+                if let ChainStorageError::InvalidOperation(e) = e {
+                    error!(target: LOG_TARGET, "Output state does not match the genesis block after resetting it: {e}");
+                }
+            })
     }
 
     pub fn get_stats(&self) -> Result<DbBasicStats, ChainStorageError> {
@@ -2685,6 +2903,13 @@ where B: BlockchainBackend
 }
 
 type OutputMmr = MerkleMountainRange<InputMmrHasherBlake256, Vec<Hash>>;
+
+/// A block's outputs with their spend state, its inputs, and for each input the stored instance it spent
+pub type BlockTxos = (
+    Vec<(TransactionOutput, bool)>,
+    Vec<TransactionInput>,
+    Vec<Option<OutputMinedInfo>>,
+);
 
 fn mmr_inclusion_proof(mmr: &OutputMmr, leaf_index: usize) -> Result<MmrInclusionProof, ChainStorageError> {
     let proof = MerkleProof::for_leaf_node(mmr, LeafIndex(leaf_index))?;
@@ -3002,6 +3227,181 @@ fn fetch_header_pair<T: BlockchainBackend>(
     Ok((first, second))
 }
 
+/// Returns true if the chain whose headers at the fetched block's height and at the end height are `header_at_height`
+/// and `end_header` has the fetched block at its height and the requested end block at the end height. Both headers
+/// must come from the same chain state; the fetched block is then an ancestor of the requested end block.
+pub fn is_on_requested_chain(
+    block_hash: &FixedHash,
+    header_at_height: Option<&BlockHeader>,
+    end_header: Option<&BlockHeader>,
+    end_hash: &FixedHash,
+) -> bool {
+    header_at_height.is_some_and(|header| header.hash() == *block_hash) &&
+        end_header.is_some_and(|header| header.hash() == *end_hash)
+}
+
+/// Why a block's data read with [`BlockchainDatabase::fetch_kernels_in_block_on_chain`] or
+/// [`BlockchainDatabase::fetch_txos_in_block_on_chain`] is not served
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotServed {
+    /// The block or the requested end block is not on the chain
+    NotOnChain,
+    /// The requested end block is above the best block, so the bodies up to it are not all stored
+    BodyNotStored,
+    /// Committed output tables are currently being rebuilt by horizon sync
+    OutputRebuild,
+}
+
+pub(crate) type CommittedKernelsInfo = (ChainMetadata, Vec<Option<(HashOutput, BlockHeader)>>);
+pub(crate) type CommittedOutputsMinedInfo = (ChainMetadata, Vec<Option<OutputMinedInfo>>);
+pub(crate) type CommittedQueryDeletedResult = (ChainMetadata, Vec<MinedInfo>);
+
+fn fetch_committed_header_by_hash<T: BlockchainBackend>(
+    db: &T,
+    hash: &FixedHash,
+    tip_height: u64,
+) -> Result<Option<BlockHeader>, ChainStorageError> {
+    let Some(header) = fetch_header_by_block_hash(db, *hash)? else {
+        return Ok(None);
+    };
+    if header.height > tip_height {
+        return Ok(None);
+    }
+    Ok(Some(header))
+}
+
+/// Returns `true` only when the output tables and output JMT match `metadata`'s committed tip and no horizon-sync
+/// output rebuild checkpoint is active.
+fn committed_outputs_are_consistent<T: BlockchainBackend>(
+    db: &T,
+    metadata: &ChainMetadata,
+) -> Result<bool, ChainStorageError> {
+    if db.fetch_horizon_sync_output_checkpoint()?.is_some() {
+        return Ok(false);
+    }
+    let Some(best_header) =
+        fetch_committed_header_by_hash(db, metadata.best_block_hash(), metadata.best_block_height())?
+    else {
+        return Ok(false);
+    };
+    match db.verify_horizon_sync_output_root(best_header.output_mr) {
+        Ok(()) => Ok(true),
+        Err(ChainStorageError::InvalidOperation(msg)) => {
+            debug!(
+                target: LOG_TARGET,
+                "Committed output root does not match best block #{} ({}): {msg}",
+                metadata.best_block_height(),
+                metadata.best_block_hash().to_hex(),
+            );
+            Ok(false)
+        },
+        Err(err) => Err(err),
+    }
+}
+
+fn fetch_latest_committed_output<T: BlockchainBackend>(
+    db: &T,
+    hash: &FixedHash,
+    tip_height: u64,
+) -> Result<Option<OutputMinedInfo>, ChainStorageError> {
+    let mut committed = Vec::new();
+    for info in db.fetch_outputs(hash)? {
+        if tip_height == u64::MAX || fetch_committed_header_by_hash(db, &info.header_hash, tip_height)?.is_some() {
+            committed.push(info);
+        }
+    }
+    committed.sort_by_key(|o| o.mined_height);
+    Ok(committed.into_iter().next_back())
+}
+
+fn fetch_outputs_with_spend_status_up_to<T: BlockchainBackend>(
+    db: &T,
+    hashes: Vec<HashOutput>,
+    tip_height: u64,
+) -> Result<Vec<Option<(TransactionOutput, bool)>>, ChainStorageError> {
+    let (smt_reader, current_version) = db.create_smt_reader()?;
+    let smt = JellyfishMerkleTree::<_, SmtHasher>::new(&smt_reader);
+    let mut result = Vec::with_capacity(hashes.len());
+    for hash in hashes {
+        let output = fetch_latest_committed_output(db, &hash, tip_height)?;
+        trace!(
+            target: LOG_TARGET,
+            "fetch_outputs_with_spend_status_up_to: hash: {}, output: {:?}",
+            hash.to_hex(),
+            output
+        );
+        if let Some(mined_info) = output {
+            let key_bytes: [u8; 32] = mined_info
+                .output
+                .commitment
+                .as_bytes()
+                .try_into()
+                .map_err(|_| ChainStorageError::UnexpectedResult("Commitment must be 32 bytes".to_string()))?;
+            let smt_key = KeyHash(key_bytes);
+            let expected_value = mined_info.output.smt_hash(mined_info.mined_height);
+            let stored_value = smt
+                .get(smt_key, current_version)
+                .map_err(ChainStorageError::JellyfishMerkleTreeError)?
+                .and_then(|bytes| bincode::deserialize::<Option<Vec<u8>>>(&bytes).ok())
+                .flatten();
+            let spent = stored_value.as_deref() != Some(expected_value.as_slice());
+            trace!(
+                target: LOG_TARGET,
+                "fetch_outputs_with_spend_status_up_to: smt_key: {smt_key:?}, spent: {spent}"
+            );
+            result.push(Some((mined_info.output, spent)));
+        } else {
+            result.push(None);
+        }
+    }
+    Ok(result)
+}
+
+fn sanitize_committed_mined_info<T: BlockchainBackend>(
+    db: &T,
+    info: MinedInfo,
+    tip_height: u64,
+) -> Result<Option<MinedInfo>, ChainStorageError> {
+    let output = match info.output {
+        Some(o) if fetch_committed_header_by_hash(db, &o.header_hash, tip_height)?.is_some() => Some(o),
+        _ => None,
+    };
+    let input = match info.input {
+        Some(i) if fetch_committed_header_by_hash(db, &i.header_hash, tip_height)?.is_some() => Some(i),
+        _ => None,
+    };
+    if output.is_some() || input.is_some() {
+        Ok(Some(MinedInfo { input, output }))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Runs `read` for block `hash` and checks under the same read lock, so that no write can commit in between, that the
+/// block is at `height`, the end header `end_hash` is at `end_height`, and the block bodies up to `end_height` are
+/// stored. Returns why not otherwise: a block that is no longer on the chain, or whose header is stored without its
+/// body (e.g. during header sync), reads as empty or fails, and its data must not be served. A failed read that is
+/// served keeps its error.
+fn read_on_requested_chain<T: BlockchainBackend, R>(
+    db: &T,
+    height: u64,
+    hash: &FixedHash,
+    end_height: u64,
+    end_hash: &FixedHash,
+    read: impl FnOnce(&T) -> Result<R, ChainStorageError>,
+) -> Result<Result<R, NotServed>, ChainStorageError> {
+    let res = read(db);
+    let (header_at_height, end_header) = fetch_header_pair(db, height, end_height)?;
+    if !is_on_requested_chain(hash, header_at_height.as_ref(), end_header.as_ref(), end_hash) {
+        return Ok(Err(NotServed::NotOnChain));
+    }
+    // Bodies are stored up to the best block, so a header above it may have no body
+    if end_height > db.fetch_chain_metadata()?.best_block_height() {
+        return Ok(Err(NotServed::BodyNotStored));
+    }
+    res.map(Ok)
+}
+
 pub fn fetch_headers<T: BlockchainBackend>(
     db: &T,
     mut start: u64,
@@ -3190,6 +3590,79 @@ fn reset_chain_to_genesis<T: BlockchainBackend>(db: &mut T) -> Result<(), ChainS
     txn.set_pruned_height(0);
     txn.set_horizon_data(kernel_sum, total_utxo_sum);
     db.write(txn)
+}
+
+/// The outputs the genesis block's own inputs spend. Inserting the genesis block keeps their rows but removes them
+/// from the commitment index and the output tree.
+fn genesis_spent_output_hashes(genesis_block: &ChainBlock) -> BTreeSet<FixedHash> {
+    genesis_block
+        .block()
+        .body
+        .inputs()
+        .iter()
+        .map(|input| input.output_hash())
+        .collect()
+}
+
+/// Whether a genesis output is indexed and in the output tree after inserting the genesis block
+fn is_unspent_genesis_output(output: &TransactionOutput, spent: &BTreeSet<FixedHash>) -> bool {
+    !output.is_burned() && !spent.contains(&output.hash())
+}
+
+/// Whether the output tables and the output tree hold exactly what inserting the genesis block leaves
+fn output_state_is_genesis<T: BlockchainBackend>(
+    db: &T,
+    genesis_block: &ChainBlock,
+) -> Result<bool, ChainStorageError> {
+    match db.verify_horizon_sync_output_root(genesis_block.header().output_mr) {
+        Ok(()) => {},
+        Err(ChainStorageError::InvalidOperation(_)) => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    let outputs = genesis_block.block().body.outputs();
+    let spent = genesis_spent_output_hashes(genesis_block);
+    let unspent = outputs
+        .iter()
+        .filter(|output| is_unspent_genesis_output(output, &spent))
+        .count();
+    // The tables `insert_output` writes and the output tree values, by their table names
+    let mut tables_checked = 0usize;
+    for stat in db.get_stats()?.db_stats() {
+        let expected = match stat.name {
+            "utxos" | "txos_hash_to_index" | "payref_to_output_index" => outputs.len(),
+            "utxo_commitment_index" | "jmt_values_data" => unspent,
+            _ => continue,
+        };
+        if stat.entries != expected {
+            return Ok(false);
+        }
+        tables_checked = tables_checked.saturating_add(1);
+    }
+    if tables_checked != 5 {
+        return Ok(false);
+    }
+    // With the counts matching, every genesis output being stored as expected leaves no room for anything else
+    let genesis_hash = *genesis_block.hash();
+    for output in outputs {
+        let hash = output.hash();
+        let stored = db
+            .fetch_outputs(&hash)?
+            .iter()
+            .any(|row| row.header_hash == genesis_hash);
+        let indexed_hash = if output.is_burned() {
+            None
+        } else {
+            db.fetch_unspent_output_hash_by_commitment(&output.commitment)?
+        };
+        let expected_hash = is_unspent_genesis_output(output, &spent).then_some(hash);
+        let has_payref = db
+            .fetch_mined_info_by_payref(&generate_payment_reference(&genesis_hash, &hash))
+            .is_ok();
+        if !stored || indexed_hash != expected_hash || !has_payref {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn store_pruning_horizon<T: BlockchainBackend>(db: &mut T, pruning_horizon: u64) -> Result<(), ChainStorageError> {
@@ -3678,17 +4151,42 @@ fn rewind_or_reset_to_height<T: BlockchainBackend>(
         );
     }
     // We might have more headers than blocks, so we first see if we need to delete the extra headers.
+    let new_header_tip = last_header_height.saturating_sub(steps_back);
     let mut txn = DbTransaction::new();
-    for h in 0..steps_back {
-        let height = last_header_height.saturating_sub(h);
+    // The checkpoint's outputs sit under headers up to its target, which are about to go
+    if db.fetch_horizon_sync_output_checkpoint()?.is_some_and(|checkpoint| {
+        cmp::max(checkpoint.checkpoint_height, checkpoint.sync_target_height) > new_header_tip
+    }) {
+        txn.clear_horizon_sync_output_checkpoint();
+    }
+    let mut write_size = 0usize;
+    for height in (new_header_tip.saturating_add(1)..=last_header_height).rev() {
         info!(
             target: LOG_TARGET,
             "Rewinding headers at height {}",
             height,
         );
+        let header = fetch_header(db, height)?;
+        let header_hash = header.hash();
+        // A failed horizon sync leaves outputs, and kernels with their block data, under headers above the block tip
+        let outputs = db.fetch_outputs_in_block(&header_hash)?;
+        if !outputs.is_empty() {
+            txn.prune_synced_outputs(header_hash, &outputs);
+        }
+        write_size = write_size
+            .saturating_add(outputs.len())
+            .saturating_add(1)
+            .saturating_add(queue_block_data_removal(db, &mut txn, &header)?);
         txn.delete_header(height);
+        // Each write removes whole heights from the top, so an interrupted rewind leaves a shorter consistent chain
+        if write_size >= HEADER_REWIND_WRITE_SIZE {
+            db.write(mem::take(&mut txn))?;
+            write_size = 0;
+        }
     }
-    db.write(txn)?;
+    if !txn.operations().is_empty() {
+        db.write(txn)?;
+    }
     // Delete blocks
     let steps_back = last_block_height.saturating_sub(target_height);
     // No blocks to remove, no need to update the best block
@@ -3753,6 +4251,26 @@ fn rewind_or_reset_to_height<T: BlockchainBackend>(
     }
 
     Ok((removed_blocks, false))
+}
+
+/// Queues the removal of the kernels, inputs and block accumulated data stored for the block of `header` without its
+/// body, as kernel sync leaves them above the block tip. Returns about how many rows that removes.
+fn queue_block_data_removal<T: BlockchainBackend>(
+    db: &T,
+    txn: &mut DbTransaction,
+    header: &BlockHeader,
+) -> Result<usize, ChainStorageError> {
+    if db.fetch_block_accumulated_data_by_height(header.height)?.is_none() {
+        return Ok(0);
+    }
+    let header_hash = header.hash();
+    txn.delete_block_accumulated_data(header.height);
+    txn.delete_all_kernerls_in_block(header_hash);
+    txn.delete_all_inputs_in_block(header_hash);
+    let kernels = header
+        .kernel_mmr_size
+        .saturating_sub(fetch_header(db, header.height.saturating_sub(1))?.kernel_mmr_size);
+    Ok(usize::try_from(kernels).unwrap_or(usize::MAX).saturating_add(1))
 }
 
 /// Whether rewinding to `target_height` reaches below a pruned node's pruned height, which resets the chain to the
@@ -5012,7 +5530,7 @@ fn insert_orphan_and_find_new_tips<T: BlockchainBackend>(
     txn.insert_orphan_chain_tip(hash, chain_block.accumulated_data().total_accumulated_difficulty);
     db.write(txn)?;
     let vm_key_height = tari_rx_vm_key_height(chain_header.height());
-    let tips = find_orphan_descendant_tips_of(
+    find_orphan_descendant_tips_of(
         db,
         chain_header,
         prev_timestamps,
@@ -5020,62 +5538,68 @@ fn insert_orphan_and_find_new_tips<T: BlockchainBackend>(
         rules,
         (vm_key_height, vm_key),
         fork_height,
+        false,
     )?;
-    debug!(target: LOG_TARGET, "Found {} new orphan tips", tips.len());
-    let mut txn = DbTransaction::new();
-    if !tips.iter().any(|tip| *tip.hash() == hash) {
-        txn.remove_orphan_chain_tip(hash);
-    }
-    for new_tip in tips.iter().filter(|tip| *tip.hash() != hash) {
-        txn.insert_orphan_chain_tip(*new_tip.hash(), new_tip.accumulated_data().total_accumulated_difficulty);
-    }
-    db.write(txn)?;
     Ok(true)
 }
 
-/// Links the orphans held on the main chain tip and makes their descendants orphan chain tips, as
-/// `insert_orphan_and_find_new_tips` does for a new orphan. Blocks committed by block sync never walk their children.
-fn link_orphans_on_tip<T: BlockchainBackend>(
+/// Links the orphans held on main chain blocks with a body at or above the pruned height, and makes their descendants
+/// orphan chain tips, as `insert_orphan_and_find_new_tips` does for a new orphan. Blocks committed by block sync never
+/// walk their children.
+fn link_held_orphans<T: BlockchainBackend>(
     db: &mut T,
     validator: &dyn HeaderChainLinkedValidator<T>,
     rules: &BaseNodeConsensusManager,
 ) -> Result<(), ChainStorageError> {
-    let tip = db.fetch_tip_header()?;
-    let children = db.fetch_orphan_children_of(*tip.hash())?;
-    // The walk fails on a child that is linked already, such as a rewound block. The children of a block are linked
-    // together, so they are walked only when none is linked.
-    // shortcut: a tip with both linked and unlinked children keeps the unlinked ones held, upgrade if a path ever links
-    // only some of them.
-    let mut all_unlinked = !children.is_empty();
-    for child in &children {
-        all_unlinked &= db.fetch_orphan_chain_block(child.hash())?.is_none();
+    let metadata = db.fetch_chain_metadata()?;
+    let mut anchor_heights = Vec::new();
+    for parent in db.fetch_parents_of_unlinked_orphans()? {
+        // A reorg that forks below the pruned height cannot be applied, and orphans and headers above the best block
+        // have no body on the main chain
+        if let Some(header) = fetch_header_by_block_hash(db, parent)? &&
+            header.height >= metadata.pruned_height() &&
+            header.height <= metadata.best_block_height()
+        {
+            anchor_heights.push(header.height);
+        }
     }
-    if !all_unlinked {
-        return Ok(());
+    anchor_heights.sort_unstable();
+    for height in anchor_heights {
+        let anchor = db.fetch_chain_header_by_height(height)?;
+        let hash = *anchor.hash();
+        if let Err(e) = link_held_orphans_on(db, anchor, validator, rules) {
+            warn!(target: LOG_TARGET, "Failed to link the orphans held on #{height} ({hash}): {e}");
+        }
     }
-    let mut prev_timestamps = get_previous_timestamps(db, tip.header(), rules)?;
-    prev_timestamps.push(tip.header().timestamp);
-    let vm_key_height = tari_rx_vm_key_height(tip.height());
+    Ok(())
+}
+
+fn link_held_orphans_on<T: BlockchainBackend>(
+    db: &mut T,
+    anchor: ChainHeader,
+    validator: &dyn HeaderChainLinkedValidator<T>,
+    rules: &BaseNodeConsensusManager,
+) -> Result<(), ChainStorageError> {
+    let mut prev_timestamps = get_previous_timestamps(db, anchor.header(), rules)?;
+    prev_timestamps.push(anchor.header().timestamp);
+    let vm_key_height = tari_rx_vm_key_height(anchor.height());
     let vm_key = *db.fetch_chain_header_by_height(vm_key_height)?.hash();
-    let (tip_hash, tip_height) = (*tip.hash(), tip.height());
-    let tips = find_orphan_descendant_tips_of(
+    let anchor_height = anchor.height();
+    find_orphan_descendant_tips_of(
         db,
-        tip,
+        anchor,
         prev_timestamps,
         validator,
         rules,
         (vm_key_height, vm_key),
-        tip_height,
-    )?;
-    let mut txn = DbTransaction::new();
-    // The walk returns the main chain tip itself when no child links
-    for new_tip in tips.iter().filter(|tip| *tip.hash() != tip_hash) {
-        txn.insert_orphan_chain_tip(*new_tip.hash(), new_tip.accumulated_data().total_accumulated_difficulty);
-    }
-    db.write(txn)
+        anchor_height,
+        true,
+    )
 }
 
-// Find the tip set of any orphans that have hash as an ancestor
+// Link the orphans that have `prev_chain_header` as an ancestor. Each child that links becomes an orphan chain tip in
+// place of its parent as it is linked, so a walk that stops early leaves a consistent tip set behind.
+#[allow(clippy::too_many_lines)]
 fn find_orphan_descendant_tips_of<T: BlockchainBackend>(
     db: &mut T,
     prev_chain_header: ChainHeader,
@@ -5087,7 +5611,9 @@ fn find_orphan_descendant_tips_of<T: BlockchainBackend>(
     // The highest height at which this orphan chain and the chain in the database are the same chain. Every
     // descendant found here is on the same orphan chain, so they all share it.
     fork_height: u64,
-) -> Result<Vec<ChainHeader>, ChainStorageError> {
+    // Linking a linked child fails, and only a main chain block can have one: an orphan's children link together
+    skip_linked_children: bool,
+) -> Result<(), ChainStorageError> {
     let children = db.fetch_orphan_children_of(*prev_chain_header.hash())?;
     debug!(
         target: LOG_TARGET,
@@ -5097,8 +5623,12 @@ fn find_orphan_descendant_tips_of<T: BlockchainBackend>(
         prev_chain_header.hash()
     );
 
-    let mut res = vec![];
     for child in children {
+        // A child whose accumulated data cannot be read, such as one with an unknown version, is treated as unlinked
+        // so that header validation rejects it rather than every walk failing on it
+        if skip_linked_children && matches!(db.fetch_orphan_chain_block(child.hash()), Ok(Some(_))) {
+            continue;
+        }
         debug!(
             target: LOG_TARGET,
             "Validating header #{} ({}), descendant of #{} ({})",
@@ -5152,9 +5682,12 @@ fn find_orphan_descendant_tips_of<T: BlockchainBackend>(
                 txn.set_accumulated_data_for_orphan(
                     chain_header.header().version,
                     chain_header.accumulated_data().clone(),
-                );
+                )
+                // A main chain parent is not a tip
+                .remove_orphan_chain_tip_if_exists(*prev_chain_header.hash())
+                .insert_orphan_chain_tip(child_hash, chain_header.accumulated_data().total_accumulated_difficulty);
                 db.write(txn)?;
-                let children = find_orphan_descendant_tips_of(
+                find_orphan_descendant_tips_of(
                     db,
                     chain_header,
                     prev_timestamps_for_children,
@@ -5162,8 +5695,8 @@ fn find_orphan_descendant_tips_of<T: BlockchainBackend>(
                     rules,
                     child_vm_key,
                     fork_height,
+                    false,
                 )?;
-                res.extend(children);
             },
             Err(e) => {
                 let failure = classify_header_failure(&e);
@@ -5188,17 +5721,7 @@ fn find_orphan_descendant_tips_of<T: BlockchainBackend>(
             },
         };
     }
-    // No child extends this orphan, so it is a tip itself
-    if res.is_empty() {
-        debug!(
-            target: LOG_TARGET,
-            "Found new orphan tip {} ({})",
-            prev_chain_header.height(),
-            prev_chain_header.hash(),
-        );
-        return Ok(vec![prev_chain_header]);
-    }
-    Ok(res)
+    Ok(())
 }
 fn get_previous_timestamps<T: BlockchainBackend>(
     db: &T,
@@ -6694,15 +7217,77 @@ mod test {
         let (_, chain) = create_main_chain(&db, block_specs!(["A->GB"], ["B->A"], ["C->B"]));
         let b = chain.get("B").unwrap();
 
-        let (outputs, header_at_height, end_header) =
+        let (outputs, header_at_height, end_header, best_block_height) =
             db.fetch_outputs_in_block_and_header_pair(*b.hash(), 2, 3).unwrap();
         assert_eq!(outputs, db.fetch_outputs_in_block(*b.hash()).unwrap());
         assert!(!outputs.is_empty());
         assert_eq!(header_at_height.unwrap().hash(), *b.hash());
         assert_eq!(end_header.unwrap().hash(), *chain.get("C").unwrap().hash());
+        assert_eq!(best_block_height, 3);
 
-        let (_, _, missing) = db.fetch_outputs_in_block_and_header_pair(*b.hash(), 2, 4).unwrap();
+        let (_, _, missing, best_block_height) = db.fetch_outputs_in_block_and_header_pair(*b.hash(), 2, 4).unwrap();
         assert!(missing.is_none());
+        assert_eq!(best_block_height, 3);
+    }
+
+    #[test]
+    fn fetch_outputs_in_block_on_chain_checks_chain_tip_and_output_rebuild() {
+        let db = create_new_blockchain();
+        let (_, chain) = create_main_chain(&db, block_specs!(["A->GB"], ["B->A"], ["C->B"]));
+        let b = chain.get("B").unwrap();
+        let c = chain.get("C").unwrap();
+
+        let outputs = db
+            .fetch_outputs_in_block_on_chain(2, *b.hash(), 3, *c.hash())
+            .unwrap()
+            .unwrap();
+        assert_eq!(outputs, db.fetch_outputs_in_block(*b.hash()).unwrap());
+        assert!(!outputs.is_empty());
+
+        let (_, future) = create_chained_blocks(&db, block_specs!(["D->GB"]), c.clone());
+        let d = future.get("D").unwrap();
+        db.insert_valid_headers(vec![d.to_chain_header()]).unwrap();
+        let res = db.fetch_outputs_in_block_on_chain(2, *b.hash(), 4, *d.hash()).unwrap();
+        assert!(matches!(res, Err(NotServed::BodyNotStored)));
+
+        let mut txn = DbTransaction::new();
+        txn.clear_horizon_sync_output_state();
+        db.write(txn).unwrap();
+        let res = db.fetch_outputs_in_block_on_chain(2, *b.hash(), 3, *c.hash()).unwrap();
+        assert!(matches!(res, Err(NotServed::OutputRebuild)));
+    }
+
+    #[test]
+    fn fetch_outputs_with_spend_status_at_tip_checks_smt_leaf_value_when_commitment_is_reused() {
+        let db = create_new_blockchain();
+        let (_, chain) = create_main_chain(&db, block_specs!(["A->GB"], ["B->A"]));
+        let a = chain.get("A").unwrap();
+        let b = chain.get("B").unwrap();
+        let output_x = a.block().body.outputs().first().unwrap().clone();
+        let mut output_y = output_x.clone();
+        output_y.sender_offset_public_key = CompressedPublicKey::default();
+        assert_ne!(output_x.hash(), output_y.hash());
+
+        let initial = db
+            .fetch_outputs_with_spend_status_at_tip(vec![output_x.hash()])
+            .unwrap();
+        assert_eq!(initial, vec![Some((output_x.clone(), false))]);
+
+        let key_bytes: [u8; 32] = output_y.commitment.as_bytes().try_into().unwrap();
+        let mut txn = DbTransaction::new();
+        txn.delete_utxo_commitment_index_entry(output_x.commitment.clone());
+        txn.insert_utxo(output_y.clone(), *b.hash(), b.height(), b.header().timestamp.as_u64());
+        txn.apply_horizon_state_tree_updates(vec![HorizonStateTreeUpdate {
+            key: FixedHash::from(key_bytes),
+            value: Some(output_y.smt_hash(b.height())),
+            replaces_value: true,
+        }]);
+        db.write(txn).unwrap();
+
+        let statuses = db
+            .fetch_outputs_with_spend_status_at_tip(vec![output_x.hash(), output_y.hash()])
+            .unwrap();
+        assert_eq!(statuses, vec![Some((output_x, true)), Some((output_y, false))]);
     }
 
     /// A rewind past a pruned node's horizon keeps none of the blocks it removes, so it must not index an orphan chain
@@ -10460,6 +11045,242 @@ mod test {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// Holds `blocks` as orphans with no accumulated data, the way blocks are held on a header with no body yet
+    fn hold_unlinked(db: &BlockchainDatabase<TempDatabase>, blocks: &[&Arc<ChainBlock>]) {
+        let mut txn = DbTransaction::new();
+        for block in blocks {
+            txn.insert_orphan(block.to_arc_block());
+        }
+        db.write(txn).unwrap();
+    }
+
+    fn is_linked(db: &BlockchainDatabase<TempDatabase>, block: &ChainBlock) -> bool {
+        db.db_read_access()
+            .unwrap()
+            .fetch_orphan_chain_block(*block.hash())
+            .unwrap()
+            .is_some()
+    }
+
+    fn is_orphan_tip(db: &BlockchainDatabase<TempDatabase>, block: &ChainBlock) -> bool {
+        db.db_read_access()
+            .unwrap()
+            .fetch_orphan_chain_tip_by_hash(block.hash())
+            .unwrap()
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn held_orphans_link_on_a_main_chain_block_with_a_linked_child() {
+        let test = TestHarness::setup();
+        let (_, main_chain) = create_main_chain(&test.db, block_specs!(["A1->GB"], ["A2->A1"], ["A3->A2"], ["A4->A3"]));
+        let a1 = main_chain.get("A1").unwrap().clone();
+        let (_, linked) = create_chained_blocks(&test.db, block_specs!(["L2->GB"]), a1.clone());
+        let l2 = linked.get("L2").unwrap().clone();
+        test.db.add_block(l2.to_arc_block()).unwrap().result.assert_orphaned();
+        let l2_linked = test
+            .db
+            .db_read_access()
+            .unwrap()
+            .fetch_orphan_chain_block(*l2.hash())
+            .unwrap()
+            .unwrap();
+        let (_, held) = create_chained_blocks(&test.db, block_specs!(["U2->GB"], ["U3->U2"]), a1);
+        let (u2, u3) = (held.get("U2").unwrap(), held.get("U3").unwrap());
+        hold_unlinked(&test.db, &[u2, u3]);
+
+        let outcome = test.db.swap_to_highest_pow_chain().unwrap();
+
+        assert!(!outcome.result.was_chain_modified());
+        assert!(is_linked(&test.db, u2));
+        assert!(!is_orphan_tip(&test.db, u2));
+        assert!(is_orphan_tip(&test.db, u3));
+        let l2_after = test
+            .db
+            .db_read_access()
+            .unwrap()
+            .fetch_orphan_chain_block(*l2.hash())
+            .unwrap()
+            .unwrap();
+        assert_eq!(l2_after.accumulated_data(), l2_linked.accumulated_data());
+        assert!(is_orphan_tip(&test.db, &l2));
+    }
+
+    #[tokio::test]
+    async fn held_orphans_link_on_a_block_at_but_not_below_the_pruned_height() {
+        let test = TestHarness::setup();
+        let (_, main_chain) = create_main_chain(&test.db, block_specs!(["A1->GB"], ["A2->A1"], ["A3->A2"]));
+        let (a1, a2) = (
+            main_chain.get("A1").unwrap().clone(),
+            main_chain.get("A2").unwrap().clone(),
+        );
+        let mut txn = DbTransaction::new();
+        txn.set_pruned_height(a2.height());
+        test.db.write(txn).unwrap();
+        let (_, below) = create_chained_blocks(&test.db, block_specs!(["U2->GB"]), a1);
+        let u2 = below.get("U2").unwrap();
+        let (_, at) = create_chained_blocks(&test.db, block_specs!(["V3->GB"], ["V4->V3"]), a2);
+        let (v3, v4) = (at.get("V3").unwrap(), at.get("V4").unwrap());
+        hold_unlinked(&test.db, &[u2, v3, v4]);
+
+        test.db.swap_to_highest_pow_chain().unwrap();
+
+        assert_eq!(*test.db.get_chain_metadata().unwrap().best_block_hash(), *v4.hash());
+        assert!(!is_linked(&test.db, u2));
+        assert!(!is_orphan_tip(&test.db, u2));
+    }
+
+    #[tokio::test]
+    async fn held_orphans_on_a_header_above_the_best_block_are_not_linked() {
+        let test = TestHarness::setup();
+        let (_, main_chain) = create_main_chain(
+            &test.db,
+            block_specs!(["B1->GB"], ["B2->B1"], ["B3->B2"], ["H4->B3"], ["H5->H4"]),
+        );
+        let b3 = main_chain.get("B3").unwrap().clone();
+        let h5 = main_chain.get("H5").unwrap().clone();
+        test.db.rewind_to_height(b3.height()).unwrap();
+        test.db.cleanup_all_orphans().unwrap();
+        test.db
+            .insert_valid_headers(vec![main_chain.get("H4").unwrap().to_chain_header()])
+            .unwrap();
+        test.db.add_block(h5.to_arc_block()).unwrap().result.assert_orphaned();
+
+        let outcome = test.db.swap_to_highest_pow_chain().unwrap();
+
+        assert!(!outcome.result.was_chain_modified());
+        assert_eq!(*test.db.get_chain_metadata().unwrap().best_block_hash(), *b3.hash());
+        assert!(test.db.fetch_orphan(*h5.hash()).is_ok());
+        assert!(!is_linked(&test.db, &h5));
+        assert!(!is_orphan_tip(&test.db, &h5));
+    }
+
+    /// The real header validator, except that the header named in `fault` fails with a storage error, a local fault
+    struct FaultingHeaderValidator {
+        inner: HeaderFullValidator,
+        fault: Arc<sync::Mutex<Option<HashOutput>>>,
+    }
+
+    impl HeaderChainLinkedValidator<TempDatabase> for FaultingHeaderValidator {
+        fn validate(
+            &self,
+            db: &TempDatabase,
+            header: &BlockHeader,
+            prev_header: &BlockHeader,
+            prev_timestamps: &[EpochTime],
+            target_difficulty: Option<AdjustedTarget>,
+            chain_context: HeaderChainContext<'_>,
+        ) -> Result<ValidatedHeader, ValidationError> {
+            if *self.fault.lock().unwrap() == Some(header.hash()) {
+                return Err(ValidationError::FatalStorageError("test fault".to_string()));
+            }
+            HeaderChainLinkedValidator::validate(
+                &self.inner,
+                db,
+                header,
+                prev_header,
+                prev_timestamps,
+                target_difficulty,
+                chain_context,
+            )
+        }
+    }
+
+    /// A store with mock body validators and a `FaultingHeaderValidator`, with a handle to set its fault
+    fn create_store_with_faulting_header_validator()
+    -> (BlockchainDatabase<TempDatabase>, Arc<sync::Mutex<Option<HashOutput>>>) {
+        let rules = BaseNodeConsensusManager::builder(Network::LocalNet).build().unwrap();
+        let fault = Arc::new(sync::Mutex::new(None));
+        let validators = Validators::new(
+            MockValidator::new(true),
+            FaultingHeaderValidator {
+                inner: HeaderFullValidator::new(
+                    rules.clone(),
+                    DifficultyCalculator::new(rules.clone(), Default::default()),
+                ),
+                fault: fault.clone(),
+            },
+            MockValidator::new(true),
+        );
+        let db = crate::test_helpers::blockchain::create_store_with_consensus_and_validators(rules, validators);
+        (db, fault)
+    }
+
+    #[tokio::test]
+    async fn held_orphans_link_on_one_main_chain_block_when_another_fails_to_link() {
+        let (db, fault) = create_store_with_faulting_header_validator();
+        let (_, main_chain) = create_main_chain(&db, block_specs!(["A1->GB"], ["A2->A1"], ["A3->A2"]));
+        let (a1, a2) = (
+            main_chain.get("A1").unwrap().clone(),
+            main_chain.get("A2").unwrap().clone(),
+        );
+        // A1 is walked first and stops on X2 with a local fault
+        let (_, faulting) = create_chained_blocks(&db, block_specs!(["X2->GB"]), a1);
+        let x2 = faulting.get("X2").unwrap();
+        *fault.lock().unwrap() = Some(*x2.hash());
+        let (_, bad_fork) = create_chained_blocks(&db, block_specs!(["Y3->GB"]), a2.clone());
+        let mut y3 = bad_fork.get("Y3").unwrap().block().clone();
+        // Below the median of the previous timestamps
+        y3.header.timestamp = EpochTime::from(0);
+        let y3_hash = y3.hash();
+        let (_, good_fork) = create_chained_blocks(&db, block_specs!(["G3->GB"], ["G4->G3"]), a2);
+        let (g3, g4) = (good_fork.get("G3").unwrap(), good_fork.get("G4").unwrap());
+        hold_unlinked(&db, &[x2, g3, g4]);
+        let mut txn = DbTransaction::new();
+        txn.insert_orphan(Arc::new(y3));
+        db.write(txn).unwrap();
+
+        let outcome = db.swap_to_highest_pow_chain().unwrap();
+
+        let added: Vec<_> = outcome.result.added_blocks().iter().map(|b| *b.hash()).collect();
+        assert_eq!(added, vec![*g3.hash(), *g4.hash()]);
+        assert_eq!(*db.get_chain_metadata().unwrap().best_block_hash(), *g4.hash());
+        assert!(db.fetch_orphan(*x2.hash()).is_ok());
+        assert!(!is_linked(&db, x2));
+        assert!(db.fetch_orphan(y3_hash).is_err());
+    }
+
+    #[tokio::test]
+    async fn orphans_linked_before_a_walk_stops_are_tips() {
+        let (db, fault) = create_store_with_faulting_header_validator();
+        let (_, main_chain) = create_main_chain(&db, block_specs!(["A1->GB"], ["A2->A1"], ["A3->A2"]));
+        let a1 = main_chain.get("A1").unwrap().clone();
+        let (_, held) = create_chained_blocks(&db, block_specs!(["P2->GB"], ["P3->P2"], ["P4->P3"], ["P5->P4"]), a1);
+        let [p2, p3, p4, p5] = ["P2", "P3", "P4", "P5"].map(|name| held.get(name).unwrap());
+        *fault.lock().unwrap() = Some(*p5.hash());
+        hold_unlinked(&db, &[p2, p3, p4, p5]);
+
+        let outcome = db.swap_to_highest_pow_chain().unwrap();
+
+        let added: Vec<_> = outcome.result.added_blocks().iter().map(|b| *b.hash()).collect();
+        assert_eq!(added, vec![*p2.hash(), *p3.hash(), *p4.hash()]);
+        assert_eq!(*db.get_chain_metadata().unwrap().best_block_hash(), *p4.hash());
+        assert!(db.fetch_orphan(*p5.hash()).is_ok());
+        assert!(!is_linked(&db, p5));
+    }
+
+    #[tokio::test]
+    async fn held_orphans_link_next_to_a_sibling_with_an_unknown_version() {
+        let (db, _) = create_store_with_faulting_header_validator();
+        let (_, main_chain) = create_main_chain(&db, block_specs!(["A1->GB"], ["A2->A1"]));
+        let a2 = main_chain.get("A2").unwrap().clone();
+        let (_, bad_fork) = create_chained_blocks(&db, block_specs!(["B3->GB"]), a2.clone());
+        let mut b3 = bad_fork.get("B3").unwrap().block().clone();
+        b3.header.version = u16::MAX;
+        let b3_hash = b3.hash();
+        let mut txn = DbTransaction::new();
+        txn.insert_orphan(Arc::new(b3));
+        db.write(txn).unwrap();
+        let (_, good_fork) = create_chained_blocks(&db, block_specs!(["G3->GB"]), a2);
+        let g3 = good_fork.get("G3").unwrap();
+        hold_unlinked(&db, &[g3]);
+
+        db.swap_to_highest_pow_chain().unwrap();
+
+        assert_eq!(*db.get_chain_metadata().unwrap().best_block_hash(), *g3.hash());
+        assert!(db.fetch_orphan(b3_hash).is_err());
     }
 
     #[ignore]

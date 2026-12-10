@@ -36,7 +36,8 @@ use crate::{
     consensus::ConsensusConstants,
     fee::{Fee, addressed_output_memo, recipient_output_features_and_scripts_size},
     key_manager::TransactionKeyManagerInterface,
-    multisig::script::get_multi_sig_script_components,
+    multisig::script::validate_multisig_spend_signature_count,
+    offline_signing::one_sided_signer::validate_multisig_threshold,
     transaction_builder::{FinalizedTransaction, RecipientSpec},
     transaction_components::{
         OutputFeatures,
@@ -79,21 +80,14 @@ where TKeyManagerInterface: TransactionKeyManagerInterface
         ),
         TransactionBuilderError,
     > {
-        if party_number == 0 || (party_number as usize) > public_keys.len() {
-            return Err(TransactionError::BuilderError(format!(
-                "Invalid multisig threshold party_number={}, participants={}",
-                party_number,
-                public_keys.len()
-            ))
-            .into());
-        }
+        validate_multisig_threshold(party_number, public_keys.len())?;
 
         let mut message = Box::new([0u8; 32]);
         rand::rng().fill_bytes(message.as_mut());
 
         let user_data = uuid.as_bytes().to_vec();
         let fee_estimate = tx_builder.get_fee_estimate_without_change()?;
-        let payment_id =
+        let mut payment_id =
             MemoField::new_address_and_data(recipient.clone(), fee_estimate, true, TxType::PaymentToOther, user_data)
                 .map_err(|e| TransactionError::BuilderError(format!("Failed to create MemoField: {}", e)))?;
 
@@ -108,6 +102,8 @@ where TKeyManagerInterface: TransactionKeyManagerInterface
         tx_builder.reserve_sender_offset_keys(&[])?;
 
         let finalized_builder = tx_builder.build()?;
+        // The builder writes the settled fee into the on-chain memo; the copy returned to the wallet must match it.
+        payment_id.set_fee(finalized_builder.transaction.body.get_total_fee()?);
         let output =
             finalized_builder.spec_outputs.first().cloned().ok_or_else(|| {
                 TransactionBuilderError::Other("The multisig recipient output was not built".to_string())
@@ -141,17 +137,9 @@ where TKeyManagerInterface: TransactionKeyManagerInterface
         output: WalletOutput,
         consensus_constants: &ConsensusConstants,
     ) -> Result<(FinalizedTransaction, MemoField, MicroMinotari), TransactionBuilderError> {
-        // Enforce correct signature count and ordering for the multisig script
-        let (_ephemeral_pubkeys, threshold) = get_multi_sig_script_components(output.script())
-            .ok_or(TransactionError::BuilderError("no keys found".to_string()))?;
-        if signatures.len() < threshold as usize {
-            return Err(TransactionError::BuilderError(format!(
-                "Insufficient signatures: need at least {}, got {}",
-                threshold,
-                signatures.len()
-            ))
-            .into());
-        }
+        // `CheckMultiSigVerify` consumes exactly `m` signatures; any extra would fail the spend with
+        // NonUnitLengthStack.
+        validate_multisig_spend_signature_count(output.script(), signatures.len())?;
 
         let mut input_stack = ExecutionStack::default();
         for sig in signatures {
@@ -228,12 +216,19 @@ where TKeyManagerInterface: TransactionKeyManagerInterface
 
 #[cfg(test)]
 mod test {
+    use std::{
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
     use tari_common::configuration::Network;
     use tari_common_types::tari_address::{TariAddress, TariAddressFeatures};
     use tari_script::{CompressedCheckSigSchnorrSignature, ExecutionStack, Opcode, TariScript};
+    use uuid::Uuid;
 
     use crate::{
         MicroMinotari,
+        TransactionBuilder,
         key_manager::{KeyManager, TransactionKeyManagerInterface},
         multisig::session::MultisigSession,
         test_helpers::create_consensus_manager,
@@ -311,6 +306,95 @@ mod test {
             finalized.transaction.body.outputs().len(),
             1,
             "there must be no change output"
+        );
+    }
+
+    #[test]
+    fn create_deposit_refuses_an_unmeetable_threshold() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let recipient = TariAddress::new_dual_address(
+            key_manager.get_view_key().pub_key,
+            key_manager.get_spend_key().pub_key,
+            Network::LocalNet,
+            TariAddressFeatures::create_one_sided_only(),
+            None,
+        )
+        .unwrap();
+        for (m, n) in [(0u8, 2usize), (3, 2), (1, 0), (2, 14), (2, 33)] {
+            let tx_builder = TransactionBuilder::new(
+                create_consensus_manager().consensus_constants(0).clone(),
+                key_manager.clone(),
+                Network::LocalNet,
+            )
+            .unwrap();
+            let mut session = MultisigSession::new(key_manager.clone());
+            let future = session.create_deposit_multisig_transaction(
+                MicroMinotari(1000),
+                m,
+                vec![key_manager.get_spend_key().pub_key; n],
+                recipient.clone(),
+                tx_builder,
+                Uuid::nil(),
+            );
+            // The threshold is checked before anything is awaited, so one poll settles it.
+            let Poll::Ready(result) = pin!(future).poll(&mut Context::from_waker(Waker::noop())) else {
+                panic!("{m} of {n}: the deposit did not fail on the threshold");
+            };
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("invalid multisig threshold"), "{m} of {n}: {err}");
+        }
+    }
+
+    #[test]
+    fn spend_multisig_utxo_requires_exact_signature_count() {
+        let rules = create_consensus_manager();
+        let consensus_constants = rules.consensus_constants(0);
+        let key_manager = KeyManager::new_random().unwrap();
+        let recipient_key_manager = KeyManager::new_random().unwrap();
+        let recipient = TariAddress::new_dual_address(
+            recipient_key_manager.get_view_key().pub_key,
+            recipient_key_manager.get_spend_key().pub_key,
+            Network::LocalNet,
+            TariAddressFeatures::create_one_sided_only(),
+            None,
+        )
+        .unwrap();
+        let session = MultisigSession::new(key_manager.clone());
+
+        // Excess signatures (> threshold) must be rejected before building a transaction that would fail with
+        // NonUnitLengthStack
+        let amount = MicroMinotari(100_000);
+        let (commitment_mask, script_key) = key_manager.get_next_commitment_mask_and_script_key().unwrap();
+        let party_key = key_manager.get_random_key(None, None).unwrap();
+        let sender_offset = key_manager.get_random_key(None, None).unwrap();
+        let script = TariScript::new(vec![
+            Opcode::CheckMultiSigVerify(1, 1, vec![party_key.pub_key], Box::new([0u8; 32])),
+            Opcode::PushPubKey(Box::new(script_key.pub_key)),
+        ])
+        .unwrap();
+        let input = WalletOutputBuilder::new(amount, commitment_mask.key_id)
+            .with_script(script)
+            .with_features(OutputFeatures::default())
+            .with_input_data(ExecutionStack::default())
+            .encrypt_data_for_recovery(&key_manager, None, MemoField::default())
+            .unwrap()
+            .with_script_key(script_key.key_id)
+            .with_sender_offset_public_key(sender_offset.pub_key)
+            .sign_metadata_signature(&key_manager, &sender_offset.key_id)
+            .unwrap()
+            .try_build(&key_manager)
+            .unwrap();
+
+        let excess_sigs = vec![
+            CompressedCheckSigSchnorrSignature::default(),
+            CompressedCheckSigSchnorrSignature::default(),
+        ];
+        let spend_err = session
+            .spend_multisig_utxo(excess_sigs, recipient, input, consensus_constants)
+            .unwrap_err();
+        assert!(
+            spend_err.to_string().contains("expected exactly 1, got 2"),
+            "expected excess signatures to be rejected, got {spend_err:?}"
         );
     }
 }

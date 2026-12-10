@@ -20,15 +20,19 @@
 //  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 //  USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 use futures::StreamExt;
+use tari_comms::peer_manager::NodeId;
 use tari_service_framework::reply_channel;
 use tari_transaction_components::transaction_components::Transaction;
-use tokio::{sync::Mutex, task};
+use tokio::{sync::Mutex, task, time::sleep};
 
 use crate::mempool::{
     MempoolServiceError,
@@ -51,7 +55,9 @@ pub struct MempoolMockState {
     get_stats: Arc<Mutex<StatsResponse>>,
     get_tx_state_by_excess_sig: Arc<Mutex<TxStorageResponse>>,
     submit_transaction: Arc<Mutex<TxStorageResponse>>,
+    submit_transaction_delay: Arc<Mutex<Duration>>,
     submitted_transactions: Arc<Mutex<Vec<Transaction>>>,
+    submitted_transaction_peers: Arc<Mutex<Vec<Option<NodeId>>>>,
     calls: Arc<AtomicUsize>,
 }
 
@@ -65,7 +71,9 @@ impl Default for MempoolMockState {
             })),
             get_tx_state_by_excess_sig: Arc::new(Mutex::new(TxStorageResponse::NotStored(None))),
             submit_transaction: Arc::new(Mutex::new(TxStorageResponse::NotStored(None))),
+            submit_transaction_delay: Arc::new(Mutex::new(Duration::ZERO)),
             submitted_transactions: Arc::new(Mutex::new(Vec::new())),
+            submitted_transaction_peers: Arc::new(Mutex::new(Vec::new())),
             calls: Arc::new(Default::default()),
         }
     }
@@ -84,9 +92,19 @@ impl MempoolMockState {
         *self.submit_transaction.lock().await = resp;
     }
 
+    /// How long the mock takes to answer a submission; it answers nothing else meanwhile
+    pub async fn set_submit_transaction_delay(&self, delay: Duration) {
+        *self.submit_transaction_delay.lock().await = delay;
+    }
+
     /// Every transaction submitted to the mock, in order
     pub async fn submitted_transactions(&self) -> Vec<Transaction> {
         self.submitted_transactions.lock().await.clone()
+    }
+
+    /// Source peer (if any) recorded for each submitted transaction, in order
+    pub async fn submitted_transaction_peers(&self) -> Vec<Option<NodeId>> {
+        self.submitted_transaction_peers.lock().await.clone()
     }
 
     fn inc_call_count(&self) {
@@ -130,6 +148,7 @@ impl MempoolServiceMock {
             GetStats,
             GetTxStateByExcessSig,
             SubmitTransaction,
+            SubmitTransactionFromPeer,
         };
 
         self.state.inc_call_count();
@@ -144,6 +163,25 @@ impl MempoolServiceMock {
             )),
             SubmitTransaction(tx) => {
                 self.state.submitted_transactions.lock().await.push(tx);
+                self.state.submitted_transaction_peers.lock().await.push(None);
+                let delay = *self.state.submit_transaction_delay.lock().await;
+                sleep(delay).await;
+                Ok(MempoolResponse::TxStorage(
+                    self.state.submit_transaction.lock().await.clone(),
+                ))
+            },
+            SubmitTransactionFromPeer { tx, source_peer } => {
+                if tx.body.kernels().is_empty() {
+                    return Err(MempoolServiceError::TransactionNoKernels);
+                }
+                self.state.submitted_transactions.lock().await.push(tx);
+                self.state
+                    .submitted_transaction_peers
+                    .lock()
+                    .await
+                    .push(Some(source_peer));
+                let delay = *self.state.submit_transaction_delay.lock().await;
+                sleep(delay).await;
                 Ok(MempoolResponse::TxStorage(
                     self.state.submit_transaction.lock().await.clone(),
                 ))

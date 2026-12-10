@@ -25,6 +25,7 @@ use std::{
     fmt,
     fmt::{Display, Formatter},
     sync::Arc,
+    time::Duration,
 };
 
 use chrono::{DateTime, Utc};
@@ -53,6 +54,7 @@ use tari_transaction_components::{
             SignedOneSidedDepositMultisigTransactionResult,
             SignedOneSidedTransactionResult,
             SignedOneSidedWithdrawMultisigTransactionResult,
+            SignedTransactionResult,
         },
     },
     rpc::models::FeePerGramStat,
@@ -174,6 +176,8 @@ pub enum TransactionServiceRequest {
         output_features: Box<OutputFeatures>,
         fee_per_gram: MicroMinotari,
         payment_id: MemoField,
+        /// How long the offline signer accepts the payload for; `None` for the default.
+        payload_lifetime: Option<Duration>,
     },
     SignOneSidedTransaction {
         request: ConfirmedPayload<PrepareOneSidedTransactionForSigningResult>,
@@ -186,7 +190,7 @@ pub enum TransactionServiceRequest {
         request: ConfirmedPayload<PrepareWithdrawMultisigTransactionResult>,
     },
     BroadcastSignedOneSidedTransaction {
-        request: SignedOneSidedTransactionResult,
+        request: SignedTransactionResult,
     },
     SendOneSidedTransaction {
         destination: TariAddress,
@@ -228,6 +232,9 @@ pub enum TransactionServiceRequest {
         MemoField,
     ),
     CancelPendingTransaction(TxId),
+    /// Release the inputs locked under a prepared payload's tx_id, which has no transaction record until it is
+    /// submitted.
+    CancelRecordLessTransaction(TxId),
     CancelCompletedTransaction(TxId),
     ImportUtxoWithStatus {
         amount: MicroMinotari,
@@ -240,6 +247,8 @@ pub enum TransactionServiceRequest {
         optional_tx_id: Option<TxId>,
         lock_height: u64,
         provenance: RecoveryProvenance,
+        /// The user supplied the output together with its keys
+        user_import: bool,
     },
     SubmitTransactionToSelf(TxId, Transaction, MicroMinotari, MicroMinotari, MemoField),
     RestartBroadcastProtocols,
@@ -273,9 +282,11 @@ pub enum TransactionServiceRequest {
     GetTransactionByHistoricalPayref(FixedHash),
     PrepareDepositMultisigTransaction {
         request: CreateMultisigUtxo,
+        payload_lifetime: Option<Duration>,
     },
     PrepareWithdrawMultisigTransaction {
         request: WithdrawMultisigUtxo,
+        payload_lifetime: Option<Duration>,
     },
     CreateMultisigUtxo {
         request: CreateMultisigUtxo,
@@ -492,6 +503,7 @@ impl fmt::Display for TransactionServiceRequest {
                 write!(f, "SendShaAtomicSwapTransaction (to {k}, {v}, {id})")
             },
             Self::CancelPendingTransaction(t) => write!(f, "CancelPendingTransaction ({t})"),
+            Self::CancelRecordLessTransaction(t) => write!(f, "CancelRecordLessTransaction ({t})"),
             Self::CancelCompletedTransaction(t) => write!(f, "CancelCompletedTransaction ({t})"),
             Self::ImportUtxoWithStatus {
                 amount,
@@ -564,10 +576,10 @@ impl fmt::Display for TransactionServiceRequest {
                     utxo_commitment, recipient_address, signatures
                 )
             },
-            Self::PrepareDepositMultisigTransaction { request } => {
+            Self::PrepareDepositMultisigTransaction { request, .. } => {
                 write!(f, "PrepareDepositMultisigTransaction (request: {:?})", request)
             },
-            Self::PrepareWithdrawMultisigTransaction { request } => {
+            Self::PrepareWithdrawMultisigTransaction { request, .. } => {
                 write!(f, "PrepareWithdrawMultisigTransaction (request: {:?})", request)
             },
             Self::GetBurnProof { output_hash } => {
@@ -609,7 +621,8 @@ pub enum TransactionServiceResponse {
     CompletedTransactions(Vec<CompletedTransaction>),
     CompletedTransaction(Box<CompletedTransaction>),
     BaseNodePublicKeySet,
-    UtxoImported(TxId),
+    /// The id of the transaction recorded for the output, or `None` if it is not received funds and none was recorded
+    UtxoImported(Option<TxId>),
     TransactionSubmitted,
     ProtocolsRestarted,
     ReorgProcessed,
@@ -925,6 +938,7 @@ impl TransactionServiceHandle {
         output_features: OutputFeatures,
         fee_per_gram: MicroMinotari,
         payment_id: MemoField,
+        payload_lifetime: Option<Duration>,
     ) -> Result<PrepareOneSidedTransactionForSigningResult, TransactionServiceError> {
         match self
             .handle
@@ -935,6 +949,7 @@ impl TransactionServiceHandle {
                 output_features: Box::new(output_features),
                 fee_per_gram,
                 payment_id,
+                payload_lifetime,
             })
             .await
             .inspect_err(
@@ -999,7 +1014,7 @@ impl TransactionServiceHandle {
 
     pub async fn broadcast_signed_one_sided_transaction(
         &mut self,
-        request: SignedOneSidedTransactionResult,
+        request: SignedTransactionResult,
     ) -> Result<Vec<TxId>, TransactionServiceError> {
         match self
             .handle
@@ -1303,6 +1318,23 @@ impl TransactionServiceHandle {
         }
     }
 
+    /// Releases the inputs locked under `tx_id`, which must have no transaction record. Fails with the output
+    /// manager's `ValueNotFound` if nothing is locked under it.
+    pub async fn cancel_record_less_transaction(&mut self, tx_id: TxId) -> Result<(), TransactionServiceError> {
+        match self
+            .handle
+            .call(TransactionServiceRequest::CancelRecordLessTransaction(tx_id))
+            .await
+            .inspect_err(
+                |e| warn!(target: LOG_TARGET, "TransactionServiceRequest::CancelRecordLessTransaction({e})"),
+            )?? {
+            TransactionServiceResponse::TransactionCancelled => Ok(()),
+            _ => Err(TransactionServiceError::UnexpectedApiResponse(
+                "TransactionServiceRequest::CancelRecordLessTransaction".to_string(),
+            )),
+        }
+    }
+
     pub async fn cancel_completed_transaction(&mut self, tx_id: TxId) -> Result<(), TransactionServiceError> {
         match self
             .handle
@@ -1532,7 +1564,8 @@ impl TransactionServiceHandle {
         optional_tx_id: Option<TxId>,
         lock_height: u64,
         provenance: RecoveryProvenance,
-    ) -> Result<TxId, TransactionServiceError> {
+        user_import: bool,
+    ) -> Result<Option<TxId>, TransactionServiceError> {
         match self
             .handle
             .call(TransactionServiceRequest::ImportUtxoWithStatus {
@@ -1546,6 +1579,7 @@ impl TransactionServiceHandle {
                 optional_tx_id,
                 lock_height,
                 provenance,
+                user_import,
             })
             .await
             .inspect_err(|e| warn!(target: LOG_TARGET, "TransactionServiceRequest::ImportUtxoWithStatus({e})"))??
@@ -1673,6 +1707,7 @@ impl TransactionServiceHandle {
         party_number: u8,
         public_keys: Vec<CompressedPublicKey>,
         recipient_address: TariAddress,
+        payload_lifetime: Option<Duration>,
     ) -> Result<PrepareDepositMultisigTransactionResult, TransactionServiceError> {
         let request = CreateMultisigUtxo {
             amount,
@@ -1682,7 +1717,10 @@ impl TransactionServiceHandle {
         };
         match self
             .handle
-            .call(TransactionServiceRequest::PrepareDepositMultisigTransaction { request })
+            .call(TransactionServiceRequest::PrepareDepositMultisigTransaction {
+                request,
+                payload_lifetime,
+            })
             .await
             .inspect_err(
                 |e| warn!(target: LOG_TARGET, "TransactionServiceRequest::PrepareDepositMultisigTransaction({e})"),
@@ -1699,6 +1737,7 @@ impl TransactionServiceHandle {
         utxo_commitment: CompressedCommitment,
         signatures: Vec<CompressedCheckSigSchnorrSignature>,
         recipient_address: TariAddress,
+        payload_lifetime: Option<Duration>,
     ) -> Result<PrepareWithdrawMultisigTransactionResult, TransactionServiceError> {
         let request = WithdrawMultisigUtxo {
             utxo_commitment,
@@ -1707,7 +1746,10 @@ impl TransactionServiceHandle {
         };
         match self
             .handle
-            .call(TransactionServiceRequest::PrepareWithdrawMultisigTransaction { request })
+            .call(TransactionServiceRequest::PrepareWithdrawMultisigTransaction {
+                request,
+                payload_lifetime,
+            })
             .await
             .inspect_err(
                 |e| warn!(target: LOG_TARGET, "TransactionServiceRequest::PrepareWithdrawMultisigTransaction({e})"),

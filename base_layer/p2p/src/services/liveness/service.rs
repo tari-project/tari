@@ -43,7 +43,7 @@ use super::{
     LivenessRequest,
     LivenessResponse,
     config::LivenessConfig,
-    error::LivenessError,
+    error::{LivenessError, PingPongDecodeError},
     message::{PingPong, PingPongMessage},
     state::LivenessState,
 };
@@ -70,7 +70,7 @@ pub struct LivenessService<THandleStream, TPingStream> {
 
 impl<TRequestStream, TPingStream> LivenessService<TRequestStream, TPingStream>
 where
-    TPingStream: Stream<Item = DomainMessage<Result<PingPongMessage, prost::DecodeError>>>,
+    TPingStream: Stream<Item = DomainMessage<Result<PingPongMessage, PingPongDecodeError>>>,
     TRequestStream: Stream<Item = RequestContext<LivenessRequest, Result<LivenessResponse, LivenessError>>>,
 {
     pub fn new(
@@ -165,7 +165,7 @@ where
 
     async fn handle_incoming_message(
         &mut self,
-        msg: DomainMessage<Result<PingPongMessage, prost::DecodeError>>,
+        msg: DomainMessage<Result<PingPongMessage, PingPongDecodeError>>,
     ) -> Result<(), LivenessError> {
         let DomainMessage::<_> {
             source_peer,
@@ -179,8 +179,14 @@ where
         let ping_pong_msg = match ping_pong_msg {
             Ok(p) => p,
             Err(e) => {
+                let reason = match &e {
+                    PingPongDecodeError::Oversize { len, max } => {
+                        format!("Peer sent an oversized PingPongMessage ({len} > {max} bytes)")
+                    },
+                    PingPongDecodeError::Decode(e) => format!("Peer sent a badly formed PingPongMessage: {e}"),
+                };
                 self.connectivity
-                    .ban_peer(node_id.clone(), format!("Peer sent a badly formed PingPongMessage:{e}"))
+                    .ban_peer_until(node_id.clone(), self.config.ban_duration, reason)
                     .await?;
                 return Err(e.into());
             },
@@ -342,7 +348,7 @@ where
     }
 
     async fn start_ping_round(&mut self) -> Result<(), LivenessError> {
-        let mut monitored_peers = { self.monitored_peers.read().await.clone() };
+        let monitored_peers = { self.monitored_peers.read().await.clone() };
         // Try to select connections that exclude seed nodes
         let mut selected_peers = self
             .connectivity
@@ -379,7 +385,11 @@ where
                 )
             }
         }
-        selected_peers.append(&mut monitored_peers);
+        for peer in monitored_peers {
+            if !selected_peers.contains(&peer) {
+                selected_peers.push(peer);
+            }
+        }
 
         let len_peers = selected_peers.len();
 
@@ -395,6 +405,7 @@ where
                     "Start ping round".to_string(),
                 )
                 .await?;
+            self.state.inc_pings_sent();
         }
 
         self.publish_event(LivenessEvent::PingRoundBroadcast(len_peers));
@@ -608,7 +619,7 @@ mod test {
         liveness_handle.send_ping(node_id).await.unwrap();
     }
 
-    fn create_dummy_message<T>(inner: T) -> DomainMessage<Result<T, prost::DecodeError>> {
+    fn create_dummy_message<T>(inner: T) -> DomainMessage<Result<T, PingPongDecodeError>> {
         let (_, pk) = CommsPublicKey::random_keypair(&mut rand::rng());
         let source_peer = Peer::new(
             pk.clone(),
@@ -672,6 +683,65 @@ mod test {
 
         // Test oms got request to send message
         unwrap_oms_send_msg!(outbound_rx.recv().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn malformed_direct_messages_use_a_finite_configured_ban_and_distinct_reasons() {
+        assert_eq!(LivenessConfig::default().ban_duration, Duration::from_secs(600));
+        for (error, expected_reason) in [
+            (
+                PingPongDecodeError::Oversize { len: 1025, max: 1024 },
+                "Peer sent an oversized PingPongMessage (1025 > 1024 bytes)".to_string(),
+            ),
+            (
+                PingPongDecodeError::Decode(prost::DecodeError::new("invalid wire type")),
+                format!(
+                    "Peer sent a badly formed PingPongMessage: {}",
+                    prost::DecodeError::new("invalid wire type")
+                ),
+            ),
+        ] {
+            let (connectivity, mock) = create_connectivity_mock();
+            let mock_state = mock.spawn();
+            let (outbound_tx, _outbound_rx) = mpsc::unbounded_channel();
+            let (_request_tx, request_rx) = reply_channel::unbounded();
+            let (publisher, _) = broadcast::channel(200);
+            let shutdown = Shutdown::new();
+            let duration = Duration::from_secs(17);
+            let mut service = LivenessService::new(
+                LivenessConfig {
+                    ban_duration: duration,
+                    ..Default::default()
+                },
+                request_rx,
+                stream::empty(),
+                LivenessState::default(),
+                connectivity,
+                OutboundMessageRequester::new(outbound_tx),
+                publisher,
+                shutdown.to_signal(),
+                build_peer_manager(),
+            );
+            let mut message = create_dummy_message(PingPongMessage::ping_with_metadata(Metadata::new()));
+            let expected_node = message.source_peer.node_id.clone();
+            message.inner = Err(error);
+            assert!(matches!(
+                service.handle_incoming_message(message).await,
+                Err(LivenessError::PingPongDecodeError(_))
+            ));
+            let bans = time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let bans = mock_state.take_banned_peers().await;
+                    if !bans.is_empty() {
+                        break bans;
+                    }
+                    task::yield_now().await;
+                }
+            })
+            .await
+            .expect("ban was not delivered");
+            assert_eq!(bans, vec![(expected_node, duration, expected_reason)]);
+        }
     }
 
     /// Sends `peer` a ping, has it pong back over a connection in `direction`, and returns whether its address was
@@ -983,5 +1053,43 @@ mod test {
             time::sleep(Duration::from_millis(20)).await;
         };
         assert!(matches!(req, PeerConnectionRequest::Disconnect(..)));
+    }
+
+    #[tokio::test]
+    async fn start_ping_round_deduplicates_monitored_peers_and_counts_pings_sent() {
+        let node_id = random_node_id();
+        let (conn, _conn_rx) = create_dummy_peer_connection(node_id.clone());
+
+        let (connectivity, mock) = create_connectivity_mock();
+        let mock_state = mock.spawn();
+        mock_state.add_active_connection(conn).await;
+
+        let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
+        spawn_outbound_ack(outbound_rx);
+
+        let (publisher, mut subscriber) = broadcast::channel(200);
+        let shutdown = Shutdown::new();
+        let config = LivenessConfig {
+            num_peers_per_round: 1,
+            monitored_peers: vec![node_id.clone(), node_id],
+            ..Default::default()
+        };
+        let mut service = LivenessService::new(
+            config,
+            stream::empty(),
+            stream::empty(),
+            LivenessState::new(),
+            connectivity,
+            OutboundMessageRequester::new(outbound_tx),
+            publisher,
+            shutdown.to_signal(),
+            build_peer_manager(),
+        );
+
+        service.start_ping_round().await.unwrap();
+        assert_eq!(service.state.pings_sent(), 1);
+
+        let event = subscriber.try_recv().unwrap();
+        assert!(matches!(&*event, LivenessEvent::PingRoundBroadcast(1)));
     }
 }

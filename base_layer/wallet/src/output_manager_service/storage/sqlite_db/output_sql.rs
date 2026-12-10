@@ -33,7 +33,7 @@ use diesel::{
     dsl::{count_star, not, sql},
     prelude::*,
     sql_query,
-    sql_types::{BigInt, Nullable},
+    sql_types::{BigInt, Bool, Nullable},
 };
 use log::*;
 use tari_common_sqlite::util::diesel_ext::ExpectedRowsExtension;
@@ -77,7 +77,7 @@ use crate::{
         storage::{
             OutputSource,
             OutputStatus,
-            database::{OutputBackendQuery, OutputMaskVerificationRow, SortDirection},
+            database::{OutputBackendQuery, OutputMaskVerificationRow, OutputSpendCheckRow, SortDirection},
             models::{DbWalletOutput, SpendingPriority},
             sqlite_db::{CoinBucket, UpdateOutput, UpdateOutputSql},
         },
@@ -86,6 +86,18 @@ use crate::{
 };
 
 const LOG_TARGET: &str = "wallet::output_manager_service::database::wallet";
+
+/// SQL condition for an output without a covenant. `Covenant::default()` is stored as its borsh encoding, `[0x00]`.
+const EMPTY_COVENANT: &str = "(covenant = X'00' OR length(covenant) = 0)";
+
+/// SQL condition for an output with a `Nop` script only where one is expected: a user import (source 14,
+/// `OutputSource::Imported`). The `Nop` script is stored as `[0x73]`.
+const EXPECTED_SCRIPT: &str = "(script != X'73' OR source = 14)";
+
+/// SQL condition for an output counted towards the balance: no covenant, not a multisig deposit (source 13,
+/// `OutputSource::Multisig`), and a script as [`EXPECTED_SCRIPT`] requires.
+const CREDITABLE: &str =
+    "(covenant = X'00' OR length(covenant) = 0) AND source != 13 AND (script != X'73' OR source = 14)";
 
 #[derive(Clone, Derivative, Debug, Queryable, Identifiable, PartialEq, QueryableByName)]
 #[diesel(table_name = outputs)]
@@ -230,6 +242,8 @@ impl OutputSql {
             .into_boxed()
             .filter(outputs::status.eq(OutputStatus::Unspent as i32))
             .filter(outputs::value.gt(i64_value))
+            .filter(sql::<Bool>(EMPTY_COVENANT))
+            .filter(sql::<Bool>(EXPECTED_SCRIPT))
             .order_by(outputs::spending_priority.desc());
 
         // NOTE: Safe mode presets `script_lock_height` and `maturity` filters for all queries
@@ -260,6 +274,14 @@ impl OutputSql {
             },
 
             UtxoSelectionFilter::SpecificOutputs { commitments } => {
+                query = query.filter(
+                    outputs::output_type
+                        .eq(i32::from(OutputType::Standard.as_byte()))
+                        .or(outputs::output_type.eq(i32::from(OutputType::Coinbase.as_byte()))),
+                );
+                if selection_criteria.excluding_multisig {
+                    query = query.filter(outputs::source.ne(OutputSource::Multisig as i32));
+                }
                 query = match commitments.len() {
                     0 => query,
                     1 => query.filter(outputs::commitment.eq(commitments.first().expect("Already checked").to_vec())),
@@ -312,7 +334,17 @@ impl OutputSql {
             .into_boxed()
             .filter(outputs::status.eq(OutputStatus::Unspent as i32))
             .filter(outputs::value.ge(amounts_from))
-            .filter(outputs::value.lt(amounts_to));
+            .filter(outputs::value.lt(amounts_to))
+            .filter(
+                outputs::output_type
+                    .eq(i32::from(OutputType::Standard.as_byte()))
+                    .or(outputs::output_type.eq(i32::from(OutputType::Coinbase.as_byte()))),
+            )
+            .filter(sql::<Bool>(EMPTY_COVENANT))
+            .filter(sql::<Bool>(EXPECTED_SCRIPT));
+        if selection_criteria.excluding_multisig {
+            query = query.filter(outputs::source.ne(OutputSource::Multisig as i32));
+        }
 
         // NOTE: Safe mode presets `script_lock_height` and `maturity` filters for all queries
         let i64_tip_height = tip_height.and_then(|h| i64::try_from(h).ok()).unwrap_or(i64::MAX);
@@ -368,7 +400,17 @@ impl OutputSql {
                 .into_boxed()
                 .filter(outputs::status.eq(OutputStatus::Unspent as i32))
                 .filter(outputs::value.ge(amounts_from))
-                .filter(outputs::value.lt(amounts_to));
+                .filter(outputs::value.lt(amounts_to))
+                .filter(
+                    outputs::output_type
+                        .eq(i32::from(OutputType::Standard.as_byte()))
+                        .or(outputs::output_type.eq(i32::from(OutputType::Coinbase.as_byte()))),
+                )
+                .filter(sql::<Bool>(EMPTY_COVENANT))
+                .filter(sql::<Bool>(EXPECTED_SCRIPT));
+            if selection_criteria.excluding_multisig {
+                query = query.filter(outputs::source.ne(OutputSource::Multisig as i32));
+            }
 
             if selection_criteria.mode == UtxoSelectionMode::Safe {
                 query = query
@@ -417,6 +459,8 @@ impl OutputSql {
             .into_boxed()
             .filter(outputs::status.eq(OutputStatus::Unspent as i32))
             .filter(outputs::value.gt(i64_value))
+            .filter(sql::<Bool>(EMPTY_COVENANT))
+            .filter(sql::<Bool>(EXPECTED_SCRIPT))
             .order_by(outputs::spending_priority.desc());
 
         // NOTE: Safe mode presets `script_lock_height` and `maturity` filters for all queries
@@ -479,7 +523,17 @@ impl OutputSql {
         let mut must_include_query = outputs::table
             .into_boxed()
             .filter(outputs::value.gt(i64_value))
+            .filter(
+                outputs::output_type
+                    .eq(i32::from(OutputType::Standard.as_byte()))
+                    .or(outputs::output_type.eq(i32::from(OutputType::Coinbase.as_byte()))),
+            )
+            .filter(sql::<Bool>(EMPTY_COVENANT))
+            .filter(sql::<Bool>(EXPECTED_SCRIPT))
             .order_by(outputs::spending_priority.desc());
+        if selection_criteria.excluding_multisig {
+            must_include_query = must_include_query.filter(outputs::source.ne(OutputSource::Multisig as i32));
+        }
 
         // Apply safe mode filters if needed
         if selection_criteria.mode == UtxoSelectionMode::Safe {
@@ -533,11 +587,12 @@ impl OutputSql {
         Ok(outputs::table
             .filter(outputs::status.eq(OutputStatus::Unspent as i32))
             .filter(
-                outputs::script_lock_height.gt(tip as i64)
-            .or(outputs::maturity.gt(tip as i64))
-            // make sure we account for i64 wrap around to neg
-            .or(outputs::script_lock_height.lt(0))
-            .or(outputs::maturity.lt(0)),
+                outputs::script_lock_height
+                    .gt(tip as i64)
+                    .or(outputs::maturity.gt(tip as i64))
+                    // make sure we account for i64 wrap around to neg
+                    .or(outputs::script_lock_height.lt(0))
+                    .or(outputs::maturity.lt(0)),
             )
             .load(conn)?)
     }
@@ -576,9 +631,17 @@ impl OutputSql {
     ) -> Result<Vec<OutputSql>, OutputManagerStorageError> {
         Ok(outputs::table
             // Return outputs not marked as deleted or confirmed
-            .filter(outputs::marked_deleted_in_block.is_null().or(outputs::status.eq(OutputStatus::SpentMinedUnconfirmed as i32)))
+            .filter(
+                outputs::marked_deleted_in_block
+                    .is_null()
+                    .or(outputs::status.eq(OutputStatus::SpentMinedUnconfirmed as i32)),
+            )
             // Only return mined
-            .filter(outputs::mined_in_block.is_not_null().and(outputs::mined_height.is_not_null()))
+            .filter(
+                outputs::mined_in_block
+                    .is_not_null()
+                    .and(outputs::mined_height.is_not_null()),
+            )
             .order(outputs::id.asc())
             .load(conn)?)
     }
@@ -679,6 +742,7 @@ impl OutputSql {
 
     /// Return the available, time locked, pending incoming and pending outgoing balance
     #[allow(clippy::cast_possible_wrap)]
+    #[allow(clippy::too_many_lines)]
     pub fn get_balance(
         current_tip_for_time_lock_calculation: Option<u64>,
         conn: &mut SqliteConnection,
@@ -691,65 +755,66 @@ impl OutputSql {
             category: String,
         }
         let balance_query_result = if let Some(current_tip) = current_tip_for_time_lock_calculation {
-            sql_query(
-                "SELECT coalesce(sum(value), 0) as amount, 'available_balance' as category \
-                 FROM outputs WHERE status = ? AND maturity <= ? AND maturity >= 0 AND script_lock_height <= ? AND script_lock_height >= 0 AND output_type != ? \
-                 UNION ALL \
-                 SELECT coalesce(sum(value), 0) as amount, 'time_locked_balance' as category \
-                 FROM outputs WHERE status = ? AND (maturity > ? OR maturity < 0 OR script_lock_height > ? OR script_lock_height < 0) AND output_type != ? \
-                 UNION ALL \
-                 SELECT coalesce(sum(value), 0) as amount, 'pending_incoming_balance' as category \
-                 FROM outputs WHERE (source != ? AND status = ? OR status = ? OR status = ?) AND output_type != ? \
-                 UNION ALL \
-                 SELECT coalesce(sum(value), 0) as amount, 'pending_outgoing_balance' as category \
-                 FROM outputs WHERE status = ? OR status = ? OR status = ?",
-            )
-                // available_balance
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::Unspent as i32)
-                .bind::<diesel::sql_types::BigInt, _>(current_tip as i64)
-                .bind::<diesel::sql_types::BigInt, _>(current_tip as i64)
-                .bind::<diesel::sql_types::Integer, _>(OutputType::Burn as i32)
-                // time_locked_balance
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::Unspent as i32)
-                .bind::<diesel::sql_types::BigInt, _>(current_tip as i64)
-                .bind::<diesel::sql_types::BigInt, _>(current_tip as i64)
-                .bind::<diesel::sql_types::Integer, _>(OutputType::Burn as i32)
-                // pending_incoming_balance
-                .bind::<diesel::sql_types::Integer, _>(OutputSource::Coinbase as i32)
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::EncumberedToBeReceived as i32)
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::ShortTermEncumberedToBeReceived as i32)
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::UnspentMinedUnconfirmed as i32)
-                .bind::<diesel::sql_types::Integer, _>(OutputType::Burn as i32)
-                // pending_outgoing_balance
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::EncumberedToBeSpent as i32)
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::ShortTermEncumberedToBeSpent as i32)
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::SpentMinedUnconfirmed as i32)
-                .load::<BalanceQueryResult>(conn)?
+            sql_query(format!(
+                "SELECT coalesce(sum(value), 0) as amount, 'available_balance' as category FROM outputs WHERE status \
+                 = ? AND maturity <= ? AND maturity >= 0 AND script_lock_height <= ? AND script_lock_height >= 0 AND \
+                 output_type IN (?, ?) AND {CREDITABLE} UNION ALL SELECT coalesce(sum(value), 0) as amount, \
+                 'time_locked_balance' as category FROM outputs WHERE status = ? AND (maturity > ? OR maturity < 0 OR \
+                 script_lock_height > ? OR script_lock_height < 0) AND output_type IN (?, ?) AND {CREDITABLE} UNION \
+                 ALL SELECT coalesce(sum(value), 0) as amount, 'pending_incoming_balance' as category FROM outputs \
+                 WHERE (source != ? AND status = ? OR status = ? OR status = ?) AND output_type IN (?, ?) AND \
+                 {CREDITABLE} UNION ALL SELECT coalesce(sum(value), 0) as amount, 'pending_outgoing_balance' as \
+                 category FROM outputs WHERE status = ? OR status = ? OR status = ?"
+            ))
+            // available_balance
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::Unspent as i32)
+            .bind::<diesel::sql_types::BigInt, _>(current_tip as i64)
+            .bind::<diesel::sql_types::BigInt, _>(current_tip as i64)
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Standard as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Coinbase as i32)
+            // time_locked_balance
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::Unspent as i32)
+            .bind::<diesel::sql_types::BigInt, _>(current_tip as i64)
+            .bind::<diesel::sql_types::BigInt, _>(current_tip as i64)
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Standard as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Coinbase as i32)
+            // pending_incoming_balance
+            .bind::<diesel::sql_types::Integer, _>(OutputSource::Coinbase as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::EncumberedToBeReceived as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::ShortTermEncumberedToBeReceived as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::UnspentMinedUnconfirmed as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Standard as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Coinbase as i32)
+            // pending_outgoing_balance
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::EncumberedToBeSpent as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::ShortTermEncumberedToBeSpent as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::SpentMinedUnconfirmed as i32)
+            .load::<BalanceQueryResult>(conn)?
         } else {
-            sql_query(
-                "SELECT coalesce(sum(value), 0) as amount, 'available_balance' as category \
-                 FROM outputs WHERE status = ? AND output_type != ?\
-                 UNION ALL \
-                 SELECT coalesce(sum(value), 0) as amount, 'pending_incoming_balance' as category \
-                 FROM outputs WHERE (source != ? AND status = ? OR status = ? OR status = ?) AND output_type != ? \
-                 UNION ALL \
-                 SELECT coalesce(sum(value), 0) as amount, 'pending_outgoing_balance' as category \
-                 FROM outputs WHERE status = ? OR status = ? OR status = ?",
-            )
-                // available_balance
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::Unspent as i32)
-                .bind::<diesel::sql_types::Integer, _>(OutputType::Burn as i32)
-                // pending_incoming_balance
-                .bind::<diesel::sql_types::Integer, _>(OutputSource::Coinbase as i32)
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::EncumberedToBeReceived as i32)
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::ShortTermEncumberedToBeReceived as i32)
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::UnspentMinedUnconfirmed as i32)
-                .bind::<diesel::sql_types::Integer, _>(OutputType::Burn as i32)
-                // pending_outgoing_balance
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::EncumberedToBeSpent as i32)
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::ShortTermEncumberedToBeSpent as i32)
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::SpentMinedUnconfirmed as i32)
-                .load::<BalanceQueryResult>(conn)?
+            sql_query(format!(
+                "SELECT coalesce(sum(value), 0) as amount, 'available_balance' as category FROM outputs WHERE status \
+                 = ? AND output_type IN (?, ?) AND {CREDITABLE} UNION ALL SELECT coalesce(sum(value), 0) as amount, \
+                 'pending_incoming_balance' as category FROM outputs WHERE (source != ? AND status = ? OR status = ? \
+                 OR status = ?) AND output_type IN (?, ?) AND {CREDITABLE} UNION ALL SELECT coalesce(sum(value), 0) \
+                 as amount, 'pending_outgoing_balance' as category FROM outputs WHERE status = ? OR status = ? OR \
+                 status = ?"
+            ))
+            // available_balance
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::Unspent as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Standard as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Coinbase as i32)
+            // pending_incoming_balance
+            .bind::<diesel::sql_types::Integer, _>(OutputSource::Coinbase as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::EncumberedToBeReceived as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::ShortTermEncumberedToBeReceived as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::UnspentMinedUnconfirmed as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Standard as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Coinbase as i32)
+            // pending_outgoing_balance
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::EncumberedToBeSpent as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::ShortTermEncumberedToBeSpent as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::SpentMinedUnconfirmed as i32)
+            .load::<BalanceQueryResult>(conn)?
         };
         let mut available_balance = None;
         let mut time_locked_balance = Some(None);
@@ -809,66 +874,73 @@ impl OutputSql {
             category: String,
         }
         let balance_query_result = if let Some(current_tip) = current_tip_for_time_lock_calculation {
-            let balance_query = sql_query(
-                "SELECT coalesce(sum(value), 0) as amount, 'available_balance' as category \
-                 FROM outputs WHERE status = ? AND maturity <= ? AND maturity >= 0 AND script_lock_height <= ? AND script_lock_height >= 0 AND user_payment_id = ? \
-                 UNION ALL \
-                 SELECT coalesce(sum(value), 0) as amount, 'time_locked_balance' as category \
-                 FROM outputs WHERE status = ? AND ((maturity > ? OR maturity < 0 OR script_lock_height > ? OR script_lock_height < 0) AND user_payment_id = ?) \
-                 UNION ALL \
-                 SELECT coalesce(sum(value), 0) as amount, 'pending_incoming_balance' as category \
-                 FROM outputs WHERE source != ? AND (status = ? OR status = ? OR status = ?) AND user_payment_id = ? \
-                 UNION ALL \
-                 SELECT coalesce(sum(value), 0) as amount, 'pending_outgoing_balance' as category \
-                 FROM outputs WHERE (status = ? OR status = ? OR status = ?) AND user_payment_id = ?",
-            )
-                // available_balance
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::Unspent as i32)
-                .bind::<diesel::sql_types::BigInt, _>(current_tip as i64)
-                .bind::<diesel::sql_types::BigInt, _>(current_tip as i64)
-                .bind::<diesel::sql_types::Binary, _>(payment_id.clone())
-                // time_locked_balance
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::Unspent as i32)
-                .bind::<diesel::sql_types::BigInt, _>(current_tip as i64)
-                .bind::<diesel::sql_types::BigInt, _>(current_tip as i64)
-                .bind::<diesel::sql_types::Binary, _>(payment_id.clone())
-                // pending_incoming_balance
-                .bind::<diesel::sql_types::Integer, _>(OutputSource::Coinbase as i32)
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::EncumberedToBeReceived as i32)
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::ShortTermEncumberedToBeReceived as i32)
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::UnspentMinedUnconfirmed as i32)
-                .bind::<diesel::sql_types::Binary, _>(payment_id.clone())
-                // pending_outgoing_balance
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::EncumberedToBeSpent as i32)
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::ShortTermEncumberedToBeSpent as i32)
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::SpentMinedUnconfirmed as i32)
-                .bind::<diesel::sql_types::Binary, _>(payment_id);
+            let balance_query = sql_query(format!(
+                "SELECT coalesce(sum(value), 0) as amount, 'available_balance' as category FROM outputs WHERE status \
+                 = ? AND maturity <= ? AND maturity >= 0 AND script_lock_height <= ? AND script_lock_height >= 0 AND \
+                 user_payment_id = ? AND output_type IN (?, ?) AND {CREDITABLE} UNION ALL SELECT coalesce(sum(value), \
+                 0) as amount, 'time_locked_balance' as category FROM outputs WHERE status = ? AND ((maturity > ? OR \
+                 maturity < 0 OR script_lock_height > ? OR script_lock_height < 0) AND user_payment_id = ?) AND \
+                 output_type IN (?, ?) AND {CREDITABLE} UNION ALL SELECT coalesce(sum(value), 0) as amount, \
+                 'pending_incoming_balance' as category FROM outputs WHERE source != ? AND (status = ? OR status = ? \
+                 OR status = ?) AND user_payment_id = ? AND output_type IN (?, ?) AND {CREDITABLE} UNION ALL SELECT \
+                 coalesce(sum(value), 0) as amount, 'pending_outgoing_balance' as category FROM outputs WHERE (status \
+                 = ? OR status = ? OR status = ?) AND user_payment_id = ?"
+            ))
+            // available_balance
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::Unspent as i32)
+            .bind::<diesel::sql_types::BigInt, _>(current_tip as i64)
+            .bind::<diesel::sql_types::BigInt, _>(current_tip as i64)
+            .bind::<diesel::sql_types::Binary, _>(payment_id.clone())
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Standard as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Coinbase as i32)
+            // time_locked_balance
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::Unspent as i32)
+            .bind::<diesel::sql_types::BigInt, _>(current_tip as i64)
+            .bind::<diesel::sql_types::BigInt, _>(current_tip as i64)
+            .bind::<diesel::sql_types::Binary, _>(payment_id.clone())
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Standard as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Coinbase as i32)
+            // pending_incoming_balance
+            .bind::<diesel::sql_types::Integer, _>(OutputSource::Coinbase as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::EncumberedToBeReceived as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::ShortTermEncumberedToBeReceived as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::UnspentMinedUnconfirmed as i32)
+            .bind::<diesel::sql_types::Binary, _>(payment_id.clone())
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Standard as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Coinbase as i32)
+            // pending_outgoing_balance
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::EncumberedToBeSpent as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::ShortTermEncumberedToBeSpent as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::SpentMinedUnconfirmed as i32)
+            .bind::<diesel::sql_types::Binary, _>(payment_id);
             balance_query.load::<BalanceQueryResult>(conn)?
         } else {
-            let balance_query = sql_query(
-             "SELECT coalesce(sum(value), 0) as amount, 'available_balance' as category \
-             FROM outputs WHERE status = ? AND user_payment_id = ?\
-             UNION ALL \
-             SELECT coalesce(sum(value), 0) as amount, 'pending_incoming_balance' as category \
-             FROM outputs WHERE source != ? AND (status = ? OR status = ? OR status = ?) AND user_payment_id = ? \
-             UNION ALL \
-             SELECT coalesce(sum(value), 0) as amount, 'pending_outgoing_balance' as category \
-             FROM outputs WHERE (status = ? OR status = ? OR status = ?) AND user_payment_id = ?",
-            )
-                // available_balance
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::Unspent as i32)
-                .bind::<diesel::sql_types::Binary, _>(payment_id.clone())
-                // pending_incoming_balance
-                .bind::<diesel::sql_types::Integer, _>(OutputSource::Coinbase as i32)
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::EncumberedToBeReceived as i32)
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::ShortTermEncumberedToBeReceived as i32)
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::UnspentMinedUnconfirmed as i32)
-                .bind::<diesel::sql_types::Binary, _>(payment_id.clone())
-                // pending_outgoing_balance
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::EncumberedToBeSpent as i32)
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::ShortTermEncumberedToBeSpent as i32)
-                .bind::<diesel::sql_types::Integer, _>(OutputStatus::SpentMinedUnconfirmed as i32)
-                .bind::<diesel::sql_types::Binary, _>(payment_id);
+            let balance_query = sql_query(format!(
+                "SELECT coalesce(sum(value), 0) as amount, 'available_balance' as category FROM outputs WHERE status \
+                 = ? AND user_payment_id = ? AND output_type IN (?, ?) AND {CREDITABLE} UNION ALL SELECT \
+                 coalesce(sum(value), 0) as amount, 'pending_incoming_balance' as category FROM outputs WHERE source \
+                 != ? AND (status = ? OR status = ? OR status = ?) AND user_payment_id = ? AND output_type IN (?, ?) \
+                 AND {CREDITABLE} UNION ALL SELECT coalesce(sum(value), 0) as amount, 'pending_outgoing_balance' as \
+                 category FROM outputs WHERE (status = ? OR status = ? OR status = ?) AND user_payment_id = ?"
+            ))
+            // available_balance
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::Unspent as i32)
+            .bind::<diesel::sql_types::Binary, _>(payment_id.clone())
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Standard as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Coinbase as i32)
+            // pending_incoming_balance
+            .bind::<diesel::sql_types::Integer, _>(OutputSource::Coinbase as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::EncumberedToBeReceived as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::ShortTermEncumberedToBeReceived as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::UnspentMinedUnconfirmed as i32)
+            .bind::<diesel::sql_types::Binary, _>(payment_id.clone())
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Standard as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Coinbase as i32)
+            // pending_outgoing_balance
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::EncumberedToBeSpent as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::ShortTermEncumberedToBeSpent as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputStatus::SpentMinedUnconfirmed as i32)
+            .bind::<diesel::sql_types::Binary, _>(payment_id);
             balance_query.load::<BalanceQueryResult>(conn)?
         };
         let mut available_balance = None;
@@ -1126,6 +1198,39 @@ impl OutputSql {
             .collect())
     }
 
+    /// Fetch a keyset-paginated batch of the columns needed to decide whether the wallet can spend an output alone, for
+    /// every output (any status). Rows are filtered by `id > last_id` and returned ordered ascending.
+    pub fn fetch_for_spend_check(
+        last_id: i32,
+        batch_size: i64,
+        conn: &mut SqliteConnection,
+    ) -> Result<Vec<OutputSpendCheckRow>, OutputManagerStorageError> {
+        Ok(outputs::table
+            .select(SPEND_CHECK_COLUMNS)
+            .filter(outputs::id.gt(last_id))
+            .order(outputs::id.asc())
+            .limit(batch_size)
+            .load::<SpendCheckColumns>(conn)?
+            .into_iter()
+            .map(to_spend_check_row)
+            .collect())
+    }
+
+    /// The same columns as `fetch_for_spend_check`, for every output (any status) received in `tx_id`.
+    pub fn fetch_for_spend_check_by_received_tx(
+        tx_id: TxId,
+        conn: &mut SqliteConnection,
+    ) -> Result<Vec<OutputSpendCheckRow>, OutputManagerStorageError> {
+        Ok(outputs::table
+            .select(SPEND_CHECK_COLUMNS)
+            .filter(outputs::received_in_tx_id.eq(tx_id.as_i64_wrapped()))
+            .order(outputs::id.asc())
+            .load::<SpendCheckColumns>(conn)?
+            .into_iter()
+            .map(to_spend_check_row)
+            .collect())
+    }
+
     /// Set the status of the given outputs to `Invalid`, skipping any that are already `Invalid`. Returns the number
     /// of rows changed.
     pub fn mark_invalid_by_ids(ids: &[i32], conn: &mut SqliteConnection) -> Result<usize, OutputManagerStorageError> {
@@ -1378,5 +1483,60 @@ fn to_mask_verification_row(
         status,
         received_in_tx_id: received_in_tx_id.map(|t| (t as u64).into()),
         spent_in_tx_id: spent_in_tx_id.map(|t| (t as u64).into()),
+    }
+}
+
+/// Columns selected for the exclusive spend check.
+const SPEND_CHECK_COLUMNS: (
+    outputs::id,
+    outputs::commitment,
+    outputs::status,
+    outputs::received_in_tx_id,
+    outputs::spent_in_tx_id,
+    outputs::script,
+    outputs::output_type,
+    outputs::covenant,
+    outputs::encrypted_data,
+    outputs::source,
+) = (
+    outputs::id,
+    outputs::commitment,
+    outputs::status,
+    outputs::received_in_tx_id,
+    outputs::spent_in_tx_id,
+    outputs::script,
+    outputs::output_type,
+    outputs::covenant,
+    outputs::encrypted_data,
+    outputs::source,
+);
+
+type SpendCheckColumns = (
+    i32,
+    Vec<u8>,
+    i32,
+    Option<i64>,
+    Option<i64>,
+    Vec<u8>,
+    i32,
+    Vec<u8>,
+    Vec<u8>,
+    i32,
+);
+
+fn to_spend_check_row(
+    (id, commitment, status, received_in_tx_id, spent_in_tx_id, script, output_type, covenant, encrypted_data, source): SpendCheckColumns,
+) -> OutputSpendCheckRow {
+    OutputSpendCheckRow {
+        id,
+        commitment,
+        status,
+        received_in_tx_id: received_in_tx_id.map(|t| (t as u64).into()),
+        spent_in_tx_id: spent_in_tx_id.map(|t| (t as u64).into()),
+        script,
+        output_type,
+        covenant,
+        encrypted_data,
+        source,
     }
 }

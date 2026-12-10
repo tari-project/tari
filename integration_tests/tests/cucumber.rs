@@ -124,46 +124,46 @@ fn main() {
     let runtime = Runtime::new().unwrap();
     runtime.block_on(async {
         let world = TariWorld::cucumber()
-        // .repeat_failed() — removed: retrying hides flaky tests instead of surfacing them
-        // following config needed to use eprint statements in the tests
-        .max_concurrent_scenarios(env_or("CUCUMBER_CONCURRENCY", DEFAULT_CONCURRENCY))
-        .after(move |feature, _rule, scenario, ev, maybe_world| {
-            Box::pin(async move {
-                in_flight()
-                    .lock()
-                    .unwrap()
-                    .remove(&format!("{} :: {}", feature.name, scenario.name));
-                match ev {
-                    ScenarioFinished::StepFailed(_capture_locations, _location, _error) => {
-                        error!(target: LOG_TARGET, "Scenario failed");
-                    },
-                    ScenarioFinished::StepPassed => {
-                        info!(target: LOG_TARGET, "Scenario was successful.");
-                    },
-                    ScenarioFinished::StepSkipped => {
-                        warn!(target: LOG_TARGET, "Some steps were skipped.");
-                    },
-                    ScenarioFinished::BeforeHookFailed(_info) => {
-                        error!(target: LOG_TARGET, "Before hook failed!");
-                    },
-                }
-                if let Some(maybe_world) = maybe_world {
-                    maybe_world.after(scenario).await;
-                }
+            // .repeat_failed() — removed: retrying hides flaky tests instead of surfacing them
+            // following config needed to use eprint statements in the tests
+            .max_concurrent_scenarios(env_or("CUCUMBER_CONCURRENCY", DEFAULT_CONCURRENCY))
+            .after(move |feature, _rule, scenario, ev, maybe_world| {
+                Box::pin(async move {
+                    in_flight()
+                        .lock()
+                        .unwrap()
+                        .remove(&format!("{} :: {}", feature.name, scenario.name));
+                    match ev {
+                        ScenarioFinished::StepFailed(_capture_locations, _location, _error) => {
+                            error!(target: LOG_TARGET, "Scenario failed");
+                        },
+                        ScenarioFinished::StepPassed => {
+                            info!(target: LOG_TARGET, "Scenario was successful.");
+                        },
+                        ScenarioFinished::StepSkipped => {
+                            warn!(target: LOG_TARGET, "Some steps were skipped.");
+                        },
+                        ScenarioFinished::BeforeHookFailed(_info) => {
+                            error!(target: LOG_TARGET, "Before hook failed!");
+                        },
+                    }
+                    if let Some(maybe_world) = maybe_world {
+                        maybe_world.after(scenario).await;
+                    }
+                })
             })
-        })
-        .before(move |feature, _rule, scenario, world| {
-            Box::pin(async move {
-                in_flight()
-                    .lock()
-                    .unwrap()
-                    .insert(format!("{} :: {}", feature.name, scenario.name), Instant::now());
-                println!("{} : {}", scenario.keyword, scenario.name); // This will be printed into the stdout_buffer
-                info!(target: LOG_TARGET, "Starting {} {}", scenario.keyword, scenario.name);
+            .before(move |feature, _rule, scenario, world| {
+                Box::pin(async move {
+                    in_flight()
+                        .lock()
+                        .unwrap()
+                        .insert(format!("{} :: {}", feature.name, scenario.name), Instant::now());
+                    println!("{} : {}", scenario.keyword, scenario.name); // This will be printed into the stdout_buffer
+                    info!(target: LOG_TARGET, "Starting {} {}", scenario.keyword, scenario.name);
 
-                world.before(feature, scenario).await;
-            })
-        });
+                    world.before(feature, scenario).await;
+                })
+            });
         let file = fs::File::create("cucumber-output-junit.xml").unwrap();
         // NOTE: no `.fail_fast()`. With several scenarios in flight, the first failure used to
         // abort the whole run, discarding the in-flight scenarios and truncating the JUnit report

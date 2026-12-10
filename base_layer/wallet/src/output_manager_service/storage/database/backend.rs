@@ -18,7 +18,14 @@ use crate::output_manager_service::{
     input_selection::UtxoSelectionCriteria,
     service::Balance,
     storage::{
-        database::{DbKey, DbValue, OutputBackendQuery, OutputMaskVerificationRow, WriteOperation},
+        database::{
+            DbKey,
+            DbValue,
+            OutputBackendQuery,
+            OutputMaskVerificationRow,
+            OutputSpendCheckRow,
+            WriteOperation,
+        },
         models::DbWalletOutput,
         sqlite_db::{CoinBucket, ReceivedOutputInfoForBatch, SpentOutputInfoForBatch},
     },
@@ -141,6 +148,9 @@ pub trait OutputManagerBackend: Send + Sync + Clone {
     /// Clear all pending transaction encumberances marked as short term. These are the result of an unfinished
     /// transaction negotiation
     fn clear_short_term_encumberances(&self) -> Result<(), OutputManagerStorageError>;
+    /// Cancel the pending transaction `tx_id`, which has no transaction record, and delete the change outputs it would
+    /// have received, in one database transaction. Fails with `ValueNotFound` if there was nothing to do.
+    fn release_unrecorded_transaction(&self, tx_id: TxId) -> Result<(), OutputManagerStorageError>;
     /// This method must take all the `outputs_to_be_spent` from the specified transaction and move them back into the
     /// `UnspentOutputs` pool. The `outputs_to_be_received`'` will be marked as cancelled inbound outputs in case they
     /// need to be recovered.
@@ -240,6 +250,18 @@ pub trait OutputManagerBackend: Send + Sync + Clone {
         &self,
         tx_id: TxId,
     ) -> Result<Vec<OutputMaskVerificationRow>, OutputManagerStorageError>;
+    /// Fetch a batch of the columns needed to decide whether the wallet can spend an output alone, for every output
+    /// (any status). Keyset pagination as for `fetch_outputs_for_mask_verification`.
+    fn fetch_outputs_for_spend_check(
+        &self,
+        last_id: i32,
+        batch_size: i64,
+    ) -> Result<Vec<OutputSpendCheckRow>, OutputManagerStorageError>;
+    /// The spend check columns of every output (any status) received in `tx_id`.
+    fn fetch_outputs_for_spend_check_by_received_tx(
+        &self,
+        tx_id: TxId,
+    ) -> Result<Vec<OutputSpendCheckRow>, OutputManagerStorageError>;
     /// Set the status of the given outputs (by row id) to `Invalid` in a single transaction. Outputs that are already
     /// `Invalid` are left alone. Returns the number of outputs changed.
     fn mark_outputs_invalid(&self, output_ids: Vec<i32>) -> Result<usize, OutputManagerStorageError>;
