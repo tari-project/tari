@@ -218,6 +218,70 @@ mod sync_blocks {
         assert!(service.sync_blocks(req).await.is_err());
     }
 
+    fn outputs_in_block_reads(db: &BlockchainDatabase<TempDatabase>) -> usize {
+        db.db_read_access().unwrap().outputs_in_block_reads()
+    }
+
+    #[tokio::test]
+    async fn it_does_not_load_block_bodies_when_validating() {
+        let (service, db, rpc_request_mock) = setup();
+        let (_, chain) = create_main_chain(&db, block_specs!(["A->GB"], ["B->A"]));
+        let a = chain.get("A").unwrap().hash().to_vec();
+        let b = chain.get("B").unwrap().hash().to_vec();
+        let reads_before = outputs_in_block_reads(&db);
+
+        let invalid_requests = [
+            (b.clone(), b.clone(), RpcStatusCode::BadRequest),
+            (b.clone(), a.clone(), RpcStatusCode::BadRequest),
+            (vec![0; 32], b.clone(), RpcStatusCode::NotFound),
+            (a.clone(), vec![0; 32], RpcStatusCode::NotFound),
+            (vec![1, 2, 3], b.clone(), RpcStatusCode::BadRequest),
+            (a.clone(), vec![1, 2, 3], RpcStatusCode::BadRequest),
+        ];
+        for (start_hash, end_hash, code) in invalid_requests {
+            let msg = SyncBlocksRequest { start_hash, end_hash };
+            let req = rpc_request_mock.request_with_context(Default::default(), msg);
+            let err = service.sync_blocks(req).await.unwrap_err();
+            assert_eq!(err.as_status_code(), code, "{err}");
+            assert_eq!(outputs_in_block_reads(&db), reads_before);
+            assert_eq!(service.active_session_count().await, 0);
+        }
+
+        // The counter does count block body loads: streaming a valid range loads B
+        let msg = SyncBlocksRequest {
+            start_hash: a,
+            end_hash: b,
+        };
+        let req = rpc_request_mock.request_with_context(Default::default(), msg);
+        let mut streaming = service.sync_blocks(req).await.unwrap().into_inner();
+        let blocks = convert_mpsc_to_stream(&mut streaming).collect::<Vec<_>>().await;
+        assert_eq!(blocks.len(), 1, "{blocks:?}");
+        assert!(outputs_in_block_reads(&db) > reads_before);
+    }
+
+    #[tokio::test]
+    async fn it_returns_not_found_for_a_header_above_the_block_tip() {
+        let (service, db, rpc_request_mock) = setup();
+        let (_, chain) = create_main_chain(&db, block_specs!(["A->GB"], ["B->A"]));
+        let (_, headers_only) = create_chained_blocks(&db, block_specs!(["C->GB"]), chain.get("B").unwrap().clone());
+        let c = headers_only.get("C").unwrap().hash().to_vec();
+        db.insert_valid_headers(vec![headers_only.get("C").unwrap().to_chain_header()])
+            .unwrap();
+        let reads_before = outputs_in_block_reads(&db);
+
+        for start_hash in [chain.get("A").unwrap().hash().to_vec(), c.clone()] {
+            let msg = SyncBlocksRequest {
+                start_hash,
+                end_hash: c.clone(),
+            };
+            let req = rpc_request_mock.request_with_context(Default::default(), msg);
+            let err = service.sync_blocks(req).await.unwrap_err();
+            unpack_enum!(RpcStatusCode::NotFound = err.as_status_code());
+            assert_eq!(outputs_in_block_reads(&db), reads_before);
+            assert_eq!(service.active_session_count().await, 0);
+        }
+    }
+
     #[tokio::test]
     async fn it_streams_blocks_until_end() {
         let (service, db, rpc_request_mock) = setup();

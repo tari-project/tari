@@ -368,16 +368,16 @@ impl<B: BlockchainBackend + 'static> BaseNodeSyncService for BaseNodeSyncRpcServ
             .start_hash
             .try_into()
             .map_err(|_| RpcStatus::bad_request(&"Malformed starting hash received".to_string()))?;
-        if db.fetch_block_by_hash(hash, true).await.is_err() {
-            return Err(RpcStatus::not_found("Requested start block sync hash was not found"));
-        }
+        let metadata = db.get_chain_metadata().await.rpc_status_internal_error(LOG_TARGET)?;
         let start_header = db
             .fetch_header_by_block_hash(hash)
             .await
             .rpc_status_internal_error(LOG_TARGET)?
             .ok_or_else(|| RpcStatus::not_found("Header not found with given hash"))?;
-
-        let metadata = db.get_chain_metadata().await.rpc_status_internal_error(LOG_TARGET)?;
+        // Header sync stores headers before their block bodies, so a stored header does not mean the block is stored
+        if start_header.height > metadata.best_block_height() {
+            return Err(RpcStatus::not_found("Requested start block sync hash was not found"));
+        }
 
         let start_height = start_header.height.saturating_add(1);
         if start_height < metadata.pruned_height() {
@@ -393,15 +393,16 @@ impl<B: BlockchainBackend + 'static> BaseNodeSyncService for BaseNodeSyncRpcServ
             .try_into()
             .map_err(|_| RpcStatus::bad_request(&"Malformed end hash received".to_string()))?;
         let end_hash = hash;
-        if db.fetch_block_by_hash(hash, true).await.is_err() {
-            return Err(RpcStatus::not_found("Requested end block sync hash was not found"));
-        }
 
         let end_header = db
             .fetch_header_by_block_hash(hash)
             .await
             .rpc_status_internal_error(LOG_TARGET)?
             .ok_or_else(|| RpcStatus::not_found("Requested end block sync hash was not found"))?;
+        // Same check as for the start header: the header may be stored without its block body
+        if end_header.height > metadata.best_block_height() {
+            return Err(RpcStatus::not_found("Requested end block sync hash was not found"));
+        }
 
         let end_height = end_header.height;
         if start_height > end_height {
