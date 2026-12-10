@@ -266,7 +266,9 @@ pub trait BlockchainBackend: Send + Sync + 'static {
     /// Fetch the distinct hashes of the parents of the orphans that have no accumulated data (unlinked orphans)
     fn fetch_parents_of_unlinked_orphans(&self) -> Result<Vec<HashOutput>, ChainStorageError>;
 
-    /// Delete orphans according to age. Used to keep the orphan pool at a certain capacity
+    /// Trim the orphan pool to `orphan_storage_capacity`, purging orphans at or below `horizon_height` first, then
+    /// evicting unlinked orphans outside the tip window, stale linked orphans below the tip window, near-tip unlinked
+    /// orphans (farthest from the tip first), and finally near-tip linked orphans (oldest first).
     fn delete_oldest_orphans(
         &mut self,
         horizon_height: u64,
