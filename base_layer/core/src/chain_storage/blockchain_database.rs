@@ -1911,6 +1911,16 @@ where B: BlockchainBackend
         fetch_header_by_block_hash(&*db, hash)
     }
 
+    /// As [`Self::fetch_header_by_block_hash`], together with the chain metadata read under the same lock, so that the
+    /// header height can be compared with the tip consistently
+    pub fn fetch_header_by_block_hash_with_metadata(
+        &self,
+        hash: HashOutput,
+    ) -> Result<(Option<BlockHeader>, ChainMetadata), ChainStorageError> {
+        let db = self.db_read_access()?;
+        Ok((fetch_header_by_block_hash(&*db, hash)?, db.fetch_chain_metadata()?))
+    }
+
     /// Returns a connected header in the main chain by block hash
     pub fn fetch_chain_header_by_block_hash(&self, hash: HashOutput) -> Result<Option<ChainHeader>, ChainStorageError> {
         let db = self.db_read_access()?;

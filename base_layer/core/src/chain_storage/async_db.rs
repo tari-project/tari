@@ -363,6 +363,11 @@ impl<B: BlockchainBackend + 'static> AsyncBlockchainDb<B> {
     );
 
     make_async_fn!(
+        fetch_header_by_block_hash_with_metadata(hash: HashOutput) -> (Option<BlockHeader>, ChainMetadata),
+        "fetch_header_by_block_hash_with_metadata"
+    );
+
+    make_async_fn!(
         fetch_header_containing_kernel_mmr(mmr_position: u64) -> ChainHeader,
         "fetch_header_containing_kernel_mmr"
     );
