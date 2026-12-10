@@ -565,8 +565,9 @@ where
                 tx_id,
                 commitments,
                 fee,
+                memo,
             } => self
-                .prepare_sweep_to_recipient(tx_id, commitments, fee)
+                .prepare_sweep_to_recipient(tx_id, commitments, fee, memo)
                 .map(|tx_builder| OutputManagerResponse::TransactionBuilderToSend(Box::new(tx_builder))),
             OutputManagerRequest::CreatePayToSelfTransaction {
                 amount,
@@ -1434,6 +1435,7 @@ where
         tx_id: TxId,
         commitments: Vec<CompressedCommitment>,
         fee: MicroMinotari,
+        recipient_memo: MemoField,
     ) -> Result<TransactionBuilder<TKeyManagerInterface>, OutputManagerError> {
         if commitments.is_empty() {
             return Err(OutputManagerError::NoCommitmentsProvided);
@@ -1473,6 +1475,21 @@ where
             }
             builder.with_input(output.wallet_output.clone())?;
             outputs.push(output);
+        }
+
+        // One kernel, the swept inputs and the single recipient output, at 1 µT per gram
+        let recipient_size = recipient_output_features_and_scripts_size(
+            self.resources.consensus_constants.transaction_weight_params(),
+            &OutputFeatures::default(),
+            &push_pubkey_script(&Default::default()),
+            &Covenant::default(),
+            &recipient_memo,
+        )?;
+        let minimum = self
+            .get_fee_calc()
+            .calculate(MicroMinotari::from(1), 1, outputs.len(), 1, recipient_size);
+        if fee < minimum {
+            return Err(OutputManagerError::FeeBelowMinimum { fee, minimum });
         }
 
         let available = builder.get_total_input_value()?;

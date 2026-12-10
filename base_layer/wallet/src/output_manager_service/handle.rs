@@ -140,6 +140,8 @@ pub enum OutputManagerRequest {
         tx_id: TxId,
         commitments: Vec<CompressedCommitment>,
         fee: MicroMinotari,
+        /// The recipient output's memo, as it will be built: it is part of the weight the fee has to cover.
+        memo: MemoField,
     },
     CreatePayToSelfTransaction {
         amount: MicroMinotari,
@@ -284,6 +286,7 @@ impl fmt::Display for OutputManagerRequest {
                 tx_id,
                 commitments,
                 fee,
+                ..
             } => {
                 write!(
                     f,
@@ -796,6 +799,7 @@ where KM: LegacyTransactionKeyManagerInterface
         tx_id: TxId,
         commitments: Vec<CompressedCommitment>,
         fee: MicroMinotari,
+        memo: MemoField,
     ) -> Result<TransactionBuilder<KM>, OutputManagerError> {
         match self
             .handle
@@ -803,6 +807,7 @@ where KM: LegacyTransactionKeyManagerInterface
                 tx_id,
                 commitments,
                 fee,
+                memo,
             })
             .await
             .inspect_err(|e| warn!(target: LOG_TARGET, "OutputManagerRequest::PrepareSweepToRecipient({e})"))??

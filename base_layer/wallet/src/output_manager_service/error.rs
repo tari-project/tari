@@ -74,6 +74,8 @@ pub enum OutputManagerError {
     NotEnoughFunds,
     #[error("Funds are still pending. Unable to fulfil transaction right now.")]
     FundsPending,
+    #[error("The fee {fee} is below the minimum {minimum} of 1 µT per gram")]
+    FeeBelowMinimum { fee: MicroMinotari, minimum: MicroMinotari },
     #[error("The fee {fee} leaves too little of the available {available} for a non-dust output")]
     FeeExceedsAvailable {
         available: MicroMinotari,

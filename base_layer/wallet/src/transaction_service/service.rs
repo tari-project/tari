@@ -2669,9 +2669,12 @@ where
                 tx_builder
             },
             OneSidedInputs::Sweep { commitments, fee } => {
+                // The memo as the recipient output will carry it, with the fee set below
+                let mut memo = payment_id.clone();
+                memo.set_fee(fee);
                 self.resources
                     .output_manager_service
-                    .prepare_sweep_to_recipient(temp_tx_id, commitments, fee)
+                    .prepare_sweep_to_recipient(temp_tx_id, commitments, fee, memo)
                     .await?
             },
         };
