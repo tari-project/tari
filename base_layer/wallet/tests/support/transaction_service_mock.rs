@@ -104,7 +104,7 @@ impl TransactionServiceMock {
         match request {
             TransactionServiceRequest::ImportUtxoWithStatus { .. } => {
                 let _result = reply_tx
-                    .send(Ok(TransactionServiceResponse::UtxoImported(TxId::from(42u64))))
+                    .send(Ok(TransactionServiceResponse::UtxoImported(Some(TxId::from(42u64)))))
                     .inspect_err(|_| {
                         warn!(target: LOG_TARGET, "Failed to send reply");
                     });

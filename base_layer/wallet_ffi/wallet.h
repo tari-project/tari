@@ -2297,6 +2297,8 @@ bool completed_transaction_is_outbound(TariCompletedTransaction *tx,
  * |   8 | FeeTooLow           |
  * |   9 | AlreadyMined        |
  * |  10 | InvalidEncryptedValue (an output does not open to its encrypted value) |
+ * |  11 | NotExclusivelySpendable (an output cannot be spent by this wallet alone) |
+ * |  12 | Replaced (replaced by a transaction with a higher fee) |
  * # Safety
  * None
  */
@@ -2853,6 +2855,8 @@ void wallet_db_config_destroy(struct TariWalletDbConfig *wc);
  *     FeeTooLow,              // 8
  *     AlreadyMined,           // 9
  *     InvalidEncryptedValue,  // 10
+ *     NotExclusivelySpendable, // 11
+ *     Replaced,                // 12
  * }
  * `callback_txo_validation_complete` - The callback function pointer matching the function signature. This is called
  * when a TXO validation process is completed. The request_key is used to identify which request this

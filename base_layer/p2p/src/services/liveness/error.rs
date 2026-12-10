@@ -32,6 +32,14 @@ use thiserror::Error;
 use tokio::task::JoinError;
 
 #[derive(Debug, Error)]
+pub enum PingPongDecodeError {
+    #[error("oversized PingPongMessage ({len} > {max} bytes)")]
+    Oversize { len: usize, max: usize },
+    #[error("{0}")]
+    Decode(#[from] prost::DecodeError),
+}
+
+#[derive(Debug, Error)]
 pub enum LivenessError {
     #[error("DHT outbound error: `{0}`")]
     DhtOutboundError(#[from] DhtOutboundError),
@@ -58,7 +66,7 @@ pub enum LivenessError {
     #[error("NodeId does not exist")]
     NodeIdDoesNotExist,
     #[error("PingPongDecodeError: {0}")]
-    PingPongDecodeError(#[from] prost::DecodeError),
+    PingPongDecodeError(#[from] PingPongDecodeError),
     #[error("Peer manager error: `{0}`")]
     PeerNotFoundError(#[from] PeerManagerError),
     #[error("Tokio task join error: `{0}`")]

@@ -23,6 +23,8 @@
 pub mod commitment_mask;
 pub mod config;
 pub mod error;
+pub mod exclusive_spend;
+pub mod exclusive_spend_migration;
 pub mod handle;
 pub mod invalid_mask_migration;
 

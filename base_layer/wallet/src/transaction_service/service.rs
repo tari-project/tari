@@ -64,6 +64,7 @@ use tari_script::{
     ScriptContext,
     StackItem,
     TariScript,
+    htlc_script,
     push_pubkey_script,
     script,
 };
@@ -84,7 +85,7 @@ use tari_transaction_components::{
         types::GetMultisigUtxoDataOutput,
     },
     offline_signing::{
-        models::{PaymentRecipient, SignedOneSidedTransactionResult},
+        models::{PaymentRecipient, SignedTransaction, SignedTransactionResult},
         offline_signer::{
             prepare_deposit_multisig_transaction,
             prepare_one_sided_transaction_for_signing,
@@ -92,6 +93,7 @@ use tari_transaction_components::{
             sign_locked_deposit_multisig_transaction,
             sign_locked_transaction,
             sign_locked_withdraw_multisig_transaction,
+            verify_signed_result,
         },
         one_sided_signer::{multisig_pending_output, multisig_placeholder_script, withdraw_pending_output},
     },
@@ -136,6 +138,7 @@ use crate::{
         UtxoSelectionCriteria,
         UtxoSelectionFilter,
         error::{OutputManagerError, OutputManagerStorageError},
+        exclusive_spend::{SpendProvenance, exclusively_spendable, is_received_funds},
         handle::{OutputManagerEvent, OutputManagerHandle},
         service::UseOutput,
         storage::{OutputStatus, database::OutputBackendQuery, models::SpendingPriority},
@@ -192,6 +195,7 @@ pub struct TransactionService<TBackend, TWalletConnectivity, TKeyManagerInterfac
     timeout_update_watch: Watch<Duration>,
     base_node_service: BaseNodeServiceHandle,
     validation_in_progress: Arc<Mutex<()>>,
+    in_flight_burn_proofs: Arc<std::sync::Mutex<HashSet<FixedHash>>>,
 }
 
 impl<TBackend, TWalletConnectivity, TKeyManagerInterface>
@@ -262,6 +266,7 @@ where
             timeout_update_watch,
             base_node_service,
             validation_in_progress: Arc::new(Mutex::new(())),
+            in_flight_burn_proofs: Arc::new(std::sync::Mutex::new(HashSet::new())),
         })
     }
 
@@ -1379,6 +1384,7 @@ where
                 optional_tx_id,
                 lock_height,
                 provenance,
+                user_import,
             } => {
                 async {
                     let res = self
@@ -1393,6 +1399,7 @@ where
                             optional_tx_id,
                             lock_height,
                             provenance,
+                            user_import,
                         )
                         .await?;
                     Ok(TransactionServiceResponse::UtxoImported(res))
@@ -2259,13 +2266,12 @@ where
         let height = tip_height.saturating_add(BLOCKS_PER_DAY);
 
         // lets create the HTLC script
-        let script = script!(
-            HashSha256 PushHash(Box::new(hash)) Equal IfThen
-                PushPubKey(Box::new(destination.public_spend_key().clone()))
-            Else
-                CheckHeightVerify(height) PushPubKey(Box::new(self.resources.one_sided_tari_address.public_spend_key().clone()))
-            EndIf
-        )?;
+        let script = htlc_script(
+            hash,
+            destination.public_spend_key(),
+            height,
+            self.resources.one_sided_tari_address.public_spend_key(),
+        );
 
         // Prepare sender part of the transaction
         let covenant = Covenant::default();
@@ -2385,6 +2391,7 @@ where
             JoinHandle<Result<TxId, TransactionServiceProtocolError<TxId>>>,
         >,
         mut payment_id: MemoField,
+        replacing: Option<TxId>,
     ) -> Result<TxId, TransactionServiceError> {
         debug!(target: LOG_TARGET, "Sending one sided transaction to {dest_address} with amount {amount}");
         self.verify_send(&dest_address, TariAddressFeatures::create_one_sided_only())?;
@@ -2416,20 +2423,33 @@ where
                 },
             )
             .map_err(TransactionServiceError::InvalidPaymentId)?;
-        let mut tx_builder = self
-            .resources
-            .output_manager_service
-            .prepare_transaction_to_send(
-                temp_tx_id,
-                amount,
-                selection_criteria.clone(),
-                output_features.clone(),
-                fee_per_gram,
-                script,
-                covenant,
-                payment_id.clone(),
-            )
-            .await?;
+        let mut tx_builder = match replacing {
+            // A replacement spends exactly the original's inputs, which stay locked to the original until the swap
+            Some(original) => {
+                let UtxoSelectionFilter::MustInclude { commitments } = &selection_criteria.filter else {
+                    return Err(TransactionServiceError::InvalidTransactionInputs);
+                };
+                self.resources
+                    .output_manager_service
+                    .prepare_replacement_transaction_to_send(temp_tx_id, original, commitments.clone(), fee_per_gram)
+                    .await?
+            },
+            None => {
+                self.resources
+                    .output_manager_service
+                    .prepare_transaction_to_send(
+                        temp_tx_id,
+                        amount,
+                        selection_criteria.clone(),
+                        output_features.clone(),
+                        fee_per_gram,
+                        script,
+                        covenant,
+                        payment_id.clone(),
+                    )
+                    .await?
+            },
+        };
         if let UtxoSelectionFilter::MustInclude { commitments } = selection_criteria.filter {
             let inputs = tx_builder.inputs();
             for commitment in commitments {
@@ -2477,9 +2497,21 @@ where
         let change = finalized.change.clone().map(|change| vec![change]);
         self.resources
             .output_manager_service
-            .confirm_pending_transaction(temp_tx_id, Some(finalized.tx_id), change)
+            .confirm_replacement_transaction(temp_tx_id, Some(finalized.tx_id), replacing, change)
             .await
             .map_err(|e| TransactionServiceProtocolError::new(finalized.tx_id, e.into()))?;
+        if let Some(original) = replacing {
+            // The original's broadcast protocol stops on its next loop once it is cancelled.
+            // TODO: if the original is mined instead of the replacement it stays cancelled; reconcile it (un-cancel the
+            // original, cancel the replacement) - spec B, "replace_by_fee: build first, swap atomically".
+            if let Err(e) = self.resources.db.reject_completed_transaction(
+                original,
+                TxCancellationReason::Replaced,
+                Some(format!("Replaced by {}", finalized.tx_id)),
+            ) {
+                warn!(target: LOG_TARGET, "Failed to cancel TxId: {original} replaced by {}: {e:?}", finalized.tx_id);
+            }
+        }
         let sent_hashes = finalized.sent_output_hashes.clone();
         let change_hashes = finalized.change_output_hashes.clone();
         self.submit_transaction(
@@ -2948,6 +2980,7 @@ where
             fee_per_gram,
             transaction_broadcast_join_handles,
             payment_id,
+            None,
         )
         .await
     }
@@ -3689,6 +3722,7 @@ where
             fee_per_gram,
             transaction_broadcast_join_handles,
             payment_id,
+            None,
         )
         .await
     }
@@ -3992,6 +4026,7 @@ where
             self.resources.config.clone(),
             self.event_publisher.clone(),
             self.resources.output_manager_service.clone(),
+            self.in_flight_burn_proofs.clone(),
             self.resources.shutdown_signal.clone(),
         );
 
@@ -4186,6 +4221,7 @@ where
     }
 
     /// Add a completed transaction to the Transaction Manager to record directly importing a spendable UTXO.
+    #[allow(clippy::too_many_lines)]
     pub async fn add_utxo_import_transaction_with_status(
         &mut self,
         value: MicroMinotari,
@@ -4198,7 +4234,8 @@ where
         optional_tx_id: Option<TxId>,
         lock_height: u64,
         provenance: RecoveryProvenance,
-    ) -> Result<TxId, TransactionServiceError> {
+        user_import: bool,
+    ) -> Result<Option<TxId>, TransactionServiceError> {
         // Faux transactions for scanned change outputs must correspond to the original transaction. Only a memo this
         // wallet wrote may describe the transaction.
         let self_authored_info = if provenance.memo_is_self_authored() {
@@ -4255,6 +4292,30 @@ where
                 &scanned_output.hash(),
             ),
         };
+        // An output the wallet keeps but that is not funds it received (a burn, a multisig deposit), or one it cannot
+        // spend alone, is never recorded as received. The wallet's own burns still keep their outbound record.
+        let spend_provenance = if user_import {
+            SpendProvenance::UserImport
+        } else {
+            provenance.into()
+        };
+        if direction == TransactionDirection::Inbound &&
+            (!is_received_funds(scanned_output.features.output_type, &scanned_output.script) ||
+                exclusively_spendable(
+                    scanned_output.features.output_type,
+                    &scanned_output.script,
+                    &scanned_output.covenant,
+                    spend_provenance,
+                )
+                .is_err())
+        {
+            debug!(
+                target: LOG_TARGET,
+                "Not recording output {} as received funds",
+                scanned_output.commitment.to_hex()
+            );
+            return Ok(None);
+        }
         // A coinbase is identified by the output itself, whichever scan found it
         let source_address_claimed = !provenance.memo_is_self_authored() &&
             source_address != TariAddress::default() &&
@@ -4298,7 +4359,7 @@ where
                 "Error sending event, usually because there are no subscribers: {e:?}"
             );
         });
-        Ok(tx_id)
+        Ok(Some(tx_id))
     }
 
     /// Submit a completed transaction to the Transaction Manager
@@ -4367,6 +4428,10 @@ where
         let payment_id = original_transaction.payment_id.clone();
 
         let original_inputs = original_transaction.get_input_commitments_from_completed_transaction()?;
+        // The swap moves every input locked to the original, so the replacement must spend all of them
+        if original_inputs.len() != original_transaction.transaction.body.inputs().len() {
+            return Err(TransactionServiceError::InvalidTransactionInputs);
+        }
         let fee = original_transaction.fee.saturating_add(fee_increase);
 
         // Calculate transaction weight and fee_per_gram from total fee using original transaction
@@ -4385,19 +4450,40 @@ where
             "Replace-by-fee: Creating replacement for transaction {tx_id} with total fee {fee} (weight: {weight_in_grams} grams, fee_per_gram: {fee_per_gram})"
         );
 
-        // Cancel the original transaction to free its inputs in the output manager before creating the replacement
-        self.cancel_transaction(tx_id, TxCancellationReason::UserCancelled)
-            .await;
+        // The replacement spends exactly the original's inputs, so the fee can only come out of the original's change
+        let inputs = self
+            .resources
+            .output_manager_service
+            .get_outputs_by_commitments(original_inputs.clone())
+            .await?;
+        if inputs.len() != original_inputs.len() {
+            return Err(OutputManagerError::NoUtxosSelected {
+                criteria: UtxoSelectionCriteria::must_include(original_inputs),
+            }
+            .into());
+        }
+        let available = inputs
+            .iter()
+            .map(|o| o.wallet_output.value())
+            .sum::<MicroMinotari>()
+            .saturating_sub(original_amount);
+        if available < fee {
+            return Err(TransactionServiceError::FeeIncreaseExceedsChange {
+                available,
+                required: fee,
+            });
+        }
 
         let new_tx_id = self
-            .send_one_sided_transaction(
+            .send_one_sided_or_stealth(
                 destination,
                 original_amount,
                 UtxoSelectionCriteria::must_include(original_inputs),
                 OutputFeatures::default(),
                 fee_per_gram,
-                payment_id,
                 transaction_broadcast_join_handles,
+                payment_id,
+                Some(tx_id),
             )
             .await?;
 
@@ -4515,21 +4601,13 @@ where
     }
 
     /// The tx_id the record of the payload's `i`th recipient is stored under.
-    fn recipient_tx_id(
-        &self,
-        request: &SignedOneSidedTransactionResult,
-        i: usize,
-    ) -> Result<TxId, TransactionServiceError> {
+    fn recipient_tx_id(&self, signed: &SignedTransaction, i: usize) -> Result<TxId, TransactionServiceError> {
         if i == 0 {
-            return Ok(request.signed_transaction.tx_id);
+            return Ok(signed.tx_id);
         }
-        let sent_hash = request
-            .signed_transaction
-            .sent_hashes
-            .get(i)
-            .ok_or(TransactionServiceError::Other(
-                "sent_outputs index out of bounds".to_string(),
-            ))?;
+        let sent_hash = signed.sent_hashes.get(i).ok_or(TransactionServiceError::Other(
+            "sent_outputs index out of bounds".to_string(),
+        ))?;
         Ok(TxId::new_deterministic(
             self.resources
                 .transaction_key_manager_service
@@ -4541,53 +4619,21 @@ where
 
     /// Refuses, before anything is locked, a signed payload whose records could not all be written: one that names a
     /// transaction this wallet already has a record of - a prepared payload has none until it is submitted - or, other
-    /// than its own prepared tx_id, one that already has outputs (such as another prepared payload's), or a recipient
-    /// or change output its transaction does not carry, or that does not name a distinct sent output for each
-    /// recipient.
+    /// than its own prepared tx_id, one that already has outputs (such as another prepared payload's), or that names
+    /// the same transaction twice. This is what binds `signed.tx_id`, which an unsigned result is free to choose.
+    ///
+    /// Called after `verify_signed_result`, which has checked what the file alone can tell: the recipients, the sent
+    /// and change hashes, the change output and that the transaction spends the request's inputs.
     async fn check_signed_payload(
         &self,
-        request: &SignedOneSidedTransactionResult,
+        request_tx_id: TxId,
+        recipients: usize,
+        signed: &SignedTransaction,
     ) -> Result<(), TransactionServiceError> {
         let refuse = |reason: &str| Err(TransactionServiceError::Other(format!("The signed payload {reason}")));
-        let signed = &request.signed_transaction;
-        let recipients = request.request.info.recipients.len();
-        let sent_hashes = signed.sent_hashes.iter().take(recipients).collect::<HashSet<_>>();
-        if recipients == 0 || sent_hashes.len() < recipients {
-            return refuse("has no recipients, or fewer distinct sent outputs than recipients");
-        }
-        let body_hashes = signed
-            .transaction
-            .body
-            .outputs()
-            .iter()
-            .map(TransactionOutput::hash)
-            .collect::<HashSet<_>>();
-        if sent_hashes
-            .into_iter()
-            .chain(&signed.change_hashes)
-            .any(|hash| !body_hashes.contains(hash))
-        {
-            return refuse("names an output its transaction does not carry");
-        }
-        if signed.transaction.body.inputs().is_empty() {
-            return refuse("spends nothing");
-        }
-        // The change output is stored as this wallet's own, so it must be the transaction's change output. Its hash is
-        // recomputed, as the stored one is just a field of the file; the hash covers the commitment.
-        match &signed.change_output {
-            None if signed.change_hashes.is_empty() => {},
-            Some(change) => {
-                // The stored hash is what the output is looked up by once it is mined
-                let hash = change.to_transaction_output()?.hash();
-                if hash != change.output_hash() || !signed.change_hashes.contains(&hash) {
-                    return refuse("does not carry its transaction's change output");
-                }
-            },
-            None => return refuse("does not carry its transaction's change output"),
-        }
-        let mut tx_ids = HashSet::from([request.request.tx_id]);
+        let mut tx_ids = HashSet::from([request_tx_id]);
         for i in 0..recipients {
-            tx_ids.insert(self.recipient_tx_id(request, i)?);
+            tx_ids.insert(self.recipient_tx_id(signed, i)?);
         }
         if tx_ids.len() <= recipients {
             return refuse("names the same transaction twice");
@@ -4600,7 +4646,7 @@ where
                 ));
             }
             // The records are written under these tx_ids, and the confirm moves the payload's outputs to the first
-            if tx_id != request.request.tx_id && !output_manager.fetch_outputs_by_tx_id(tx_id).await?.is_empty() {
+            if tx_id != request_tx_id && !output_manager.fetch_outputs_by_tx_id(tx_id).await?.is_empty() {
                 return refuse(&format!("names transaction {tx_id}, which already has outputs"));
             }
         }
@@ -4936,36 +4982,40 @@ where
 
     async fn submit_signed_one_sided_transaction(
         &mut self,
-        request: SignedOneSidedTransactionResult,
+        request: SignedTransactionResult,
         transaction_broadcast_join_handles: &mut FuturesUnordered<
             JoinHandle<Result<TxId, TransactionServiceProtocolError<TxId>>>,
         >,
     ) -> Result<Vec<TxId>, TransactionServiceError> {
-        let old_tx_id = request.request.tx_id;
-        let new_tx_id = request.signed_transaction.tx_id;
-        for recipient in &request.request.info.recipients {
+        // Everything recorded below comes out of this file. This check writes nothing, so a file that fails it
+        // neither locks nor releases anything.
+        verify_signed_result(&self.resources.transaction_key_manager_service, &request)?;
+
+        let expires_at = request.expires_at();
+        let (old_tx_id, info, signed_transaction) = request.into_parts();
+        let new_tx_id = signed_transaction.tx_id;
+        for recipient in &info.recipients {
             self.verify_send(&recipient.address, TariAddressFeatures::create_one_sided_only())?;
         }
-        self.check_signed_payload(&request).await?;
-        let payment_id = &request.request.info.payment_id;
+        self.check_signed_payload(old_tx_id, info.recipients.len(), &signed_transaction)
+            .await?;
+        let payment_id = &info.payment_id;
         // Use original keys generated in this wallet (they correspond to keys with the same values)
-        let change = request.signed_transaction.change_output.clone().map(|v| vec![v]);
-        let fee = request.signed_transaction.transaction.body.get_total_fee()?;
+        let change = signed_transaction.change_output.clone().map(|v| vec![v]);
+        let fee = signed_transaction.transaction.body.get_total_fee()?;
         let mut tx_ids = Vec::new();
         let mut completed_txs = Vec::new();
 
-        for (i, recipient) in request.request.info.recipients.iter().enumerate() {
-            let tx_id = self.recipient_tx_id(&request, i)?;
+        for (i, recipient) in info.recipients.iter().enumerate() {
+            let tx_id = self.recipient_tx_id(&signed_transaction, i)?;
             tx_ids.push(tx_id);
-            let sent_hash =
-                request
-                    .signed_transaction
-                    .sent_hashes
-                    .get(i)
-                    .copied()
-                    .ok_or(TransactionServiceError::Other(
-                        "sent_output_hashes index out of bounds".to_string(),
-                    ))?;
+            let sent_hash = signed_transaction
+                .sent_hashes
+                .get(i)
+                .copied()
+                .ok_or(TransactionServiceError::Other(
+                    "sent_output_hashes index out of bounds".to_string(),
+                ))?;
             let mut final_payment_id = payment_id.clone();
             final_payment_id.set_fee(fee);
             let completed_tx = CompletedTransaction::new_with_output_hashes(
@@ -4974,7 +5024,7 @@ where
                 recipient.address.clone(),
                 recipient.amount,
                 fee,
-                request.signed_transaction.transaction.clone(),
+                signed_transaction.transaction.clone(),
                 LegacyTransactionStatus::Completed,
                 Utc::now(),
                 TransactionDirection::Outbound,
@@ -4983,17 +5033,13 @@ where
                 final_payment_id,
                 vec![sent_hash],
                 vec![],
-                request.signed_transaction.change_hashes.clone(),
+                signed_transaction.change_hashes.clone(),
                 0,
             )?;
             completed_txs.push(completed_tx);
         }
         let relocked = match self
-            .lock_signed_inputs(
-                old_tx_id,
-                &request.signed_transaction.transaction,
-                request.request.expires_at,
-            )
+            .lock_signed_inputs(old_tx_id, &signed_transaction.transaction, expires_at)
             .await?
         {
             Ok(relocked) => relocked,

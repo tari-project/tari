@@ -76,6 +76,8 @@ pub enum OutputManagerRequest {
     ConfirmPendingTransaction {
         tx_id: TxId,
         tx_id_update: Option<TxId>,
+        /// The transaction this one replaces: its inputs move to this one and its change is cancelled, atomically.
+        replacing: Option<TxId>,
         change_outputs: Option<Vec<WalletOutput>>,
     },
     /// Short-term encumber exactly these outputs against `tx_id`. Fails, encumbering nothing, if any commitment is
@@ -115,6 +117,14 @@ pub enum OutputManagerRequest {
         /// Set for a payload that will be signed offline: the outputs the signer will declare to its reservation.
         /// The request is refused, before any input is encumbered, if the transaction would carry no change output.
         required_change: Option<Vec<PendingOutput>>,
+    },
+    /// A builder spending exactly `inputs`, which must still be locked to `replacing`. They stay locked to it until
+    /// the replacement is confirmed with `ConfirmPendingTransaction { replacing, .. }`.
+    GetReplacementTransactionBuilder {
+        tx_id: TxId,
+        replacing: TxId,
+        inputs: Vec<CompressedCommitment>,
+        fee_per_gram: MicroMinotari,
     },
     GetTransactionBuilderRangeLimitedCoinJoin {
         tx_id: TxId,
@@ -260,6 +270,9 @@ impl fmt::Display for OutputManagerRequest {
             },
             EncumberOutputs { tx_id, commitments } => write!(f, "EncumberOutputs ({tx_id}, {})", commitments.len()),
             GetTransactionBuilder { .. } => write!(f, "GetTransactionBuilder "),
+            GetReplacementTransactionBuilder { tx_id, replacing, .. } => {
+                write!(f, "GetReplacementTransactionBuilder ({tx_id} replacing {replacing})")
+            },
             GetTransactionBuilderRangeLimitedCoinJoin { .. } => write!(f, "GetTransactionBuilderRangeLimitedCoinJoin "),
             CreatePayToSelfTransaction { .. } => write!(f, "CreatePayToSelfTransaction",),
             CancelPendingTransaction(v) => write!(f, "CancelPendingTransaction ({v})"),
@@ -663,6 +676,33 @@ where KM: LegacyTransactionKeyManagerInterface
         }
     }
 
+    /// See `OutputManagerRequest::GetReplacementTransactionBuilder`.
+    pub async fn prepare_replacement_transaction_to_send(
+        &mut self,
+        tx_id: TxId,
+        replacing: TxId,
+        inputs: Vec<CompressedCommitment>,
+        fee_per_gram: MicroMinotari,
+    ) -> Result<TransactionBuilder<KM>, OutputManagerError> {
+        match self
+            .handle
+            .call(OutputManagerRequest::GetReplacementTransactionBuilder {
+                tx_id,
+                replacing,
+                inputs,
+                fee_per_gram,
+            })
+            .await
+            .inspect_err(
+                |e| warn!(target: LOG_TARGET, "OutputManagerRequest::GetReplacementTransactionBuilder({e})"),
+            )?? {
+            OutputManagerResponse::TransactionBuilderToSend(stp) => Ok(*stp),
+            _ => Err(OutputManagerError::UnexpectedApiResponse(
+                "OutputManagerRequest::GetReplacementTransactionBuilder".to_string(),
+            )),
+        }
+    }
+
     /// Like [`Self::prepare_transaction_to_send`], for a payload that will be signed offline.
     ///
     /// The offline signer refuses to sign a transaction without a change output, so this refuses one too, with
@@ -788,11 +828,25 @@ where KM: LegacyTransactionKeyManagerInterface
         tx_id_update: Option<TxId>,
         change_outputs: Option<Vec<WalletOutput>>,
     ) -> Result<(), OutputManagerError> {
+        self.confirm_replacement_transaction(tx_id, tx_id_update, None, change_outputs)
+            .await
+    }
+
+    /// As `confirm_pending_transaction`; with `replacing`, also moves that transaction's inputs to this one and cancels
+    /// its change, in the same database transaction.
+    pub async fn confirm_replacement_transaction(
+        &mut self,
+        tx_id: TxId,
+        tx_id_update: Option<TxId>,
+        replacing: Option<TxId>,
+        change_outputs: Option<Vec<WalletOutput>>,
+    ) -> Result<(), OutputManagerError> {
         match self
             .handle
             .call(OutputManagerRequest::ConfirmPendingTransaction {
                 tx_id,
                 tx_id_update,
+                replacing,
                 change_outputs,
             })
             .await

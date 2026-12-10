@@ -77,7 +77,8 @@ impl NodeId {
             .expect("NodeId::byte_size() is invalid")
             .chain(bytes)
             // Safety: output size and buf size are equal
-            .finalize_variable(&mut buf).unwrap();
+            .finalize_variable(&mut buf)
+            .unwrap();
         NodeId(buf)
     }
 

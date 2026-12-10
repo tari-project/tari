@@ -54,3 +54,67 @@ pub type CompressedCheckSigSchnorrSignature =
 pub fn push_pubkey_script(destination_public_key: &CompressedKey<RistrettoPublicKey>) -> TariScript {
     script!(PushPubKey(Box::new(destination_public_key.clone()))).expect("single opcode will not fail")
 }
+
+/// The hash time locked contract script a wallet sends: `claim_key` can spend it with the SHA-256 pre-image of `hash`,
+/// and `refund_key` can from `timeout_height` on.
+pub fn htlc_script(
+    hash: HashValue,
+    claim_key: &CompressedKey<RistrettoPublicKey>,
+    timeout_height: u64,
+    refund_key: &CompressedKey<RistrettoPublicKey>,
+) -> TariScript {
+    script!(
+        HashSha256 PushHash(Box::new(hash)) Equal IfThen
+            PushPubKey(Box::new(claim_key.clone()))
+        Else
+            CheckHeightVerify(timeout_height) PushPubKey(Box::new(refund_key.clone()))
+        EndIf
+    )
+    .expect("a fixed script will not fail")
+}
+
+/// The parts of a script built by [`htlc_script`] (hash, claim key, timeout height, refund key), or `None` for any
+/// other script.
+#[allow(clippy::type_complexity)]
+pub fn htlc_script_parts(
+    script: &TariScript,
+) -> Option<(
+    &HashValue,
+    &CompressedKey<RistrettoPublicKey>,
+    u64,
+    &CompressedKey<RistrettoPublicKey>,
+)> {
+    match script.as_slice() {
+        [
+            Opcode::HashSha256,
+            Opcode::PushHash(hash),
+            Opcode::Equal,
+            Opcode::IfThen,
+            Opcode::PushPubKey(claim_key),
+            Opcode::Else,
+            Opcode::CheckHeightVerify(timeout_height),
+            Opcode::PushPubKey(refund_key),
+            Opcode::EndIf,
+        ] => Some((hash, claim_key, *timeout_height, refund_key)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use tari_crypto::keys::PublicKey;
+
+    use super::*;
+
+    #[test]
+    fn htlc_script_parts_round_trip() {
+        let key = |k: u8| {
+            CompressedKey::new_from_pk(RistrettoPublicKey::from_secret_key(&RistrettoSecretKey::from(
+                u64::from(k),
+            )))
+        };
+        let script = htlc_script([7u8; 32], &key(1), 720, &key(2));
+        assert_eq!(htlc_script_parts(&script), Some((&[7u8; 32], &key(1), 720, &key(2))));
+        assert_eq!(htlc_script_parts(&push_pubkey_script(&key(1))), None);
+    }
+}

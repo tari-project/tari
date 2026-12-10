@@ -18,7 +18,14 @@ use crate::output_manager_service::{
     input_selection::UtxoSelectionCriteria,
     service::Balance,
     storage::{
-        database::{DbKey, DbValue, OutputBackendQuery, OutputMaskVerificationRow, WriteOperation},
+        database::{
+            DbKey,
+            DbValue,
+            OutputBackendQuery,
+            OutputMaskVerificationRow,
+            OutputSpendCheckRow,
+            WriteOperation,
+        },
         models::DbWalletOutput,
         sqlite_db::{CoinBucket, ReceivedOutputInfoForBatch, SpentOutputInfoForBatch},
     },
@@ -124,18 +131,24 @@ pub trait OutputManagerBackend: Send + Sync + Clone {
     /// This method encumbers the specified outputs into a `PendingTransactionOutputs` record. This is a short term
     /// encumberance in case the app is closed or crashes before transaction neogtiation is complete. These will be
     /// cleared on startup of the service.
+    /// With `replacing`, every output in `outputs_to_send` must still be locked to that transaction, and is left locked
+    /// to it.
     fn short_term_encumber_outputs(
         &self,
         tx_id: TxId,
+        replacing: Option<TxId>,
         outputs_to_send: &[DbWalletOutput],
         outputs_to_receive: &[DbWalletOutput],
     ) -> Result<(), OutputManagerStorageError>;
     /// This method confirms that a transaction negotiation is complete and outputs can be fully encumbered. This
     /// reserves these outputs until the transaction is confirmed or cancelled
+    /// With `replacing`, the same database transaction moves that transaction's inputs to this one and cancels its
+    /// change.
     fn confirm_encumbered_outputs(
         &self,
         tx_id: TxId,
         tx_id_update: Option<TxId>,
+        replacing: Option<TxId>,
         change_outputs_to_update: &[DbWalletOutput],
     ) -> Result<(), OutputManagerStorageError>;
     /// Clear all pending transaction encumberances marked as short term. These are the result of an unfinished
@@ -243,6 +256,18 @@ pub trait OutputManagerBackend: Send + Sync + Clone {
         &self,
         tx_id: TxId,
     ) -> Result<Vec<OutputMaskVerificationRow>, OutputManagerStorageError>;
+    /// Fetch a batch of the columns needed to decide whether the wallet can spend an output alone, for every output
+    /// (any status). Keyset pagination as for `fetch_outputs_for_mask_verification`.
+    fn fetch_outputs_for_spend_check(
+        &self,
+        last_id: i32,
+        batch_size: i64,
+    ) -> Result<Vec<OutputSpendCheckRow>, OutputManagerStorageError>;
+    /// The spend check columns of every output (any status) received in `tx_id`.
+    fn fetch_outputs_for_spend_check_by_received_tx(
+        &self,
+        tx_id: TxId,
+    ) -> Result<Vec<OutputSpendCheckRow>, OutputManagerStorageError>;
     /// Set the status of the given outputs (by row id) to `Invalid` in a single transaction. Outputs that are already
     /// `Invalid` are left alone. Returns the number of outputs changed.
     fn mark_outputs_invalid(&self, output_ids: Vec<i32>) -> Result<usize, OutputManagerStorageError>;

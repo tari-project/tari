@@ -34,7 +34,7 @@ use minotari_node_wallet_client::BaseNodeWalletClient;
 use tari_common_types::{
     seeds::seed_words::get_birthday_from_unix_epoch_in_seconds,
     tari_address::TariAddress,
-    transaction::LegacyImportStatus,
+    transaction::{LegacyImportStatus, TxId},
     types::{BlockHash, FixedHash, HashOutput},
 };
 use tari_crypto::{compressed_commitment::CompressedCommitment, compressed_key::CompressedKey};
@@ -812,10 +812,12 @@ where
                 )
                 .await
             {
-                Ok(_) => {
+                Ok(Some(_)) => {
                     num_recovered = num_recovered.saturating_add(1);
                     total_amount = total_amount.saturating_add(wo.value());
                 },
+                // Kept, but not received funds
+                Ok(None) => {},
                 Err(WalletError::TransactionServiceError(TransactionServiceError::TransactionStorageError(
                     TransactionStorageError::DuplicateOutput,
                 ))) => {
@@ -860,8 +862,9 @@ where
         mined_timestamp: DateTime<Utc>,
         scanned_output: TransactionOutput,
         provenance: RecoveryProvenance,
-    ) -> Result<(), WalletError> {
-        self.resources
+    ) -> Result<Option<TxId>, WalletError> {
+        let tx_id = self
+            .resources
             .transaction_service
             .import_utxo_with_status(
                 wallet_output.value(),
@@ -874,6 +877,7 @@ where
                 None,
                 wallet_output.max_lock_height(),
                 provenance,
+                false,
             )
             .await?;
 
@@ -883,7 +887,7 @@ where
             self.mode, wallet_output.value(), import_status
         );
 
-        Ok(())
+        Ok(tx_id)
     }
 
     async fn get_scanning_start_header_height_hash(
