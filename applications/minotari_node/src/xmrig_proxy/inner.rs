@@ -501,6 +501,8 @@ fn json_rpc_error(id: Option<i64>, code: i32, message: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::indexing_slicing)]
+
     use futures::StreamExt;
     use http_body_util::BodyExt;
     use tari_common::configuration::Network;
