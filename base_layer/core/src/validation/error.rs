@@ -122,7 +122,7 @@ pub enum ValidationError {
     InvalidBlockchainVersion { version: u16 },
     #[error("Contains Invalid Burn: {0}")]
     InvalidBurnError(String),
-    #[error("Validator node registration signature failed verification")]
+    #[error("Incorrect number of timestamps provided: expected {expected}, actual {actual}")]
     IncorrectNumberOfTimestampsProvided { expected: u64, actual: u64 },
     #[error("Invalid difficulty: {0}")]
     DifficultyError(#[from] DifficultyError),
@@ -282,5 +282,20 @@ mod test {
             reason: "reason".to_string(),
         };
         assert!(relayed.get_ban_reason().is_none());
+    }
+
+    #[test]
+    fn incorrect_number_of_timestamps_error_displays_expected_and_actual_counts() {
+        let err = ValidationError::IncorrectNumberOfTimestampsProvided {
+            expected: 11,
+            actual: 5,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("11"), "expected count missing from message: {msg}");
+        assert!(msg.contains('5'), "actual count missing from message: {msg}");
+        assert!(
+            !msg.contains("Validator node"),
+            "timestamp error misreported as validator node error: {msg}"
+        );
     }
 }

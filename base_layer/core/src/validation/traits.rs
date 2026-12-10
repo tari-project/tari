@@ -52,18 +52,18 @@ pub trait CandidateBlockValidator<B>: Send + Sync {
 }
 
 pub trait TransactionValidator: Send + Sync {
-    /// Fully validate a transaction. An implementation may only return [`ValidationError::UnknownInputs`] once every
-    /// other check, including internal consistency, has passed, since callers accept such a transaction if the
-    /// unknown inputs are found elsewhere (i.e. in the mempool).
+    /// Fully validate a transaction. An implementation may only return [`ValidationError::UnknownInputs`] or
+    /// [`ValidationError::SpentInputs`] once every other check, including internal consistency, has passed, since
+    /// callers accept such a transaction if the referenced outputs are found in the mempool.
     ///
-    /// Runs chain-linked validation and then internal consistency, and runs the internal checks even when the
-    /// chain-linked step returned `UnknownInputs`. Must not be used on untrusted input; the mempool uses
-    /// [`Self::validate_chain_linked`] + [`Self::validate_internal_consistency`].
+    /// Runs chain-linked validation and then internal consistency against the same chain tip snapshot, including when
+    /// the chain-linked step returned `UnknownInputs` or `SpentInputs`. Must not be used on untrusted input; the
+    /// mempool uses [`Self::validate_chain_linked`] + [`Self::validate_internal_consistency`].
     fn validate_full(&self, tx: &Transaction) -> Result<(), ValidationError>;
 
-    /// Validate a transaction against the chain state only. [`ValidationError::UnknownInputs`] means that every other
-    /// chain-linked check passed. A transaction accepted by this must also pass
-    /// [`Self::validate_internal_consistency`] before it may be stored.
+    /// Validate a transaction against the chain state only. [`ValidationError::UnknownInputs`] or
+    /// [`ValidationError::SpentInputs`] means that every other chain-linked check passed. A transaction accepted by
+    /// this must also pass [`Self::validate_internal_consistency`] before it may be stored.
     ///
     /// Required, with no default: a default that ran [`Self::validate_full`] would run the internal checks (scripts)
     /// on transactions with unknown inputs on the mempool path.

@@ -25,7 +25,11 @@ use std::cmp;
 use tari_transaction_components::tari_proof_of_work::{Difficulty, DifficultyAdjustment};
 use tari_utilities::epoch_time::EpochTime;
 
-use crate::proof_of_work::{lwma_diff::LinearWeightedMovingAverage, target_difficulty::AdjustedTarget};
+use crate::proof_of_work::{
+    lwma_diff::LinearWeightedMovingAverage,
+    pow_backoff::MAX_POW_BACKOFF_MODIFIER,
+    target_difficulty::AdjustedTarget,
+};
 /// A window of target difficulties
 #[derive(Debug, Clone)]
 pub struct TargetDifficultyWindow {
@@ -60,10 +64,11 @@ impl TargetDifficultyWindow {
         self.lwma.add_front(time, target, adjusted_target);
     }
 
-    /// Sets the PoW backoff modifier that the next block of this window's algorithm would pay.
+    /// Sets the PoW backoff modifier that the next block of this window's algorithm would pay, clamped to the valid
+    /// backoff range `1..=MAX_POW_BACKOFF_MODIFIER`.
     #[inline]
     pub fn set_next_modifier(&mut self, modifier: u64) {
-        self.next_modifier = modifier;
+        self.next_modifier = modifier.clamp(1, MAX_POW_BACKOFF_MODIFIER);
     }
 
     /// The PoW backoff modifier that the next block of this window's algorithm would pay.
@@ -134,7 +139,8 @@ fn clamp(difficulty: Difficulty, min: Difficulty, max: Difficulty) -> Difficulty
 /// Applies a PoW backoff modifier to an already clamped target difficulty and clamps the result. See
 /// [`TargetDifficultyWindow::calculate_pair`] for why the modifier is applied to the clamped target.
 pub fn adjust(base: Difficulty, modifier: u64, min: Difficulty, max: Difficulty) -> Difficulty {
-    let adjusted = Difficulty::from_u64(base.as_u64().saturating_mul(modifier)).unwrap_or_else(|_| Difficulty::max());
+    let modifier = modifier.clamp(1, MAX_POW_BACKOFF_MODIFIER);
+    let adjusted = Difficulty::from_u64(base.as_u64().saturating_mul(modifier)).unwrap_or(Difficulty::max());
     clamp(adjusted, min, max)
 }
 
@@ -230,5 +236,33 @@ mod test {
         let fixed = Difficulty::from_u64(1).unwrap();
         assert_eq!(target_difficulties.calculate_adjusted(fixed, fixed), fixed);
         assert_eq!(target_difficulties.calculate(fixed, fixed), fixed);
+    }
+
+    #[test]
+    fn zero_or_oversized_modifier_is_clamped_to_valid_backoff_bounds() {
+        let min = Difficulty::from_u64(1).unwrap();
+        let max = Difficulty::from_u64(10_000).unwrap();
+        let base = Difficulty::from_u64(100).unwrap();
+
+        // A modifier of 0 must act as no penalty (1x), not underflow Difficulty::from_u64(0) into Difficulty::max().
+        assert_eq!(adjust(base, 0, min, max), base);
+        assert_eq!(adjust(base, 1_024, min, max), Difficulty::from_u64(3_200).unwrap());
+
+        let mut window = TargetDifficultyWindow::new(5, 60).unwrap();
+        let mut time = EpochTime::from(60);
+        for _ in 0..5 {
+            window.add_back(time, base, base);
+            time = time.checked_add(EpochTime::from(60)).unwrap();
+        }
+        window.set_next_modifier(0);
+        assert_eq!(window.next_modifier(), 1);
+        assert_eq!(window.calculate_adjusted(min, max), base);
+
+        window.set_next_modifier(1_024);
+        assert_eq!(window.next_modifier(), 32);
+        assert_eq!(
+            window.calculate_adjusted(min, max),
+            Difficulty::from_u64(3_200).unwrap()
+        );
     }
 }

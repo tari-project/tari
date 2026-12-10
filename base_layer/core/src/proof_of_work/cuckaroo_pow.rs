@@ -43,15 +43,28 @@ use std::{
 use blake2::{Blake2b, Digest};
 use digest::{FixedOutput, consts::U32};
 use tari_node_components::blocks::BlockHeader;
-use tari_transaction_components::tari_proof_of_work::{Difficulty, DifficultyError, PowError};
+use tari_transaction_components::tari_proof_of_work::{Difficulty, DifficultyError, PowAlgorithm, PowError};
 use thiserror::Error;
 
 use crate::proof_of_work::siphash::siphash_block;
+
+/// Maximum edge bit-width supported by Cuckaroo: `generate_edges` derives two endpoints `(u, v)` from a single 64-bit
+/// SipHash word (`u = edge & mask`, `v = (edge >> 32) & mask`), so each partition is at most 32 bits wide.
+const MAX_CUCKAROO_EDGE_BITS: u8 = 32;
+
+fn check_edge_bits(edge_bits: u8) -> Result<(), CuckarooVerificationError> {
+    if edge_bits == 0 || edge_bits > MAX_CUCKAROO_EDGE_BITS {
+        return Err(CuckarooVerificationError::UnsupportedEdgeBits);
+    }
+    Ok(())
+}
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CuckarooVerificationError {
     #[error("Unsupported cycle length")]
     UnsupportedCycleLength,
+    #[error("Unsupported edge bits")]
+    UnsupportedEdgeBits,
     #[error("PoW data contains non-zero padding")]
     PowDataContainsNonZeroPadding,
     #[error("PoW data is too short")]
@@ -133,19 +146,18 @@ pub fn cuckaroo_result(
     edge_bits: u8,
     bipartite: bool,
 ) -> Result<Vec<u8>, CuckarooVerificationError> {
-    let pow = header.pow.to_bytes();
-    let required_cycle_length = NonZeroUsize::try_from(required_cycle_length as usize)
-        .map_err(|_| CuckarooVerificationError::UnsupportedCycleLength)?;
-    let packed_size = required_cycle_length.get().saturating_mul(edge_bits as usize);
-    let packed_bytes = packed_size.div_ceil(8);
-    if pow.is_empty() || pow.len() < packed_bytes.saturating_add(1) {
-        return Err(CuckarooVerificationError::PowDataTooShort);
-    }
-    // First byte must be 3 for Cuckaroo
-    if *pow.first().expect("Already checked") != 3 {
+    if header.pow.pow_algo != PowAlgorithm::Cuckaroo {
         return Err(CuckarooVerificationError::BlockHeaderInvalidPowAlgorithm);
     }
-    let pow_data = pow.get(1..).expect("Already checked");
+    let required_cycle_length = NonZeroUsize::try_from(required_cycle_length as usize)
+        .map_err(|_| CuckarooVerificationError::UnsupportedCycleLength)?;
+    check_edge_bits(edge_bits)?;
+    let packed_size = required_cycle_length.get().saturating_mul(edge_bits as usize);
+    let packed_bytes = packed_size.div_ceil(8);
+    let pow_data: &[u8] = &header.pow.pow_data;
+    if pow_data.len() < packed_bytes {
+        return Err(CuckarooVerificationError::PowDataTooShort);
+    }
     cuckaroo_result_inner(
         header.mining_hash().as_slice(),
         header.nonce,
@@ -166,6 +178,7 @@ fn cuckaroo_result_inner(
 ) -> Result<Vec<u8>, CuckarooVerificationError> {
     let cycle_length =
         u8::try_from(required_cycle_length.get()).map_err(|_| CuckarooVerificationError::UnsupportedCycleLength)?;
+    check_edge_bits(edge_bits)?;
     check_cuckaroo_pow_data(packed_edge_data, cycle_length, edge_bits)
         .map_err(CuckarooVerificationError::NonCanonicalPowData)?;
 
@@ -243,6 +256,7 @@ fn pack_nonces(uncompressed: &[u64], bit_width: u8) -> Vec<u8> {
 }
 
 fn unpack_nonces(pow: &[u8], edge_bits: u8, expected_length: usize) -> Result<Vec<u64>, CuckarooVerificationError> {
+    check_edge_bits(edge_bits)?;
     let mut nonces = Vec::with_capacity(expected_length);
     let node_mask = (1u64 << edge_bits).saturating_sub(1);
     let mut mini_buffer = 0u64;
@@ -259,7 +273,10 @@ fn unpack_nonces(pow: &[u8], edge_bits: u8, expected_length: usize) -> Result<Ve
         }
     }
 
-    for n in nonces.get(expected_length..).expect("Already checked") {
+    let extra_nonces = nonces
+        .get(expected_length..)
+        .ok_or(CuckarooVerificationError::PowDataTooShort)?;
+    for n in extra_nonces {
         if *n != 0 {
             return Err(CuckarooVerificationError::PowDataContainsNonZeroPadding);
         }
@@ -291,6 +308,7 @@ fn generate_edges(
     cycle_length: NonZeroUsize,
     nonces: &[u64],
 ) -> Result<Vec<(u64, u64)>, CuckarooVerificationError> {
+    check_edge_bits(edge_bits)?;
     let node_mask = (1u64 << edge_bits).saturating_sub(1);
     let mut uvs = Vec::with_capacity(cycle_length.get());
     for i in 0..cycle_length.get() {
@@ -1714,5 +1732,45 @@ mod test {
             idx.push(0);
         }
         None
+    }
+
+    #[test]
+    fn non_cuckaroo_header_reports_invalid_pow_algorithm_before_length_check() {
+        let mut header = BlockHeader::new(0);
+        header.pow = ProofOfWork::new(PowAlgorithm::Sha3x);
+        assert_eq!(
+            cuckaroo_result(&header, 42, 29, true),
+            Err(CuckarooVerificationError::BlockHeaderInvalidPowAlgorithm)
+        );
+    }
+
+    #[test]
+    fn out_of_range_edge_bits_and_truncated_unpack_are_rejected_without_panic() {
+        for bad_bits in [0u8, 33, 59, 64] {
+            let total_bytes = cuckaroo_pow_data_size(4, bad_bits);
+            let mut header = BlockHeader::new(0);
+            header.pow = ProofOfWork {
+                pow_algo: PowAlgorithm::Cuckaroo,
+                pow_data: vec![0u8; total_bytes].try_into().unwrap(),
+            };
+            assert_eq!(
+                cuckaroo_result(&header, 4, bad_bits, true),
+                Err(CuckarooVerificationError::UnsupportedEdgeBits),
+                "bad edge_bits {bad_bits}"
+            );
+            assert_eq!(
+                generate_edges(&KEYS, bad_bits, NonZeroUsize::new(1).unwrap(), &[0]),
+                Err(CuckarooVerificationError::UnsupportedEdgeBits),
+                "generate_edges bad edge_bits {bad_bits}"
+            );
+        }
+        assert_eq!(
+            unpack_nonces(&[0xab], 0, 1),
+            Err(CuckarooVerificationError::UnsupportedEdgeBits)
+        );
+        assert_eq!(
+            unpack_nonces(&[], 29, 42),
+            Err(CuckarooVerificationError::PowDataTooShort)
+        );
     }
 }
