@@ -860,6 +860,64 @@ async fn test_utxo_selection_with_chain_metadata() {
     assert_eq!(utxos.len(), 6);
 }
 
+/// A sweep spends exactly the outputs it is given, but only those the chain would accept as inputs, and only when the
+/// fee leaves a non-dust remainder - all refused before anything is encumbered.
+#[tokio::test]
+async fn prepare_sweep_to_recipient_checks_maturity_and_fee() {
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let backend = OutputManagerSqliteDatabase::new(connection);
+    backend
+        .save_last_scanned_height(ScannedBlock {
+            header_hash: HashOutput::zero(),
+            height: 6,
+            timestamp: Utc::now().naive_utc(),
+        })
+        .unwrap();
+    let (mut oms, _shutdown, _, _, _, key_manager) = setup_oms_with_bn_state(backend.clone()).await;
+
+    let value = MicroMinotari::from(10_000);
+    let mut commitments = Vec::new();
+    for maturity in [6, 7] {
+        let uo = make_input_with_features(
+            &mut rand::rng(),
+            value,
+            OutputFeatures {
+                maturity,
+                ..Default::default()
+            },
+            key_manager.key_manager(),
+        );
+        oms.add_output(uo.clone(), None).await.unwrap();
+        backend.mark_outputs_as_unspent(vec![(uo.output_hash(), true)]).unwrap();
+        commitments.push(uo.commitment().clone());
+    }
+    let (mature, immature) = (vec![commitments[0].clone()], vec![commitments[1].clone()]);
+
+    let err = oms
+        .prepare_sweep_to_recipient(TxId::new_random(), immature, MicroMinotari::from(100))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, OutputManagerError::InvalidArgument(_)), "got {err:?}");
+
+    // A fee that leaves only dust is refused
+    let err = oms
+        .prepare_sweep_to_recipient(TxId::new_random(), mature.clone(), value - MicroMinotari::from(99))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, OutputManagerError::FeeExceedsAvailable { .. }),
+        "got {err:?}"
+    );
+    assert_eq!(oms.get_unspent_outputs().await.unwrap().len(), 2);
+
+    let builder = oms
+        .prepare_sweep_to_recipient(TxId::new_random(), mature, MicroMinotari::from(5_000))
+        .await
+        .unwrap();
+    assert_eq!(builder.inputs().len(), 1);
+    assert_eq!(oms.get_unspent_outputs().await.unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn test_utxo_selection_with_tx_priority() {
     let (connection, _tempdir) = get_temp_sqlite_database_connection();

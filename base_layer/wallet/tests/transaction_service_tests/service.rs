@@ -4248,6 +4248,153 @@ async fn replace_by_fee_moves_the_inputs_and_cancels_the_original() {
     assert!(replacement.transaction.body.get_total_fee().unwrap() >= original.fee + fee_increase);
 }
 
+/// A wallet holding `utxo_values`, with an unmined one-sided payment to Bob whose change is still to be received.
+/// Returns the parent's tx id and its change output.
+async fn pay_for_fee_parent(utxo_values: &[u64]) -> (TransactionServiceNoCommsInterface, TxId, DbWalletOutput) {
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(CryptoFactories::default(), connection, None).await;
+    for value in utxo_values {
+        let uo = make_input(
+            &mut rand::rng(),
+            MicroMinotari(*value),
+            &OutputFeatures::default(),
+            alice.key_manager_handle.key_manager(),
+        );
+        alice
+            .output_manager_service_handle
+            .add_output(uo.clone(), None)
+            .await
+            .unwrap();
+        alice
+            .oms_db
+            .mark_outputs_as_unspent(vec![(uo.output_hash(), true)])
+            .unwrap();
+    }
+    let bob_key_manager = create_new_random_key_manager().await.unwrap();
+    let bob_address = TariAddress::new_dual_address_with_default_features(
+        bob_key_manager.get_view_key().pub_key,
+        bob_key_manager.get_spend_key().pub_key,
+        Network::LocalNet,
+    )
+    .unwrap();
+    let parent_tx_id = alice
+        .transaction_service_handle
+        .send_one_sided_transaction(
+            bob_address,
+            MicroMinotari(100_000),
+            UtxoSelectionCriteria::default(),
+            OutputFeatures::default(),
+            MicroMinotari(5),
+            MemoField::new_empty(),
+        )
+        .await
+        .unwrap();
+    let parent = alice
+        .transaction_service_handle
+        .get_completed_transaction(parent_tx_id)
+        .await
+        .unwrap();
+    let commitments = parent
+        .transaction
+        .body
+        .outputs()
+        .iter()
+        .map(|o| o.commitment().clone())
+        .collect();
+    let mut change = alice
+        .output_manager_service_handle
+        .get_outputs_by_commitments(commitments)
+        .await
+        .unwrap();
+    assert_eq!(change.len(), 1);
+    let change = change.remove(0);
+    assert_eq!(change.status, OutputStatus::EncumberedToBeReceived);
+    (alice, parent_tx_id, change)
+}
+
+/// The pay-for-fee child spends exactly the parent's change, sends all of it less the requested fee to the destination
+/// and pays exactly that fee, with no change and no other wallet input.
+async fn assert_pay_for_fee_sweeps_the_change(utxo_values: &[u64]) {
+    let (mut alice, parent_tx_id, change) = pay_for_fee_parent(utxo_values).await;
+    let dest = TariAddress::new_dual_address_with_default_features(
+        CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng())),
+        CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng())),
+        Network::LocalNet,
+    )
+    .unwrap();
+    let fee = MicroMinotari(1_000);
+
+    let child_tx_id = alice
+        .transaction_service_handle
+        .user_pay_for_fee(parent_tx_id, dest.clone(), fee)
+        .await
+        .unwrap();
+
+    let child = alice
+        .transaction_service_handle
+        .get_completed_transaction(child_tx_id)
+        .await
+        .unwrap();
+    let body = &child.transaction.body;
+    let inputs = body
+        .inputs()
+        .iter()
+        .map(|i| i.commitment().unwrap().clone())
+        .collect::<Vec<_>>();
+    assert_eq!(inputs, vec![change.commitment.clone()]);
+    assert_eq!(body.outputs().len(), 1);
+    assert_eq!(body.get_total_fee().unwrap(), fee);
+    assert_eq!(child.fee, fee);
+    assert_eq!(child.amount, change.wallet_output.value().saturating_sub(fee));
+    assert_eq!(child.destination_address, dest);
+}
+
+#[tokio::test]
+async fn user_pay_for_fee_sweeps_the_parents_change_when_it_is_the_only_utxo() {
+    assert_pay_for_fee_sweeps_the_change(&[1_000_000]).await;
+}
+
+#[tokio::test]
+async fn user_pay_for_fee_spends_no_other_utxo() {
+    assert_pay_for_fee_sweeps_the_change(&[1_000_000, 2_000_000, 3_000_000]).await;
+}
+
+/// A fee the parent's change cannot pay is refused before the change is encumbered to the child.
+#[tokio::test]
+async fn user_pay_for_fee_refuses_a_fee_the_change_cannot_pay() {
+    let (mut alice, parent_tx_id, change) = pay_for_fee_parent(&[1_000_000]).await;
+    let dest = TariAddress::new_dual_address_with_default_features(
+        CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng())),
+        CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng())),
+        Network::LocalNet,
+    )
+    .unwrap();
+
+    let result = alice
+        .transaction_service_handle
+        .user_pay_for_fee(parent_tx_id, dest, change.wallet_output.value())
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(TransactionServiceError::OutputManagerError(
+                OutputManagerError::FeeExceedsAvailable { .. }
+            ))
+        ),
+        "got {result:?}"
+    );
+
+    let after = alice
+        .output_manager_service_handle
+        .get_outputs_by_commitments(vec![change.commitment.clone()])
+        .await
+        .unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].status, OutputStatus::EncumberedToBeReceived);
+    assert_eq!(after[0].received_in_tx_id, Some(parent_tx_id));
+    assert_eq!(after[0].spent_in_tx_id, None);
+}
+
 /// Regression test for a bug where `TransactionServiceRequest::SignOneSidedWithdrawMultisigTransaction` re-derived
 /// a fresh `TariKeyId::DHCommitmentMask{ private_key: view_key, public_key: sender_offset_public_key }` for every
 /// withdrawn input, instead of using the key id already attached to the `WalletOutput`

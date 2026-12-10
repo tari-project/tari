@@ -2571,18 +2571,18 @@ where
         &mut self,
         dest_address: TariAddress,
         amount: MicroMinotari,
-        selection_criteria: UtxoSelectionCriteria,
+        inputs: OneSidedInputs,
         output_features: OutputFeatures,
-        fee_per_gram: MicroMinotari,
         transaction_broadcast_join_handles: &mut FuturesUnordered<
             JoinHandle<Result<TxId, TransactionServiceProtocolError<TxId>>>,
         >,
         mut payment_id: MemoField,
-        replacing: Option<TxId>,
     ) -> Result<TxId, TransactionServiceError> {
         debug!(target: LOG_TARGET, "Sending one sided transaction to {dest_address} with amount {amount}");
         self.verify_send(&dest_address, TariAddressFeatures::create_one_sided_only())?;
-        if selection_criteria.range_limit.is_some() {
+        if let OneSidedInputs::Select { selection_criteria, .. } = &inputs &&
+            selection_criteria.range_limit.is_some()
+        {
             return Err(TransactionServiceError::RangeLimitError {
                 reason: "Range limit coin-join cannot be set for send_one_sided_or_stealth".to_string(),
             });
@@ -2610,46 +2610,71 @@ where
                 },
             )
             .map_err(TransactionServiceError::InvalidPaymentId)?;
-        let mut tx_builder = match replacing {
-            // A replacement spends exactly the original's inputs, which stay locked to the original until the swap
-            Some(original) => {
-                let UtxoSelectionFilter::MustInclude { commitments } = &selection_criteria.filter else {
-                    return Err(TransactionServiceError::InvalidTransactionInputs);
+        let replacing = match &inputs {
+            OneSidedInputs::Select { replacing, .. } => *replacing,
+            OneSidedInputs::Sweep { .. } => None,
+        };
+        let mut tx_builder = match inputs {
+            OneSidedInputs::Select {
+                selection_criteria,
+                fee_per_gram,
+                replacing,
+            } => {
+                let tx_builder = match replacing {
+                    // A replacement spends exactly the original's inputs, which stay locked to the original until the
+                    // swap
+                    Some(original) => {
+                        let UtxoSelectionFilter::MustInclude { commitments } = &selection_criteria.filter else {
+                            return Err(TransactionServiceError::InvalidTransactionInputs);
+                        };
+                        self.resources
+                            .output_manager_service
+                            .prepare_replacement_transaction_to_send(
+                                temp_tx_id,
+                                original,
+                                commitments.clone(),
+                                fee_per_gram,
+                            )
+                            .await?
+                    },
+                    None => {
+                        self.resources
+                            .output_manager_service
+                            .prepare_transaction_to_send(
+                                temp_tx_id,
+                                amount,
+                                selection_criteria.clone(),
+                                output_features.clone(),
+                                fee_per_gram,
+                                script,
+                                covenant,
+                                payment_id.clone(),
+                            )
+                            .await?
+                    },
                 };
-                self.resources
-                    .output_manager_service
-                    .prepare_replacement_transaction_to_send(temp_tx_id, original, commitments.clone(), fee_per_gram)
-                    .await?
+                if let UtxoSelectionFilter::MustInclude { commitments } = selection_criteria.filter {
+                    let inputs = tx_builder.inputs();
+                    for commitment in commitments {
+                        if !inputs.iter().any(|input| input.output.commitment() == &commitment) {
+                            return Err(TransactionServiceError::OutputManagerError(
+                                OutputManagerError::BuildError(format!(
+                                    "The required UTXO with commitment {} was not selected",
+                                    commitment.to_hex()
+                                )),
+                            ));
+                        }
+                    }
+                }
+                tx_builder
             },
-            None => {
+            OneSidedInputs::Sweep { commitments, fee } => {
                 self.resources
                     .output_manager_service
-                    .prepare_transaction_to_send(
-                        temp_tx_id,
-                        amount,
-                        selection_criteria.clone(),
-                        output_features.clone(),
-                        fee_per_gram,
-                        script,
-                        covenant,
-                        payment_id.clone(),
-                    )
+                    .prepare_sweep_to_recipient(temp_tx_id, commitments, fee)
                     .await?
             },
         };
-        if let UtxoSelectionFilter::MustInclude { commitments } = selection_criteria.filter {
-            let inputs = tx_builder.inputs();
-            for commitment in commitments {
-                if !inputs.iter().any(|input| input.output.commitment() == &commitment) {
-                    return Err(TransactionServiceError::OutputManagerError(
-                        OutputManagerError::BuildError(format!(
-                            "The required UTXO with commitment {} was not selected",
-                            commitment.to_hex()
-                        )),
-                    ));
-                }
-            }
-        }
         let fee_estimate = tx_builder.get_fee_estimate_without_change()?;
         payment_id.set_fee(fee_estimate);
 
@@ -3162,12 +3187,14 @@ where
         self.send_one_sided_or_stealth(
             destination,
             amount,
-            selection_criteria,
+            OneSidedInputs::Select {
+                selection_criteria,
+                fee_per_gram,
+                replacing: None,
+            },
             output_features,
-            fee_per_gram,
             transaction_broadcast_join_handles,
             payment_id,
-            None,
         )
         .await
     }
@@ -3904,12 +3931,14 @@ where
         self.send_one_sided_or_stealth(
             destination,
             amount,
-            selection_criteria,
+            OneSidedInputs::Select {
+                selection_criteria,
+                fee_per_gram,
+                replacing: None,
+            },
             output_features,
-            fee_per_gram,
             transaction_broadcast_join_handles,
             payment_id,
-            None,
         )
         .await
     }
@@ -4665,12 +4694,14 @@ where
             .send_one_sided_or_stealth(
                 destination,
                 original_amount,
-                UtxoSelectionCriteria::must_include(original_inputs),
+                OneSidedInputs::Select {
+                    selection_criteria: UtxoSelectionCriteria::must_include(original_inputs),
+                    fee_per_gram,
+                    replacing: Some(tx_id),
+                },
                 OutputFeatures::default(),
-                fee_per_gram,
                 transaction_broadcast_join_handles,
                 payment_id,
-                Some(tx_id),
             )
             .await?;
 
@@ -4697,7 +4728,7 @@ where
     /// * `TransactionStorageError` - If the original transaction cannot be found
     /// * `TransactionAlreadyMined` - If the original transaction has already been mined
     /// * `KeyManagerServiceError` - If there are issues accessing cryptographic keys
-    #[allow(clippy::too_many_lines)]
+    /// * `OutputManagerError::FeeExceedsAvailable` - If the fee leaves less than dust of the outputs' value
     async fn user_pay_for_fee(
         &mut self,
         tx_id: TxId,
@@ -4748,40 +4779,24 @@ where
             total_amount
         );
 
-        let num_inputs = spendable_outputs.len();
-        let num_outputs = 2; // destination + change
-        let tip_height = self.db.get_last_scanned_height()?.unwrap_or(0);
-        let (weight_in_grams, fee_per_gram) = original_transaction.calculate_fee_per_gram_from_total_fee(
-            fee,
-            self.resources.consensus_manager.consensus_constants(tip_height),
-            num_inputs,
-            num_outputs,
-        )?;
-
-        debug!(
-            target: LOG_TARGET,
-            "user-pay-for-fee: Fee calculation - target_fee: {}, weight: {} grams, fee_per_gram: {} (calculated as {:.3} rounded)",
-            fee,
-            weight_in_grams,
-            fee_per_gram,
-            if weight_in_grams > 0 { fee.0 as f64 / weight_in_grams as f64 } else { 0.0 }
-        );
-
+        // The output manager refuses a fee the outputs cannot pay before anything is encumbered
         let new_tx_id = self
-            .send_one_sided_transaction(
+            .send_one_sided_or_stealth(
                 destination,
-                total_amount,
-                UtxoSelectionCriteria::must_include(spendable_outputs),
+                total_amount.saturating_sub(fee),
+                OneSidedInputs::Sweep {
+                    commitments: spendable_outputs,
+                    fee,
+                },
                 OutputFeatures::default(),
-                fee_per_gram,
-                original_transaction.payment_id,
                 transaction_broadcast_join_handles,
+                original_transaction.payment_id,
             )
             .await?;
 
         info!(
             target: LOG_TARGET,
-            "user-pay-for-fee: Created new transaction {new_tx_id} to spend outputs transaction with id: {tx_id}, weight: {weight_in_grams} grams"
+            "user-pay-for-fee: Created new transaction {new_tx_id} to spend outputs of transaction {tx_id} with fee {fee}"
         );
 
         Ok(new_tx_id)
@@ -5262,6 +5277,21 @@ where
 
         Ok(tx_ids)
     }
+}
+
+/// Where the inputs of a one-sided send come from.
+enum OneSidedInputs {
+    Select {
+        selection_criteria: UtxoSelectionCriteria,
+        fee_per_gram: MicroMinotari,
+        /// The unmined transaction this one replaces, spending exactly its inputs
+        replacing: Option<TxId>,
+    },
+    /// Exactly these outputs, paying exactly `fee`, with no change.
+    Sweep {
+        commitments: Vec<CompressedCommitment>,
+        fee: MicroMinotari,
+    },
 }
 
 /// This struct is a collection of the common resources that a protocol in the service requires.

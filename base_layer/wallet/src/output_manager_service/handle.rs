@@ -135,6 +135,12 @@ pub enum OutputManagerRequest {
         covenant: Covenant,
         memo: MemoField,
     },
+    /// Spend exactly `commitments`, paying exactly `fee`: no selection runs and there is no change output.
+    PrepareSweepToRecipient {
+        tx_id: TxId,
+        commitments: Vec<CompressedCommitment>,
+        fee: MicroMinotari,
+    },
     CreatePayToSelfTransaction {
         amount: MicroMinotari,
         selection_criteria: UtxoSelectionCriteria,
@@ -274,6 +280,17 @@ impl fmt::Display for OutputManagerRequest {
                 write!(f, "GetReplacementTransactionBuilder ({tx_id} replacing {replacing})")
             },
             GetTransactionBuilderRangeLimitedCoinJoin { .. } => write!(f, "GetTransactionBuilderRangeLimitedCoinJoin "),
+            PrepareSweepToRecipient {
+                tx_id,
+                commitments,
+                fee,
+            } => {
+                write!(
+                    f,
+                    "PrepareSweepToRecipient ({tx_id}, {} output(s), fee {fee})",
+                    commitments.len()
+                )
+            },
             CreatePayToSelfTransaction { .. } => write!(f, "CreatePayToSelfTransaction",),
             CancelPendingTransaction(v) => write!(f, "CancelPendingTransaction ({v})"),
             ReleaseUnrecordedTransaction(v) => write!(f, "ReleaseUnrecordedTransaction ({v})"),
@@ -770,6 +787,29 @@ where KM: LegacyTransactionKeyManagerInterface
             OutputManagerResponse::TransactionBuilderToSend(stp) => Ok(*stp),
             _ => Err(OutputManagerError::UnexpectedApiResponse(
                 "OutputManagerRequest::GetTransactionBuilder".to_string(),
+            )),
+        }
+    }
+
+    pub async fn prepare_sweep_to_recipient(
+        &mut self,
+        tx_id: TxId,
+        commitments: Vec<CompressedCommitment>,
+        fee: MicroMinotari,
+    ) -> Result<TransactionBuilder<KM>, OutputManagerError> {
+        match self
+            .handle
+            .call(OutputManagerRequest::PrepareSweepToRecipient {
+                tx_id,
+                commitments,
+                fee,
+            })
+            .await
+            .inspect_err(|e| warn!(target: LOG_TARGET, "OutputManagerRequest::PrepareSweepToRecipient({e})"))??
+        {
+            OutputManagerResponse::TransactionBuilderToSend(stp) => Ok(*stp),
+            _ => Err(OutputManagerError::UnexpectedApiResponse(
+                "OutputManagerRequest::PrepareSweepToRecipient".to_string(),
             )),
         }
     }
