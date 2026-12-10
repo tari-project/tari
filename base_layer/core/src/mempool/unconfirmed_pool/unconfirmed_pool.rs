@@ -790,9 +790,10 @@ impl UnconfirmedPool {
     /// Insert a new transaction into the UnconfirmedPool. When the pool is at capacity, the lowest priority transaction
     /// is evicted with its descendants to make space, if the new transaction's priority is not lower than it and the
     /// eviction would not remove one of the new transaction's own pool ancestors; otherwise nothing is changed and
-    /// [InsertOutcome::PoolFull] is returned. A transaction already in the pool (see
-    /// [UnconfirmedPool::has_transaction]) is not stored again. `height_validation` is the block the transaction was
-    /// validated for, if it reads the height.
+    /// [InsertOutcome::PoolFull] is returned. Priorities are unique and end with insertion order, so a new transaction
+    /// with the same fee per gram as the lowest priority one ranks below it and is refused: the earlier one is kept. A
+    /// transaction already in the pool (see [UnconfirmedPool::has_transaction]) is not stored again.
+    /// `height_validation` is the block the transaction was validated for, if it reads the height.
     pub fn insert_with_height_validation(
         &mut self,
         tx: Arc<Transaction>,
@@ -2776,9 +2777,16 @@ impl UnconfirmedPool {
     /// with other transactions to [UnconfirmedPool::prune_indexes]
     fn take_transaction(&mut self, tx_key: TransactionKey) -> Option<PrioritizedTransaction> {
         let prioritized_transaction = self.tx_by_key.remove(&tx_key)?;
-        // Priorities are unique (they end with the pool key), but only the entry of this transaction is removed
-        if self.tx_by_priority.get(&prioritized_transaction.priority) == Some(&tx_key) {
-            self.tx_by_priority.remove(&prioritized_transaction.priority);
+        // Priorities are unique (they end with the pool key), so the entry is this transaction's unless the index is
+        // out of sync; another transaction's entry is never removed
+        match self.tx_by_priority.get(&prioritized_transaction.priority) {
+            Some(owner) if *owner == tx_key => {
+                self.tx_by_priority.remove(&prioritized_transaction.priority);
+            },
+            owner => warn!(
+                target: LOG_TARGET,
+                "Priority index entry of pool transaction {tx_key} is held by {owner:?}, left in place"
+            ),
         }
         if let Some(set) = kernel_set(&prioritized_transaction.transaction) &&
             self.tx_by_kernel_set.get(&set) == Some(&tx_key)
@@ -7932,6 +7940,28 @@ mod test {
                 panic!("the clock second changed on every attempt");
             }
 
+            #[test]
+            fn a_same_fee_transaction_does_not_evict_at_capacity() {
+                let base = base();
+                let held = synthetic_tx(&base, 0, 10);
+                let incoming = synthetic_tx(&base, 1, 10);
+                let mut pool = full_pool(1, &[&held]);
+                assert_eq!(
+                    pool.tx_by_key[&key_of(&pool, &held)].fee_per_byte,
+                    PrioritizedTransaction::new(0, &TransactionWeight::latest(), incoming.clone(), None)
+                        .unwrap()
+                        .fee_per_byte
+                );
+                // Inserted in the same second or later, it ranks below the held transaction, which is kept
+                assert_eq!(insert(&mut pool, &incoming), InsertOutcome::PoolFull);
+                assert!(pool.has_transaction(&held));
+                assert!(!pool.has_transaction(&incoming));
+                assert!(pool.check_data_consistency());
+            }
+
+            /// The pool never gives two transactions the same priority (see
+            /// `a_same_fee_transaction_does_not_evict_at_capacity`); this checks the boundary of the capacity
+            /// comparison, that a priority that is not lower evicts
             #[test]
             fn an_equal_priority_transaction_evicts_at_capacity() {
                 let base = base();
