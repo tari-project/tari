@@ -1011,7 +1011,16 @@ mod tests {
         mempool: MempoolHandle,
         limits: Arc<JsonRpcLimits>,
     ) -> SocketAddr {
-        let router = crate::http::server::routes::<TempDatabase>()
+        serve_router(crate::http::server::GET_REQUEST_TIMEOUT, query_service, mempool, limits).await
+    }
+
+    async fn serve_router(
+        get_request_timeout: Duration,
+        query_service: Arc<query_service::Service<TempDatabase>>,
+        mempool: MempoolHandle,
+        limits: Arc<JsonRpcLimits>,
+    ) -> SocketAddr {
+        let router = crate::http::server::routes::<TempDatabase>(get_request_timeout)
             .layer(Extension(query_service))
             .layer(Extension(mempool))
             .layer(Extension(limits));
@@ -1021,6 +1030,26 @@ mod tests {
             async move { axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await },
         );
         address
+    }
+
+    /// The GET request timeout does not cover `/json_rpc`, which bounds its own waits
+    #[tokio::test]
+    async fn json_rpc_is_not_covered_by_the_get_request_timeout() {
+        let shutdown = Shutdown::new();
+        let (mempool, mempool_state) = create_mempool_service_mock();
+        mempool_state
+            .set_submit_transaction_response(TxStorageResponse::UnconfirmedPool)
+            .await;
+        mempool_state.set_submit_transaction_delay(Duration::from_secs(1)).await;
+        let query_service = make_query_service(&shutdown, mempool.clone());
+        let limits = Arc::new(JsonRpcLimits::default());
+        let address = serve_router(Duration::from_millis(200), query_service, mempool, limits).await;
+
+        let body = request(transaction_json(None));
+        let mut stream = post(address, body.len(), body.as_bytes()).await;
+        let response = read_response(&mut stream).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(mempool_state.get_call_count(), 1);
     }
 
     /// Sends the headers of a `/json_rpc` request with the given `Content-Length`, followed by `body`

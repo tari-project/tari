@@ -67,15 +67,29 @@ pub const GET_BLOCKS_CHANNEL_SIZE: usize = 1;
 /// The least time between two warnings of the same kind about GetBlocks clients
 const GET_BLOCKS_WARN_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Limits a kind of warning to one per [GET_BLOCKS_WARN_INTERVAL], so that a flood of requests cannot flood the log.
-/// The warnings suppressed in between are counted and reported with the next one.
-#[derive(Debug, Default)]
+/// Limits a kind of warning to one per interval ([GET_BLOCKS_WARN_INTERVAL] by default), so that a flood of requests
+/// cannot flood the log. The warnings suppressed in between are counted and reported with the next one.
+#[derive(Debug)]
 pub struct WarnLimiter {
+    interval: Duration,
     /// When the last warning was logged, and how many were suppressed since
     state: Mutex<(Option<Instant>, u64)>,
 }
 
+impl Default for WarnLimiter {
+    fn default() -> Self {
+        Self::new(GET_BLOCKS_WARN_INTERVAL)
+    }
+}
+
 impl WarnLimiter {
+    pub fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            state: Mutex::default(),
+        }
+    }
+
     /// Returns the number of warnings suppressed since the last one if a warning may be logged now, otherwise `None`
     pub fn should_warn(&self) -> Option<u64> {
         self.should_warn_at(Instant::now())
@@ -87,7 +101,7 @@ impl WarnLimiter {
             Err(poisoned) => poisoned.into_inner(),
         };
         let (last_warning, num_suppressed) = &mut *state;
-        let may_warn = last_warning.is_none_or(|last| now.saturating_duration_since(last) >= GET_BLOCKS_WARN_INTERVAL);
+        let may_warn = last_warning.is_none_or(|last| now.saturating_duration_since(last) >= self.interval);
         if may_warn {
             *last_warning = Some(now);
             let suppressed = *num_suppressed;
