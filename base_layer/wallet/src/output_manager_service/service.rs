@@ -561,6 +561,14 @@ where
                 )
                 .await
                 .map(|tx_builder| OutputManagerResponse::TransactionBuilderToSend(Box::new(tx_builder))),
+            OutputManagerRequest::PrepareSweepToRecipient {
+                tx_id,
+                commitments,
+                fee,
+                memo,
+            } => self
+                .prepare_sweep_to_recipient(tx_id, commitments, fee, memo)
+                .map(|tx_builder| OutputManagerResponse::TransactionBuilderToSend(Box::new(tx_builder))),
             OutputManagerRequest::CreatePayToSelfTransaction {
                 amount,
                 selection_criteria,
@@ -1415,6 +1423,87 @@ where
             .encumber_outputs(tx_id, input_selection.into_selected(), vec![])?;
 
         debug!(target: LOG_TARGET, "Prepared transaction (TxId: {tx_id}) to send");
+
+        Ok(builder)
+    }
+
+    /// Prepare a transaction that spends exactly `commitments` and pays exactly `fee`, leaving everything else for a
+    /// single recipient output the caller adds. No selection runs and there is no change output. The outputs may still
+    /// be `EncumberedToBeReceived`, as the change of an unmined transaction is.
+    pub fn prepare_sweep_to_recipient(
+        &mut self,
+        tx_id: TxId,
+        commitments: Vec<CompressedCommitment>,
+        fee: MicroMinotari,
+        recipient_memo: MemoField,
+    ) -> Result<TransactionBuilder<TKeyManagerInterface>, OutputManagerError> {
+        if commitments.is_empty() {
+            return Err(OutputManagerError::NoCommitmentsProvided);
+        }
+        let tip_height = self.resources.db.get_last_scanned_height()?.unwrap_or(u64::MAX);
+        let mut builder = TransactionBuilder::new(
+            self.resources.consensus_constants.clone(),
+            self.resources.key_manager.clone(),
+            self.resources.network,
+        )?;
+        builder
+            .with_fee(fee)
+            .with_prevent_fee_gt_amount(self.resources.config.prevent_fee_gt_amount);
+        let mut outputs = Vec::with_capacity(commitments.len());
+        for commitment in commitments {
+            let output = self
+                .resources
+                .db
+                .fetch_by_commitment(commitment, &self.resources.key_manager)?;
+            // What the selection queries would accept, in safe mode: nothing still time locked
+            if !is_sweepable(&output) {
+                return Err(OutputManagerError::InvalidArgument(format!(
+                    "Output {} cannot be swept",
+                    output.commitment.to_hex()
+                )));
+            }
+            let lock_height = output
+                .wallet_output
+                .features()
+                .maturity
+                .max(output.wallet_output.script_lock_height());
+            if lock_height > tip_height {
+                return Err(OutputManagerError::InvalidArgument(format!(
+                    "Output {} is locked until height {lock_height}, the tip is {tip_height}",
+                    output.commitment.to_hex()
+                )));
+            }
+            builder.with_input(output.wallet_output.clone())?;
+            outputs.push(output);
+        }
+
+        // One kernel, the swept inputs and the single recipient output, at 1 µT per gram
+        let recipient_size = recipient_output_features_and_scripts_size(
+            self.resources.consensus_constants.transaction_weight_params(),
+            &OutputFeatures::default(),
+            &push_pubkey_script(&Default::default()),
+            &Covenant::default(),
+            &recipient_memo,
+        )?;
+        let minimum = self
+            .get_fee_calc()
+            .calculate(MicroMinotari::from(1), 1, outputs.len(), 1, recipient_size);
+        if fee < minimum {
+            return Err(OutputManagerError::FeeBelowMinimum { fee, minimum });
+        }
+
+        let available = builder.get_total_input_value()?;
+        let remainder = available.saturating_sub(fee);
+        if fee >= available || remainder < MicroMinotari::from(self.resources.config.dust_ignore_value) {
+            return Err(OutputManagerError::FeeExceedsAvailable { available, fee });
+        }
+        // The builder makes this refusal too, but only after the outputs are encumbered
+        if self.resources.config.prevent_fee_gt_amount && fee > remainder {
+            return Err(TransactionBuilderError::FeeGreaterThanAmount { fee, sent: remainder }.into());
+        }
+
+        self.resources.db.encumber_outputs(tx_id, outputs, vec![])?;
+        debug!(target: LOG_TARGET, "Prepared sweep (TxId: {tx_id}) of {available} with fee {fee}");
 
         Ok(builder)
     }
@@ -3294,21 +3383,12 @@ where
         fee_per_gram: MicroMinotari,
         max_inputs_per_tx: usize,
     ) -> Result<Vec<(TxId, TransactionBuilder<TKeyManagerInterface>)>, OutputManagerError> {
-        // Only what the wallet can spend on its own: never burns, outputs with a covenant or multisig deposits
         let src_outputs = self
             .resources
             .db
             .fetch_all_unspent_outputs(&self.resources.key_manager)?
             .into_iter()
-            .filter(|o| {
-                matches!(
-                    o.wallet_output.features().output_type,
-                    OutputType::Standard | OutputType::Coinbase
-                ) && o.wallet_output.covenant().is_empty() &&
-                    o.source != OutputSource::Multisig &&
-                    // As the selection queries: a Nop script only on a user import
-                    (o.source == OutputSource::Imported || !matches!(o.wallet_output.script().as_slice(), [Opcode::Nop]))
-            })
+            .filter(is_sweepable)
             .collect::<Vec<_>>();
 
         if src_outputs.is_empty() || max_inputs_per_tx == 0 {
@@ -3965,6 +4045,17 @@ impl UtxoSelection {
     pub fn iter(&self) -> impl Iterator<Item = &DbWalletOutput> + '_ {
         self.utxos.iter()
     }
+}
+
+/// What the wallet can spend on its own: never burns, outputs with a covenant or multisig deposits.
+fn is_sweepable(o: &DbWalletOutput) -> bool {
+    matches!(
+        o.wallet_output.features().output_type,
+        OutputType::Standard | OutputType::Coinbase
+    ) && o.wallet_output.covenant().is_empty() &&
+        o.source != OutputSource::Multisig &&
+        // As the selection queries: a Nop script only on a user import
+        (o.source == OutputSource::Imported || !matches!(o.wallet_output.script().as_slice(), [Opcode::Nop]))
 }
 
 /// Choose an extra UTXO to force a transaction to produce a meaningful change output (see

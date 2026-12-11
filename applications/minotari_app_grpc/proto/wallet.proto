@@ -1842,7 +1842,8 @@ service Wallet {
   //
   // ### Input Validation:
   // - Each `tx_id` must correspond to a valid transaction whose outputs can be spent.
-  // - Each `fee` must be a non-negative uint64 specifying the fee to pay.
+  // - Each `fee` is the exact total fee of the new transaction, which has no change output: it must be at least
+  //   1 µT per gram of that transaction and leave a non-dust amount for the recipient.
   // - Each `destination` must be a valid Base58 Tari address.
   //
   // ### Response Fields:
