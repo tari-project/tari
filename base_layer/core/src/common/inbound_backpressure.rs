@@ -34,13 +34,15 @@ use std::{
 
 use log::*;
 use tari_comms::peer_manager::NodeId;
+use tokio::sync::Semaphore;
 
 /// How often, at most, a summary of dropped messages is logged
 const DROP_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 struct PendingCounts {
-    by_peer: HashMap<NodeId, usize>,
+    /// The number of messages pending from each peer, and the peer's permits (see [PendingGuard::peer_permits])
+    by_peer: HashMap<NodeId, (usize, Arc<Semaphore>)>,
     total: usize,
 }
 
@@ -53,6 +55,7 @@ pub(crate) struct PendingByPeer {
     counts: Arc<Mutex<PendingCounts>>,
     max_per_peer: usize,
     max_total: usize,
+    permits_per_peer: usize,
     kind: &'static str,
     log_target: &'static str,
     dropped_since_log: u64,
@@ -65,13 +68,22 @@ pub(crate) struct PendingByPeer {
 pub(crate) struct PendingGuard {
     counts: Arc<Mutex<PendingCounts>>,
     peer: NodeId,
+    peer_permits: Arc<Semaphore>,
+}
+
+impl PendingGuard {
+    /// Permits shared by all of this peer's pending messages, as many as [PendingByPeer::with_permits_per_peer] set.
+    /// They live as long as the peer has a message pending.
+    pub fn peer_permits(&self) -> Arc<Semaphore> {
+        self.peer_permits.clone()
+    }
 }
 
 impl Drop for PendingGuard {
     fn drop(&mut self) {
         let mut counts = lock(&self.counts);
         counts.total = counts.total.saturating_sub(1);
-        if let Some(count) = counts.by_peer.get_mut(&self.peer) {
+        if let Some((count, _)) = counts.by_peer.get_mut(&self.peer) {
             *count = count.saturating_sub(1);
             if *count == 0 {
                 counts.by_peer.remove(&self.peer);
@@ -86,11 +98,18 @@ impl PendingByPeer {
             counts: Arc::new(Mutex::new(PendingCounts::default())),
             max_per_peer,
             max_total,
+            permits_per_peer: 0,
             kind,
             log_target,
             dropped_since_log: 0,
             last_logged: None,
         }
+    }
+
+    /// Gives each peer `permits` permits shared by its pending messages (see [PendingGuard::peer_permits])
+    pub fn with_permits_per_peer(mut self, permits: usize) -> Self {
+        self.permits_per_peer = permits;
+        self
     }
 
     /// Try to accept an inbound message from `peer`. Returns a guard to be held by the task handling the message, or
@@ -99,13 +118,19 @@ impl PendingByPeer {
     pub fn try_accept(&mut self, peer: &NodeId) -> Option<PendingGuard> {
         {
             let mut counts = lock(&self.counts);
-            let peer_count = counts.by_peer.get(peer).copied().unwrap_or(0);
+            let peer_count = counts.by_peer.get(peer).map_or(0, |(count, _)| *count);
             if peer_count < self.max_per_peer && counts.total < self.max_total {
-                counts.by_peer.insert(peer.clone(), peer_count.saturating_add(1));
                 counts.total = counts.total.saturating_add(1);
+                let permits_per_peer = self.permits_per_peer;
+                let (count, peer_permits) = counts
+                    .by_peer
+                    .entry(peer.clone())
+                    .or_insert_with(|| (0, Arc::new(Semaphore::new(permits_per_peer))));
+                *count = count.saturating_add(1);
                 return Some(PendingGuard {
                     counts: self.counts.clone(),
                     peer: peer.clone(),
+                    peer_permits: peer_permits.clone(),
                 });
             }
         }
@@ -130,7 +155,7 @@ impl PendingByPeer {
     /// The number of messages pending from `peer`
     #[cfg(test)]
     pub fn pending_for(&self, peer: &NodeId) -> usize {
-        lock(&self.counts).by_peer.get(peer).copied().unwrap_or(0)
+        lock(&self.counts).by_peer.get(peer).map_or(0, |(count, _)| *count)
     }
 
     /// The number of messages pending from all peers
@@ -180,6 +205,24 @@ mod test {
         drop(guards);
         assert_eq!(pending.pending_total(), 0);
         assert!(pending.try_accept(&node_id(4)).is_some());
+    }
+
+    #[test]
+    fn a_peers_permits_are_shared_by_its_pending_messages_and_go_with_the_last() {
+        let mut pending = PendingByPeer::new(4, 10, "test", "test").with_permits_per_peer(2);
+        let peer = node_id(1);
+        let first = pending.try_accept(&peer).unwrap();
+        let second = pending.try_accept(&peer).unwrap();
+        assert!(Arc::ptr_eq(&first.peer_permits(), &second.peer_permits()));
+        let permits = first.peer_permits();
+        assert_eq!(permits.available_permits(), 2);
+        let _taken = permits.clone().try_acquire_owned().unwrap();
+
+        drop((first, second));
+        assert!(lock(&pending.counts).by_peer.is_empty());
+        let again = pending.try_accept(&peer).unwrap();
+        assert!(!Arc::ptr_eq(&again.peer_permits(), &permits));
+        assert_eq!(again.peer_permits().available_permits(), 2);
     }
 
     #[tokio::test]
