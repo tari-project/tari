@@ -419,6 +419,16 @@ impl<B: BlockchainBackend + 'static> AsyncBlockchainDb<B> {
     );
 
     make_async_fn!(
+        fetch_held_header(hash: HashOutput) -> Option<ChainHeader>,
+        "fetch_held_header"
+    );
+
+    make_async_fn!(
+        fetch_monero_seed_height(seed: Vec<u8>) -> Option<u64>,
+        "fetch_monero_seed_height"
+    );
+
+    make_async_fn!(
         bad_block_exists(block_hash: BlockHash) -> (bool, String),
         "bad_block_exists"
     );

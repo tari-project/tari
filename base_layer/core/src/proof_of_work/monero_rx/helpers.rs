@@ -69,23 +69,18 @@ pub fn monero_randomx_difficulty(
     genesis_block_hash: &FixedHash,
     consensus: &BaseNodeConsensusManager,
 ) -> Result<Difficulty, MergeMineError> {
-    monero_randomx_difficulty_at_rules_height(header, randomx_factory, genesis_block_hash, consensus, header.height)
+    let monero_pow_data = verify_header(header, genesis_block_hash, consensus)?;
+    trace!(target: LOG_TARGET, "Valid Monero data: {monero_pow_data}");
+    let vm = randomx_factory.create(monero_pow_data.randomx_key(), None, None)?;
+    monero_randomx_difficulty_with_vm(&monero_pow_data, &vm)
 }
 
-/// As [`monero_randomx_difficulty`], but selects the consensus rules from `rules_height` instead of from the
-/// header's own (possibly unverified) `height` field. See [`verify_header_at_rules_height`].
-pub fn monero_randomx_difficulty_at_rules_height(
-    header: &BlockHeader,
-    randomx_factory: &RandomXFactory,
-    genesis_block_hash: &FixedHash,
-    consensus: &BaseNodeConsensusManager,
-    rules_height: u64,
+/// The achieved difficulty of verified Monero `pow_data`, hashed with `vm`, the VM for its RandomX key
+pub fn monero_randomx_difficulty_with_vm(
+    monero_pow_data: &MoneroPowData,
+    vm: &RandomXVMInstance,
 ) -> Result<Difficulty, MergeMineError> {
-    let monero_pow_data = verify_header_at_rules_height(header, genesis_block_hash, consensus, rules_height)?;
-    trace!(target: LOG_TARGET, "Valid Monero data: {monero_pow_data}");
-    let blockhashing_blob = monero_pow_data.to_blockhashing_blob();
-    let vm = randomx_factory.create(monero_pow_data.randomx_key(), None, None)?;
-    get_random_x_difficulty(&blockhashing_blob, &vm).map(|(diff, _)| diff)
+    get_random_x_difficulty(&monero_pow_data.to_blockhashing_blob(), vm).map(|(diff, _)| diff)
 }
 
 /// Creates the 76-byte XMRig-compatible mining blob for Tari RandomXT.

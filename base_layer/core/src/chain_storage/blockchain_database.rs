@@ -2476,10 +2476,8 @@ where B: BlockchainBackend
         oldest_key_height: u64,
     ) -> Result<CandidateVmKey, ChainStorageError> {
         let db = self.db_read_access()?;
-        let parent = match db.fetch_chain_header_in_all_chains(&header.prev_hash) {
-            Ok(parent) => parent,
-            Err(ChainStorageError::ValueNotFound { .. }) => return Ok(CandidateVmKey::UnknownAncestry),
-            Err(e) => return Err(e),
+        let Some(parent) = fetch_header_if_held(&*db, &header.prev_hash)? else {
+            return Ok(CandidateVmKey::UnknownAncestry);
         };
         if header.height != parent.height().saturating_add(1) {
             return Ok(CandidateVmKey::WrongHeight {
@@ -2495,6 +2493,18 @@ where B: BlockchainBackend
             Err(ChainStorageError::ValueNotFound { .. }) => Ok(CandidateVmKey::UnknownAncestry),
             Err(e) => Err(e),
         }
+    }
+
+    /// The header with `hash`, on the main chain or in the orphan pool, if we hold it
+    pub fn fetch_held_header(&self, hash: HashOutput) -> Result<Option<ChainHeader>, ChainStorageError> {
+        let db = self.db_read_access()?;
+        fetch_header_if_held(&*db, &hash)
+    }
+
+    /// The lowest height at which a committed header used the monero `seed`, or `None` if none has
+    pub fn fetch_monero_seed_height(&self, seed: Vec<u8>) -> Result<Option<u64>, ChainStorageError> {
+        let db = self.db_read_access()?;
+        db.fetch_monero_seed_height(&seed)
     }
 
     /// Returns true if this block exists in the chain, or is orphaned.
@@ -5325,6 +5335,18 @@ fn get_vm_key_for_candidate_header<T: BlockchainBackend>(
 ) -> Result<(FixedHash, u64), ChainStorageError> {
     let parent = db.fetch_chain_header_in_all_chains(&header.prev_hash)?;
     get_vm_key_above_parent(db, header.height, parent)
+}
+
+/// The header with `hash`, on the main chain or in the orphan pool, or `None` if we do not hold it
+fn fetch_header_if_held<T: BlockchainBackend>(
+    db: &T,
+    hash: &HashOutput,
+) -> Result<Option<ChainHeader>, ChainStorageError> {
+    match db.fetch_chain_header_in_all_chains(hash) {
+        Ok(header) => Ok(Some(header)),
+        Err(ChainStorageError::ValueNotFound { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// As [`get_vm_key_for_candidate_header`], for a candidate at `height` whose parent has been fetched already

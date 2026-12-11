@@ -87,8 +87,9 @@ use crate::{
     proof_of_work::{
         AdjustedTarget,
         cuckaroo_pow::{check_cuckaroo_pow_data, cuckaroo_difficulty},
-        monero_randomx_difficulty_at_rules_height,
-        randomx_factory::RandomXFactory,
+        monero_randomx_difficulty_with_vm,
+        monero_rx::{MergeMineError, verify_header_at_rules_height},
+        randomx_factory::{RandomXFactory, RandomXVMInstance},
         sha3x_difficulty,
         tari_randomx_difficulty,
     },
@@ -1009,29 +1010,20 @@ where B: BlockchainBackend + 'static
         let tip_height = tip.height();
         let rules_height = max(tip_height, new_block.header.height);
         let constants = self.consensus_manager.consensus_constants(rules_height);
-        let gen_hash = *self.consensus_manager.get_genesis_block().hash();
         let min_difficulty = self
             .min_block_difficulty(tip, new_block.header.pow_algo(), constants)
             .await?;
         // Whether the proof of work is checked against the block's own chain
         let mut own_chain_checked = true;
+        // The RandomXM key and VM, cached (if they are not already) only once the block's PoW passes
+        let mut unpromoted_vm = None;
         let achieved = match new_block.header.pow_algo() {
             PowAlgorithm::RandomXM => {
-                // A RandomX VM build can take most of a second, so keep it off the tokio worker threads
-                let header = new_block.header.clone();
-                let randomx_factory = self.randomx_factory.clone();
-                let consensus_manager = self.consensus_manager.clone();
-                task::spawn_blocking(move || {
-                    monero_randomx_difficulty_at_rules_height(
-                        &header,
-                        &randomx_factory,
-                        &gen_hash,
-                        &consensus_manager,
-                        rules_height,
-                    )
-                })
-                .await
-                .map_err(|e| CommsInterfaceError::InternalError(format!("RandomX difficulty task failed: {e}")))??
+                let (achieved, key, vm) = self
+                    .monero_randomx_difficulty(&new_block.header, source_peer, tip_height, rules_height)
+                    .await?;
+                unpromoted_vm = Some((key, vm));
+                achieved
             },
             PowAlgorithm::Sha3x => sha3x_difficulty(&new_block.header)?,
             PowAlgorithm::RandomXT => {
@@ -1099,7 +1091,53 @@ where B: BlockchainBackend + 'static
                 }),
             ));
         }
+        if let Some((key, vm)) = unpromoted_vm {
+            self.randomx_factory.promote(&key, vm);
+        }
         Ok(())
+    }
+
+    /// The gossip gate's merge mined difficulty. A key that is neither cached nor a recent seed of our chain is built
+    /// only for a block that passes `check_unknown_monero_key`. A VM that is not cached is built outside the VM cache,
+    /// so the key and VM are returned with the difficulty for the caller to cache once the PoW passes.
+    async fn monero_randomx_difficulty(
+        &self,
+        header: &BlockHeader,
+        source_peer: &NodeId,
+        tip_height: u64,
+        rules_height: u64,
+    ) -> Result<(Difficulty, Vec<u8>, RandomXVMInstance), CommsInterfaceError> {
+        let gen_hash = *self.consensus_manager.get_genesis_block().hash();
+        let monero_pow_data = verify_header_at_rules_height(header, &gen_hash, &self.consensus_manager, rules_height)?;
+        let key = monero_pow_data.randomx_key().to_vec();
+        let max_seed_age = self
+            .consensus_manager
+            .consensus_constants(tip_height)
+            .max_randomx_seed_height();
+        let known = self.randomx_factory.has_vm(&key) ||
+            self.blockchain_db
+                .fetch_monero_seed_height(key.clone())
+                .await?
+                .is_some_and(|seen| tip_height.saturating_sub(seen) <= max_seed_age);
+        if !known {
+            check_unknown_monero_key(
+                &self.blockchain_db,
+                &self.unknown_ancestry_randomx_checks,
+                header,
+                source_peer,
+            )
+            .await?;
+        }
+        // A RandomX VM build can take most of a second, so keep it off the tokio worker threads
+        let randomx_factory = self.randomx_factory.clone();
+        task::spawn_blocking(move || {
+            let vm = randomx_factory.create_unpromoted(&key)?;
+            let achieved = monero_randomx_difficulty_with_vm(&monero_pow_data, &vm)?;
+            Ok::<_, MergeMineError>((achieved, key, vm))
+        })
+        .await
+        .map_err(|e| CommsInterfaceError::InternalError(format!("RandomX difficulty task failed: {e}")))?
+        .map_err(Into::into)
     }
 
     async fn check_exists_and_not_bad_block(&self, block: FixedHash) -> Result<bool, CommsInterfaceError> {
@@ -1918,6 +1956,39 @@ async fn fetch_tari_rx_vm_key<B: BlockchainBackend + 'static>(
     }
 }
 
+/// Gate for a merge mined block whose RandomX key is not a recent seed of our chain: building a VM for an arbitrary key
+/// is expensive, so it needs its parent held, at the height that follows it, and one of `peer`'s checks
+async fn check_unknown_monero_key<B: BlockchainBackend + 'static>(
+    db: &AsyncBlockchainDb<B>,
+    checks: &Mutex<UnknownAncestryRandomXChecks>,
+    header: &BlockHeader,
+    peer: &NodeId,
+) -> Result<(), CommsInterfaceError> {
+    let drop_unhashed = |details: &str| CommsInterfaceError::UnknownRandomXKey {
+        hash: header.hash(),
+        details: format!("its RandomX key is not a recent seed of our chain and {details}"),
+    };
+    let Some(parent) = db.fetch_held_header(header.prev_hash).await? else {
+        return Err(drop_unhashed("its parent is not held"));
+    };
+    if header.height != parent.height().saturating_add(1) {
+        return Err(CommsInterfaceError::InvalidBlockHeader(
+            BlockHeaderValidationError::InvalidHeight {
+                expected: parent.height().saturating_add(1),
+                actual: header.height,
+            },
+        ));
+    }
+    let has_check = checks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .try_take(peer, Instant::now());
+    if !has_check {
+        return Err(drop_unhashed("the peer has no checks left"));
+    }
+    Ok(())
+}
+
 impl<B> Clone for InboundNodeCommsHandlers<B> {
     fn clone(&self) -> Self {
         Self {
@@ -2235,6 +2306,466 @@ mod test {
             .check_min_block_difficulty(&unknown, &other_peer)
             .await
             .unwrap();
+    }
+
+    /// The gate on merge mined blocks whose RandomX key is not a recent seed of our chain
+    mod randomxm_gate {
+        use borsh::BorshSerialize;
+        use monero::{blockdata::block::Block as MoneroBlock, consensus::Encodable};
+        use tari_common::configuration::Network;
+        use tari_comms::test_utils::mocks::create_connectivity_mock;
+        use tari_service_framework::reply_channel;
+        use tari_transaction_components::{
+            BanPeriod,
+            aggregated_body::AggregateBody,
+            consensus::{ConsensusConstantsBuilder, consensus_constants::PowAlgorithmConstants},
+            tari_proof_of_work::PowData,
+        };
+        use tari_utilities::{ByteArray, epoch_time::EpochTime};
+        use tiny_keccak::{Hasher, Keccak};
+        use tokio::sync::{broadcast, mpsc};
+
+        use super::*;
+        use crate::{
+            base_node::comms_interface::OutboundNodeCommsInterface,
+            chain_storage::DbTransaction,
+            mempool::MempoolConfig,
+            proof_of_work::{
+                monero_randomx_difficulty,
+                monero_rx::{self, CoinbasePrefix, CoinbasePrefixMode, FixedByteArray, MoneroPowData},
+            },
+            test_helpers::{blockchain::create_custom_blockchain, create_chain_header},
+            validation::mocks::MockValidator,
+        };
+
+        type TestHandlers = InboundNodeCommsHandlers<crate::test_helpers::blockchain::TempDatabase>;
+
+        const TIP: u64 = 10;
+        /// A seed first seen this many blocks below our tip is still recent
+        const MAX_SEED_AGE: u64 = 3;
+
+        struct Setup {
+            handlers: TestHandlers,
+            rules: BaseNodeConsensusManager,
+            tip: BlockHeader,
+            factory: RandomXFactory,
+            builds: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        /// Handlers on a chain of headers up to `TIP`, with both RandomX algorithms at `min_difficulty`, a factory
+        /// caching `max_vms` VMs, and `seeds` recorded as first seen at their heights
+        fn setup(min_difficulty: Difficulty, max_vms: usize, seeds: &[([u8; 32], u64)]) -> Setup {
+            let pow = PowAlgorithmConstants {
+                min_difficulty,
+                max_difficulty: min_difficulty,
+                target_time: 120,
+            };
+            let constants = ConsensusConstantsBuilder::new(Network::LocalNet)
+                .clear_proof_of_work()
+                .add_proof_of_work(PowAlgorithm::Sha3x, PowAlgorithmConstants {
+                    min_difficulty: Difficulty::min(),
+                    max_difficulty: Difficulty::min(),
+                    target_time: 120,
+                })
+                .add_proof_of_work(PowAlgorithm::RandomXM, pow.clone())
+                .add_proof_of_work(PowAlgorithm::RandomXT, pow)
+                .with_max_randomx_seed_height(MAX_SEED_AGE)
+                .build();
+            let rules = BaseNodeConsensusManager::builder(Network::LocalNet)
+                .add_consensus_constants(constants)
+                .build()
+                .unwrap();
+            let db = create_custom_blockchain(rules.clone());
+            let mut chain = vec![db.fetch_chain_header(0).unwrap()];
+            while chain.len() as u64 <= TIP {
+                let prev = chain.last().unwrap();
+                let mut header = BlockHeader::from_previous(prev.header());
+                header.timestamp = prev.header().timestamp.checked_add(EpochTime::from(120)).unwrap();
+                // The MMR size indexes need a unique key per header
+                header.kernel_mmr_size = header.kernel_mmr_size.saturating_add(1);
+                header.output_smt_size = header.output_smt_size.saturating_add(1);
+                chain.push(create_chain_header(header, prev.accumulated_data()));
+            }
+            db.insert_valid_headers(chain[1..].to_vec()).unwrap();
+            let mut txn = DbTransaction::new();
+            for (seed, height) in seeds {
+                txn.insert_monero_seed_height(seed.to_vec(), *height);
+            }
+            db.commit(txn).unwrap();
+            let mempool = Mempool::new(
+                MempoolConfig::default(),
+                rules.clone(),
+                Box::new(MockValidator::new(true)),
+            );
+            let (block_event_sender, _) = broadcast::channel(50);
+            let (request_sender, _) = reply_channel::unbounded();
+            let (block_sender, _) = mpsc::unbounded_channel();
+            let (connectivity, _) = create_connectivity_mock();
+            let factory = RandomXFactory::new(max_vms);
+            let builds = factory.count_builds();
+            let handlers = InboundNodeCommsHandlers::new(
+                block_event_sender,
+                db.into(),
+                mempool,
+                rules.clone(),
+                OutboundNodeCommsInterface::new(request_sender, block_sender),
+                connectivity,
+                factory.clone(),
+            );
+            Setup {
+                handlers,
+                rules,
+                tip: chain.last().unwrap().header().clone(),
+                factory,
+                builds,
+            }
+        }
+
+        fn reachable() -> Difficulty {
+            Difficulty::min()
+        }
+
+        /// No RandomX hash clears this minimum, under any key
+        fn unreachable() -> Difficulty {
+            Difficulty::from_u64(u64::MAX).unwrap()
+        }
+
+        impl Setup {
+            /// A merge mined block on our tip keyed by `seed`
+            fn on_tip(&self, seed: [u8; 32]) -> NewBlock {
+                self.monero_block(BlockHeader::from_previous(&self.tip), seed)
+            }
+
+            /// A merge mined block keyed by `seed` whose parent we do not hold
+            fn of_unknown_ancestry(&self, seed: [u8; 32]) -> NewBlock {
+                let mut header = BlockHeader::from_previous(&self.tip);
+                header.prev_hash = FixedHash::from([7u8; 32]);
+                self.monero_block(header, seed)
+            }
+
+            /// Gives `header` merge mined PoW data that passes `verify_header`, keyed by `seed`. The PoW data commits
+            /// to the header's merge mining hash, so every other field must already be final.
+            fn monero_block(&self, mut header: BlockHeader, seed: [u8; 32]) -> NewBlock {
+                let blocktemplate_blob = "0c0c8cd6a0fa057fe21d764e7abf004e975396a2160773b93712bf6118c3b4959ddd8ee0f76aad0000000002e1ea2701ffa5ea2701d5a299e2abb002028eb3066ced1b2cc82ea046f3716a48e9ae37144057d5fb48a97f941225a1957b2b0106225b7ec0a6544d8da39abe68d8bd82619b4a7c5bdae89c3783b256a8fa47820208f63aa86d2e857f070000";
+                let bytes = hex::decode(blocktemplate_blob).unwrap();
+                let mut mblock = monero_rx::deserialize::<MoneroBlock>(&bytes[..]).unwrap();
+                let hash = monero::Hash::from_slice(header.merge_mining_hash().as_slice());
+                monero_rx::insert_aux_chain_mr_and_info_into_block(&mut mblock, hash, 1, 0).unwrap();
+                let hashes = monero_rx::create_ordered_transaction_hashes_from_block(&mblock);
+                let merkle_root = monero_rx::tree_hash(&hashes).unwrap();
+                let coinbase_merkle_proof = monero_rx::create_merkle_proof(&hashes, &hashes[0]).unwrap();
+                let aux_hashes = vec![hash];
+                let aux_chain_merkle_proof = monero_rx::create_merkle_proof(&aux_hashes, &aux_hashes[0]).unwrap();
+
+                let coinbase = mblock.miner_tx.clone();
+                let extra = coinbase.prefix.extra.clone();
+                let mut encoder_prefix = Vec::new();
+                coinbase.prefix.version.consensus_encode(&mut encoder_prefix).unwrap();
+                coinbase
+                    .prefix
+                    .unlock_time
+                    .consensus_encode(&mut encoder_prefix)
+                    .unwrap();
+                coinbase.prefix.inputs.consensus_encode(&mut encoder_prefix).unwrap();
+                coinbase.prefix.outputs.consensus_encode(&mut encoder_prefix).unwrap();
+                let coinbase_prefix = match CoinbasePrefixMode::for_height(&self.rules, header.height) {
+                    CoinbasePrefixMode::Legacy => {
+                        let mut keccak = Keccak::v256();
+                        keccak.update(&encoder_prefix);
+                        CoinbasePrefix::Legacy(keccak)
+                    },
+                    CoinbasePrefixMode::Derived => CoinbasePrefix::Prefix(encoder_prefix.try_into().unwrap()),
+                };
+
+                let monero_data = MoneroPowData {
+                    header: mblock.header,
+                    randomx_key: FixedByteArray::from_canonical_bytes(&seed).unwrap(),
+                    transaction_count: u16::try_from(hashes.len()).unwrap(),
+                    merkle_root,
+                    coinbase_merkle_proof,
+                    coinbase_tx_extra: extra,
+                    coinbase_prefix,
+                    aux_chain_merkle_proof,
+                };
+                let mut serialized = Vec::new();
+                BorshSerialize::serialize(&monero_data, &mut serialized).unwrap();
+                header.pow.pow_algo = PowAlgorithm::RandomXM;
+                header.pow.pow_data = PowData::try_from(serialized).unwrap();
+                NewBlock::from(&Block::new(header, AggregateBody::empty()))
+            }
+
+            /// How many VMs the factory has started building
+            fn builds(&self) -> usize {
+                self.builds.load(std::sync::atomic::Ordering::SeqCst)
+            }
+
+            fn checks_left(&self, peer: &NodeId) -> u32 {
+                self.handlers
+                    .unknown_ancestry_randomx_checks
+                    .lock()
+                    .unwrap()
+                    .by_peer
+                    .get(peer)
+                    .map_or(UNKNOWN_ANCESTRY_RANDOMX_CHECKS, |(checks, _)| *checks)
+            }
+        }
+
+        fn assert_dropped_without_ban(err: &CommsInterfaceError) {
+            assert!(matches!(err, CommsInterfaceError::UnknownRandomXKey { .. }), "{err:?}");
+            assert!(err.get_ban_reason().is_none());
+        }
+
+        #[tokio::test]
+        async fn an_unknown_key_without_a_held_parent_is_dropped_unhashed() {
+            let setup = setup(reachable(), 2, &[]);
+            let peer = NodeId::default();
+
+            let err = setup
+                .handlers
+                .check_min_block_difficulty(&setup.of_unknown_ancestry([1; 32]), &peer)
+                .await
+                .unwrap_err();
+
+            assert_dropped_without_ban(&err);
+            assert_eq!(setup.builds(), 0);
+            assert_eq!(setup.checks_left(&peer), UNKNOWN_ANCESTRY_RANDOMX_CHECKS);
+        }
+
+        #[tokio::test]
+        async fn an_unknown_key_at_the_wrong_height_for_its_parent_is_rejected_unhashed() {
+            let setup = setup(reachable(), 2, &[]);
+            let peer = NodeId::default();
+            let mut header = BlockHeader::from_previous(&setup.tip);
+            header.height = 5;
+
+            let err = setup
+                .handlers
+                .check_min_block_difficulty(&setup.monero_block(header, [1; 32]), &peer)
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(
+                    err,
+                    CommsInterfaceError::InvalidBlockHeader(BlockHeaderValidationError::InvalidHeight {
+                        expected: 11,
+                        actual: 5
+                    })
+                ),
+                "{err:?}"
+            );
+            assert_eq!(err.get_ban_reason().unwrap().ban_duration, BanPeriod::Long);
+            assert_eq!(setup.builds(), 0);
+            assert_eq!(setup.checks_left(&peer), UNKNOWN_ANCESTRY_RANDOMX_CHECKS);
+        }
+
+        /// The PoW data parses, so its key is readable, but it no longer commits to the header
+        #[tokio::test]
+        async fn a_structurally_bad_block_spends_no_check() {
+            let setup = setup(reachable(), 2, &[]);
+            let peer = NodeId::default();
+            let mut block = setup.on_tip([1; 32]);
+            block.header.timestamp = block.header.timestamp.checked_add(EpochTime::from(1)).unwrap();
+
+            let err = setup
+                .handlers
+                .check_min_block_difficulty(&block, &peer)
+                .await
+                .unwrap_err();
+
+            assert!(matches!(err, CommsInterfaceError::MergeMineError(_)), "{err:?}");
+            assert!(err.get_ban_reason().is_some());
+            assert_eq!(setup.builds(), 0);
+            assert_eq!(setup.checks_left(&peer), UNKNOWN_ANCESTRY_RANDOMX_CHECKS);
+        }
+
+        /// With the cache full of keys in use, blocks keyed by distinct unknown keys that fail their PoW are banned
+        /// for it and leave every cached VM in place
+        #[tokio::test]
+        async fn failed_pow_under_unknown_keys_is_banned_and_evicts_nothing() {
+            let setup = setup(unreachable(), 2, &[]);
+            let cached = [[100u8; 32], [101u8; 32]];
+            for key in &cached {
+                setup.factory.create(key, None, None).unwrap();
+            }
+            let prefilled = setup.builds();
+            let peer = NodeId::default();
+
+            for i in 1..=3u8 {
+                let err = setup
+                    .handlers
+                    .check_min_block_difficulty(&setup.on_tip([i; 32]), &peer)
+                    .await
+                    .unwrap_err();
+
+                assert!(
+                    matches!(
+                        err,
+                        CommsInterfaceError::InvalidBlockHeader(BlockHeaderValidationError::ProofOfWorkError(
+                            PowError::AchievedDifficultyBelowMin { .. }
+                        ))
+                    ),
+                    "{err:?}"
+                );
+                assert_eq!(err.get_ban_reason().unwrap().ban_duration, BanPeriod::Long);
+                assert!(!setup.factory.has_vm(&[i; 32]));
+                assert!(cached.iter().all(|key| setup.factory.has_vm(key)));
+            }
+            assert_eq!(setup.factory.get_count().unwrap(), 2);
+            assert_eq!(setup.builds(), prefilled + 3);
+            assert_eq!(setup.checks_left(&peer), UNKNOWN_ANCESTRY_RANDOMX_CHECKS - 3);
+        }
+
+        /// An unknown key whose block meets the minimum is cached, so it is known from then on: later blocks under it
+        /// spend no check, and block validation finds its VM without building it again
+        #[tokio::test]
+        async fn an_unknown_key_that_meets_the_minimum_is_cached() {
+            let setup = setup(reachable(), 2, &[]);
+            let peer = NodeId::default();
+            let block = setup.on_tip([1; 32]);
+
+            setup.handlers.check_min_block_difficulty(&block, &peer).await.unwrap();
+            assert!(setup.factory.has_vm(&[1; 32]));
+            assert_eq!(setup.builds(), 1);
+            assert_eq!(setup.checks_left(&peer), UNKNOWN_ANCESTRY_RANDOMX_CHECKS - 1);
+
+            setup
+                .handlers
+                .check_min_block_difficulty(&setup.of_unknown_ancestry([1; 32]), &peer)
+                .await
+                .unwrap();
+            assert_eq!(setup.checks_left(&peer), UNKNOWN_ANCESTRY_RANDOMX_CHECKS - 1);
+
+            let gen_hash = *setup.rules.get_genesis_block().hash();
+            monero_randomx_difficulty(&block.header, &setup.factory, &gen_hash, &setup.rules).unwrap();
+            assert_eq!(setup.builds(), 1);
+        }
+
+        /// A seed our chain used recently builds without a check, even with the block's ancestry unknown, and is
+        /// cached once a block under it passes; one our chain used too long ago is treated as unknown
+        #[tokio::test]
+        async fn only_a_recently_seen_seed_is_known() {
+            let recent = [1u8; 32];
+            let old = [2u8; 32];
+            let setup = setup(reachable(), 2, &[
+                (recent, TIP - MAX_SEED_AGE),
+                (old, TIP - MAX_SEED_AGE - 1),
+            ]);
+            let peer = NodeId::default();
+
+            // The first block's VM is cached once its PoW passes
+            setup
+                .handlers
+                .check_min_block_difficulty(&setup.on_tip(recent), &peer)
+                .await
+                .unwrap();
+            assert!(setup.factory.has_vm(&recent));
+            setup
+                .handlers
+                .check_min_block_difficulty(&setup.of_unknown_ancestry(recent), &peer)
+                .await
+                .unwrap();
+            assert_eq!(setup.builds(), 1);
+            assert_eq!(setup.checks_left(&peer), UNKNOWN_ANCESTRY_RANDOMX_CHECKS);
+
+            let err = setup
+                .handlers
+                .check_min_block_difficulty(&setup.of_unknown_ancestry(old), &peer)
+                .await
+                .unwrap_err();
+            assert_dropped_without_ban(&err);
+            assert_eq!(setup.builds(), 1);
+            setup
+                .handlers
+                .check_min_block_difficulty(&setup.on_tip(old), &peer)
+                .await
+                .unwrap();
+            assert_eq!(setup.builds(), 2);
+            assert_eq!(setup.checks_left(&peer), UNKNOWN_ANCESTRY_RANDOMX_CHECKS - 1);
+        }
+
+        /// A recent seed whose VM is not cached spends no check, but is still built outside the cache: a block under
+        /// it that fails its PoW is banned for it and evicts nothing
+        #[tokio::test]
+        async fn failed_pow_under_an_uncached_recent_seed_evicts_nothing() {
+            let recent = [1u8; 32];
+            let setup = setup(unreachable(), 2, &[(recent, TIP)]);
+            let cached = [[100u8; 32], [101u8; 32]];
+            for key in &cached {
+                setup.factory.create(key, None, None).unwrap();
+            }
+            let prefilled = setup.builds();
+            let peer = NodeId::default();
+
+            let err = setup
+                .handlers
+                .check_min_block_difficulty(&setup.on_tip(recent), &peer)
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(
+                    err,
+                    CommsInterfaceError::InvalidBlockHeader(BlockHeaderValidationError::ProofOfWorkError(
+                        PowError::AchievedDifficultyBelowMin { .. }
+                    ))
+                ),
+                "{err:?}"
+            );
+            assert_eq!(err.get_ban_reason().unwrap().ban_duration, BanPeriod::Long);
+            assert!(!setup.factory.has_vm(&recent));
+            assert!(cached.iter().all(|key| setup.factory.has_vm(key)));
+            assert_eq!(setup.factory.get_count().unwrap(), 2);
+            assert_eq!(setup.builds(), prefilled + 1);
+            assert_eq!(setup.checks_left(&peer), UNKNOWN_ANCESTRY_RANDOMX_CHECKS);
+        }
+
+        /// Merge mined blocks under unknown keys and Tari RandomX blocks of unknown ancestry draw on one budget per
+        /// peer, and a peer out of checks has its next unknown-key block dropped unhashed
+        #[tokio::test]
+        async fn both_randomx_algorithms_share_the_budget() {
+            let setup = setup(reachable(), 2, &[]);
+            let peer = NodeId::from_key(&vec![1u8; 32]);
+            let other_peer = NodeId::from_key(&vec![2u8; 32]);
+            let tari_rx_block = || randomx_block_of_unknown_ancestry(TIP + 1);
+
+            setup
+                .handlers
+                .check_min_block_difficulty(&setup.on_tip([1; 32]), &peer)
+                .await
+                .unwrap();
+            for _ in 1..UNKNOWN_ANCESTRY_RANDOMX_CHECKS {
+                setup
+                    .handlers
+                    .check_min_block_difficulty(&tari_rx_block(), &peer)
+                    .await
+                    .unwrap();
+            }
+            let builds = setup.builds();
+            let err = setup
+                .handlers
+                .check_min_block_difficulty(&tari_rx_block(), &peer)
+                .await
+                .unwrap_err();
+            assert_dropped_without_ban(&err);
+            assert_eq!(setup.builds(), builds);
+
+            for _ in 0..UNKNOWN_ANCESTRY_RANDOMX_CHECKS {
+                setup
+                    .handlers
+                    .check_min_block_difficulty(&tari_rx_block(), &other_peer)
+                    .await
+                    .unwrap();
+            }
+            let builds = setup.builds();
+            let err = setup
+                .handlers
+                .check_min_block_difficulty(&setup.on_tip([2; 32]), &other_peer)
+                .await
+                .unwrap_err();
+            assert_dropped_without_ban(&err);
+            assert_eq!(setup.builds(), builds);
+        }
     }
 
     /// A Tari RandomX block on a parent we hold, whose claimed height does not follow it, would pick its RandomX key by

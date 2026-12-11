@@ -274,7 +274,12 @@ pub trait BlockchainBackend: Send + Sync + 'static {
     ) -> Result<(), ChainStorageError>;
 
     /// This gets the monero seed_height. This will return 0, if the seed is unkown
-    fn fetch_monero_seed_first_seen_height(&self, seed: &[u8]) -> Result<u64, ChainStorageError>;
+    fn fetch_monero_seed_first_seen_height(&self, seed: &[u8]) -> Result<u64, ChainStorageError> {
+        Ok(self.fetch_monero_seed_height(seed)?.unwrap_or(0))
+    }
+
+    /// The lowest height at which a committed header used the monero `seed`, or `None` if none has
+    fn fetch_monero_seed_height(&self, seed: &[u8]) -> Result<Option<u64>, ChainStorageError>;
 
     fn fetch_horizon_data(&self) -> Result<Option<HorizonData>, ChainStorageError>;
 
