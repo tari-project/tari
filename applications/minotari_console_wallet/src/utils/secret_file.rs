@@ -39,18 +39,33 @@ pub fn create_owner_only(path: &Path) -> io::Result<fs::File> {
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)
     };
+    let tighten = |file: &fs::File| {
+        let cannot_hold = |kind, detail: &str| {
+            io::Error::new(
+                kind,
+                format!("the destination filesystem cannot hold owner-only (0600) permissions: {detail}"),
+            )
+        };
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| cannot_hold(e.kind(), &e.to_string()))?;
+        // Some filesystems (e.g. FAT, CIFS with noperm) ignore chmod without reporting an error.
+        if file.metadata()?.mode() & 0o077 != 0 {
+            return Err(cannot_hold(
+                io::ErrorKind::PermissionDenied,
+                "group/other permission bits are still set",
+            ));
+        }
+        Ok(())
+    };
     match open(fs::OpenOptions::new().create_new(true)) {
         Ok(file) => {
             if file.metadata()?.mode() & 0o077 != 0 &&
-                let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600))
+                let Err(e) = tighten(&file)
             {
                 drop(file);
                 // Best effort: the original error is the one worth reporting.
                 fs::remove_file(path).ok();
-                return Err(io::Error::new(
-                    e.kind(),
-                    format!("the destination filesystem cannot hold owner-only (0600) permissions: {e}"),
-                ));
+                return Err(e);
             }
             Ok(file)
         },
@@ -71,7 +86,7 @@ pub fn create_owner_only(path: &Path) -> io::Result<fs::File> {
                 if meta.nlink() != 1 {
                     return Err(refuse("it is hard-linked"));
                 }
-                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+                tighten(&file)?;
                 file.set_len(0)?;
             }
             Ok(file)
