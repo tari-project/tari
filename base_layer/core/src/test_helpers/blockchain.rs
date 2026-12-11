@@ -24,7 +24,10 @@ use std::{
     fs,
     ops::Deref,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use jmt::{
@@ -252,6 +255,7 @@ pub struct TempDatabase {
     path: PathBuf,
     db: Option<LMDBDatabase>,
     delete_on_drop: bool,
+    outputs_in_block_reads: AtomicUsize,
 }
 
 impl TempDatabase {
@@ -263,6 +267,7 @@ impl TempDatabase {
             db: Some(create_lmdb_database(&temp_path, LMDBConfig::default(), rules).unwrap()),
             path: temp_path,
             delete_on_drop: true,
+            outputs_in_block_reads: AtomicUsize::new(0),
         }
     }
 
@@ -272,6 +277,7 @@ impl TempDatabase {
             db: Some(create_lmdb_database(&temp_path, LMDBConfig::default(), rules).unwrap()),
             path: temp_path.as_ref().to_path_buf(),
             delete_on_drop: true,
+            outputs_in_block_reads: AtomicUsize::new(0),
         }
     }
 
@@ -288,6 +294,7 @@ impl TempDatabase {
             db: Some(create_lmdb_database(&temp_path, LMDBConfig::default(), rules).unwrap()),
             path: temp_path.as_ref().to_path_buf(),
             delete_on_drop: true,
+            outputs_in_block_reads: AtomicUsize::new(0),
         }
     }
 
@@ -298,6 +305,7 @@ impl TempDatabase {
             db: Some(create_lmdb_database(&temp_path, lmdb_config, rules).unwrap()),
             path: temp_path.as_ref().to_path_buf(),
             delete_on_drop: true,
+            outputs_in_block_reads: AtomicUsize::new(0),
         }
     }
 
@@ -313,6 +321,11 @@ impl TempDatabase {
     /// Returns the filesystem path to the underlying LMDB database directory.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Number of `fetch_outputs_in_block` calls made through this backend, i.e. block bodies loaded.
+    pub fn outputs_in_block_reads(&self) -> usize {
+        self.outputs_in_block_reads.load(Ordering::Relaxed)
     }
 }
 
@@ -483,6 +496,7 @@ impl BlockchainBackend for TempDatabase {
     }
 
     fn fetch_outputs_in_block(&self, header_hash: &HashOutput) -> Result<Vec<TransactionOutput>, ChainStorageError> {
+        self.outputs_in_block_reads.fetch_add(1, Ordering::Relaxed);
         self.db.as_ref().unwrap().fetch_outputs_in_block(header_hash)
     }
 
