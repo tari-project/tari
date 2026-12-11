@@ -1381,7 +1381,13 @@ mod test {
         let peer = build_node_identity(PeerFeatures::COMMUNICATION_NODE).to_peer();
 
         service.spawn_handle_incoming_request(block_request(&db, peer.clone(), None));
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The request takes a slot until it times out waiting for a permit
+        for _ in 0..100 {
+            if service.inflight_inbound_requests.pending_for(&peer.node_id) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         assert_eq!(service.inflight_inbound_requests.pending_for(&peer.node_id), 0);
         assert_eq!(outbound_state.call_count().await, 0);
         assert!(banned_peers(&mut connectivity, &connectivity_state, 0).await.is_empty());
