@@ -1026,14 +1026,15 @@ impl UnconfirmedPool {
     }
 
     /// Removes every pool transaction with a validator node registration or exit whose `max_epoch` is before `epoch`
-    /// (the epoch the next block template is built for). Such a transaction can never be mined again, and block
-    /// templates are not validated before mining, so leaving it would cost a block. Only transactions in the validator
-    /// node index are considered, so this is cheap. Returns the removed transactions.
+    /// (the epoch the next block template is built for), together with any pool descendants that lose all producers of
+    /// an input they spend. Such a transaction can never be mined again, and block templates are not validated before
+    /// mining, so leaving it would cost a block. Only transactions in the validator node index and their descendants
+    /// are considered, so this is cheap. Returns the removed transactions.
     pub fn remove_expired_validator_node_transactions(
         &mut self,
         epoch: VnEpoch,
     ) -> Result<Vec<Arc<Transaction>>, UnconfirmedPoolError> {
-        let mut expired = self
+        let expired = self
             .txs_by_validator_node
             .values()
             .copied()
@@ -1044,9 +1045,13 @@ impl UnconfirmedPool {
                     .is_some_and(|max_epoch| max_epoch < epoch)
             })
             .collect::<Vec<_>>();
-        expired.sort_unstable();
-        expired.dedup();
-        self.remove_transactions(expired)
+        let mut to_remove = self
+            .descendant_closure(expired, usize::MAX)
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<Vec<_>>();
+        to_remove.sort_unstable();
+        self.remove_transactions(to_remove)
     }
 
     /// Every transaction that registers, exits or cancels a validator node, with its key, so that the caller can
@@ -1205,6 +1210,18 @@ impl UnconfirmedPool {
         keys: impl IntoIterator<Item = TransactionKey>,
         max_work: usize,
     ) -> Option<HashSet<TransactionKey>> {
+        self.descendant_closure_excluding_outputs(keys, &HashSet::new(), max_work)
+    }
+
+    /// As [UnconfirmedPool::descendant_closure], except that outputs in `preserved_outputs` (such as outputs mined and
+    /// left unspent by a published block) remain spendable in the chain, so pool transactions spending them are not
+    /// treated as orphaned.
+    fn descendant_closure_excluding_outputs(
+        &self,
+        keys: impl IntoIterator<Item = TransactionKey>,
+        preserved_outputs: &HashSet<HashOutput>,
+        max_work: usize,
+    ) -> Option<HashSet<TransactionKey>> {
         let mut to_visit = keys.into_iter().collect::<Vec<_>>();
         let mut closure = HashSet::new();
         // The producers of each output not in the set
@@ -1219,6 +1236,9 @@ impl UnconfirmedPool {
             }
             charge(&mut work, tx.output_hashes.len(), max_work)?;
             for hash in &tx.output_hashes {
+                if preserved_outputs.contains(hash) {
+                    continue;
+                }
                 let live = live_producers
                     .entry(*hash)
                     .or_insert_with(|| self.txs_by_output.get(hash).map_or(0, Vec::len));
@@ -2613,7 +2633,9 @@ impl UnconfirmedPool {
         self.tx_by_key.drain().map(|(_, val)| val.transaction).collect()
     }
 
-    /// Remove all published transactions from the UnconfirmedPoolStorage and discard deprecated transactions
+    /// Remove all published transactions from the UnconfirmedPoolStorage and discard deprecated transactions together
+    /// with any pool descendants whose parent outputs were not left unspent in `published_block` and have no remaining
+    /// pool producer.
     pub fn remove_published_and_discard_deprecated_transactions(
         &mut self,
         published_block: &Block,
@@ -2625,11 +2647,60 @@ impl UnconfirmedPool {
             published_block.header.hash()
         );
         let timer = Instant::now();
-        let body = &published_block.body;
+        let to_remove = self.collect_block_matched_keys(published_block);
+        let spent_in_block = published_block
+            .body
+            .inputs()
+            .iter()
+            .map(|input| input.output_hash())
+            .collect::<HashSet<_>>();
+        let mined_unspent_outputs = published_block
+            .body
+            .outputs()
+            .iter()
+            .filter(|output| !output.is_burned())
+            .map(|output| output.hash())
+            .filter(|hash| !spent_in_block.contains(hash))
+            .collect::<HashSet<_>>();
+        let closure = self
+            .descendant_closure_excluding_outputs(to_remove, &mined_unspent_outputs, usize::MAX)
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<BTreeSet<_>>();
 
-        // The keys of every phase are removed in one batch, in key order. Keys follow insertion order, so a parent
-        // comes before its child unless the parent was re-inserted later. Each phase looks up each distinct
-        // block item once, as an invalid block may repeat one.
+        let removed = self.remove_transactions(closure)?;
+        debug!(
+            target: LOG_TARGET,
+            "Removed {} transactions from unconfirmed pool for block {} in {:.2?}",
+            removed.len(),
+            published_block.header.height,
+            timer.elapsed()
+        );
+        Ok(removed)
+    }
+
+    /// Removes all pool transactions matched by `failed_block` together with their pool descendants, so the caller can
+    /// re-validate and re-insert them in topological order without stranding children of an invalid parent. Because
+    /// `failed_block` was not committed to the chain, none of its outputs are treated as newly mined UTXOs.
+    pub fn remove_failed_block_transactions(
+        &mut self,
+        failed_block: &Block,
+    ) -> Result<Vec<Arc<Transaction>>, UnconfirmedPoolError> {
+        let to_remove = self.collect_block_matched_keys(failed_block);
+        let closure = self
+            .descendant_closure(to_remove, usize::MAX)
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        self.remove_transactions(closure)
+    }
+
+    /// Collects the pool transaction keys directly matched by `block` (published kernels/outputs, spent inputs,
+    /// duplicate commitments or kernel excesses, and conflicting validator node actions), in ascending key order.
+    fn collect_block_matched_keys(&self, block: &Block) -> BTreeSet<TransactionKey> {
+        let body = &block.body;
+
+        // Each phase looks up each distinct block item once, as an invalid block may repeat one.
         let mut to_remove = body
             .kernels()
             .iter()
@@ -2680,18 +2751,9 @@ impl UnconfirmedPool {
             to_remove.len().saturating_sub(found)
         );
 
-        to_remove.extend(self.collect_commitment_and_kernel_excess_keys(published_block));
-        to_remove.extend(self.collect_validator_node_keys(published_block));
-
-        let removed = self.remove_transactions(to_remove)?;
-        debug!(
-            target: LOG_TARGET,
-            "Removed {} transactions from unconfirmed pool for block {} in {:.2?}",
-            removed.len(),
-            published_block.header.height,
-            timer.elapsed()
-        );
-        Ok(removed)
+        to_remove.extend(self.collect_commitment_and_kernel_excess_keys(block));
+        to_remove.extend(self.collect_validator_node_keys(block));
+        to_remove
     }
 
     /// The pool transactions that register or exit a validator node `published_block` registers or exits (through a
@@ -6411,6 +6473,109 @@ mod test {
         }
 
         #[test]
+        fn removing_expired_validator_node_transactions_drops_their_descendants() {
+            let key_manager = KeyManager::new_random().unwrap();
+            let base = tx!(MicroMinotari(5_000), fee: MicroMinotari(5), inputs: 1, outputs: 1, &key_manager)
+                .expect("Failed to get tx")
+                .0;
+            let vn_expired = PrivateKey::random(&mut rand::rng());
+            let expired_sig = ValidatorNodeSignature::sign_for_exit(&vn_expired, NETWORK, None, VnEpoch(0), VnEpoch(4));
+            let expired_features = OutputFeatures::for_validator_node_exit(expired_sig, None, VnEpoch(0), VnEpoch(4));
+            let expired_tx = Arc::new(
+                tx!(MicroMinotari(5_000), fee: MicroMinotari(5), inputs: 1, outputs: 1, features: expired_features, &key_manager)
+                    .expect("Failed to get tx")
+                    .0,
+            );
+            let child_input =
+                tari_transaction_components::transaction_components::TransactionInput::new_current_version(
+                    tari_transaction_components::transaction_components::SpentOutput::create_from_output(
+                        expired_tx.body.outputs()[0].clone(),
+                    ),
+                    tari_script::ExecutionStack::default(),
+                    Default::default(),
+                );
+            let child_template = synthetic_tx(&base, 1, 5);
+            let expired_child = Arc::new(Transaction::new(
+                vec![child_input],
+                child_template.body.outputs().clone(),
+                child_template.body.kernels().clone(),
+                Default::default(),
+                Default::default(),
+            ));
+            let grandchild_input =
+                tari_transaction_components::transaction_components::TransactionInput::new_current_version(
+                    tari_transaction_components::transaction_components::SpentOutput::create_from_output(
+                        expired_child.body.outputs()[0].clone(),
+                    ),
+                    tari_script::ExecutionStack::default(),
+                    Default::default(),
+                );
+            let grandchild_template = synthetic_tx(&base, 2, 5);
+            let expired_grandchild = Arc::new(Transaction::new(
+                vec![grandchild_input],
+                grandchild_template.body.outputs().clone(),
+                grandchild_template.body.kernels().clone(),
+                Default::default(),
+                Default::default(),
+            ));
+
+            let vn_active = PrivateKey::random(&mut rand::rng());
+            let active_tx = vn_exit_tx(&vn_active, 5, &key_manager);
+            let active_child_input =
+                tari_transaction_components::transaction_components::TransactionInput::new_current_version(
+                    tari_transaction_components::transaction_components::SpentOutput::create_from_output(
+                        active_tx.body.outputs()[0].clone(),
+                    ),
+                    tari_script::ExecutionStack::default(),
+                    Default::default(),
+                );
+            let active_child_template = synthetic_tx(&base, 3, 5);
+            let active_child = Arc::new(Transaction::new(
+                vec![active_child_input],
+                active_child_template.body.outputs().clone(),
+                active_child_template.body.kernels().clone(),
+                Default::default(),
+                Default::default(),
+            ));
+
+            let mut pool = pool();
+            let weight = TransactionWeight::latest();
+            pool.insert(expired_tx.clone(), None, &weight).unwrap();
+            pool.insert(
+                expired_child.clone(),
+                Some(vec![expired_tx.body.outputs()[0].hash()]),
+                &weight,
+            )
+            .unwrap();
+            pool.insert(
+                expired_grandchild.clone(),
+                Some(vec![expired_child.body.outputs()[0].hash()]),
+                &weight,
+            )
+            .unwrap();
+            pool.insert(active_tx.clone(), None, &weight).unwrap();
+            pool.insert(
+                active_child.clone(),
+                Some(vec![active_tx.body.outputs()[0].hash()]),
+                &weight,
+            )
+            .unwrap();
+
+            let removed = pool.remove_expired_validator_node_transactions(VnEpoch(5)).unwrap();
+            assert_eq!(removed, vec![
+                expired_tx.clone(),
+                expired_child.clone(),
+                expired_grandchild.clone()
+            ]);
+            assert!(!pool.has_tx_with_excess_sig(&expired_tx.body.kernels()[0].excess_sig));
+            assert!(!pool.has_tx_with_excess_sig(&expired_child.body.kernels()[0].excess_sig));
+            assert!(!pool.has_tx_with_excess_sig(&expired_grandchild.body.kernels()[0].excess_sig));
+            assert!(pool.has_tx_with_excess_sig(&active_tx.body.kernels()[0].excess_sig));
+            assert!(pool.has_tx_with_excess_sig(&active_child.body.kernels()[0].excess_sig));
+            assert!(pool.check_data_consistency());
+        }
+
+        #[test]
         fn it_never_selects_two_transactions_for_the_same_validator_node() {
             // `MempoolStorage` refuses to store the second one; inserting both straight into the pool exercises the
             // defensive check in the final selection sweep.
@@ -7181,6 +7346,108 @@ mod test {
             assert_eq!(pool.len(), 2);
             assert!(pool.has_tx_with_excess_sig(&grandchild.body.kernels()[0].excess_sig));
             assert!(pool.has_tx_with_excess_sig(&other_producer.body.kernels()[0].excess_sig));
+            assert!(pool.check_data_consistency());
+        }
+
+        #[test]
+        fn a_published_block_discards_orphaned_descendants_while_keeping_mined_and_multi_producer_spenders() {
+            let key_manager = KeyManager::new_random().unwrap();
+            let base = tx!(MicroMinotari(5_000), fee: MicroMinotari(5), inputs: 1, outputs: 1, &key_manager)
+                .unwrap()
+                .0;
+            let weight = TransactionWeight::latest();
+            let mut pool = pool();
+
+            // `mined_parent` is published; `mined_child` spends its unspent output and stays.
+            let mined_parent_template = synthetic_tx(&base, 0, 5);
+            let mined_parent = Arc::new(Transaction::new(
+                base.body.inputs().clone(),
+                mined_parent_template.body.outputs().clone(),
+                mined_parent_template.body.kernels().clone(),
+                Default::default(),
+                Default::default(),
+            ));
+            let mined_child = child_of(&base, &mined_parent, 1);
+
+            // `double_spend` shares `mined_parent`'s input; `orphaned_child` -> `orphaned_grandchild` lose their only
+            // producer, while `backed_child` spends an output that `live_producer` still produces.
+            let double_spend_template = synthetic_tx(&base, 2, 5);
+            let shared_branch = synthetic_tx(&base, 3, 5);
+            let double_spend = Arc::new(Transaction::new(
+                mined_parent.body.inputs().clone(),
+                [
+                    double_spend_template.body.outputs().clone(),
+                    shared_branch.body.outputs().clone(),
+                ]
+                .concat(),
+                double_spend_template.body.kernels().clone(),
+                Default::default(),
+                Default::default(),
+            ));
+            let live_producer = same_outputs_as(&base, &shared_branch, 4, 5);
+            let orphaned_child = child_of(&base, &double_spend_template, 5);
+            let orphaned_grandchild = child_of(&base, &orphaned_child, 6);
+            let backed_child = child_of(&base, &shared_branch, 7);
+
+            // `cut_through_out`'s output is created and immediately spent inside the block itself, so
+            // `cut_through_orphan` (and its child `cut_through_grandchild`) cannot treat it as an unspent
+            // chain output.
+            let cut_through_out = synthetic_tx(&base, 8, 5);
+            let cut_through_spend = child_of(&base, &cut_through_out, 9);
+            let cut_through_orphan = child_of(&base, &cut_through_out, 10);
+            let cut_through_grandchild = child_of(&base, &cut_through_orphan, 11);
+
+            for tx in [
+                &mined_parent,
+                &mined_child,
+                &double_spend,
+                &live_producer,
+                &orphaned_child,
+                &orphaned_grandchild,
+                &backed_child,
+                &cut_through_orphan,
+                &cut_through_grandchild,
+            ] {
+                pool.insert(tx.clone(), None, &weight).unwrap();
+            }
+
+            let block = Block::new(
+                tari_node_components::blocks::BlockHeader::new(0),
+                AggregateBody::new_unsorted(
+                    [
+                        mined_parent.body.inputs().clone(),
+                        cut_through_spend.body.inputs().clone(),
+                    ]
+                    .concat(),
+                    [
+                        mined_parent.body.outputs().clone(),
+                        cut_through_out.body.outputs().clone(),
+                        cut_through_spend.body.outputs().clone(),
+                    ]
+                    .concat(),
+                    [
+                        mined_parent.body.kernels().clone(),
+                        cut_through_spend.body.kernels().clone(),
+                    ]
+                    .concat(),
+                ),
+            );
+
+            let removed = pool
+                .remove_published_and_discard_deprecated_transactions(&block)
+                .unwrap();
+            assert_eq!(removed, vec![
+                mined_parent.clone(),
+                double_spend.clone(),
+                orphaned_child.clone(),
+                orphaned_grandchild.clone(),
+                cut_through_orphan.clone(),
+                cut_through_grandchild.clone(),
+            ]);
+            assert!(pool.has_tx_with_excess_sig(&mined_child.body.kernels()[0].excess_sig));
+            assert!(pool.has_tx_with_excess_sig(&live_producer.body.kernels()[0].excess_sig));
+            assert!(pool.has_tx_with_excess_sig(&backed_child.body.kernels()[0].excess_sig));
+            assert_eq!(pool.len(), 3);
             assert!(pool.check_data_consistency());
         }
 
