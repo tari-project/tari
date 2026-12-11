@@ -156,7 +156,7 @@ use crate::{
     cli::{CliCommands, CliRecipientInfo, ImportPayloadKeyArgs, MakeItRainTransactionType},
     init::init_wallet,
     recovery::{get_seed_from_seed_words, wallet_recovery},
-    utils::genesis_header_hash,
+    utils::{genesis_header_hash, secret_file::create_owner_only},
 };
 
 pub const LOG_TARGET: &str = "wallet::automation::commands";
@@ -2671,7 +2671,7 @@ pub async fn command_runner(
                 let view_key_file_json =
                     serde_json::to_string(&view_key_file).map_err(|e| CommandError::JsonFile(e.to_string()))?;
                 if let Some(file) = output_file {
-                    let file = File::create(file).map_err(|e| CommandError::JsonFile(e.to_string()))?;
+                    let file = create_owner_only(&file).map_err(|e| CommandError::JsonFile(e.to_string()))?;
                     let mut file = LineWriter::new(file);
                     writeln!(file, "{view_key_file_json}").map_err(|e| CommandError::JsonFile(e.to_string()))?;
                 } else {
@@ -4225,17 +4225,7 @@ fn get_all_embedded_pre_mine_outputs() -> Result<Vec<TransactionOutput>, Command
 const UTXO_CSV_HEADER: &str = r##""index","version","value","commitment","output_type","maturity","coinbase_extra","script","covenant","input_data","sender_offset_public_key","ephemeral_commitment","ephemeral_nonce","signature_u_x","signature_u_a","signature_u_y","script_lock_height","encrypted_data","minimum_value_promise","range_proof""##;
 
 fn write_utxos_to_csv_file(utxos: &[WalletOutput], file_path: PathBuf) -> Result<(), CommandError> {
-    // Owner-only on unix: the export lists every output the wallet holds.
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options
-        .open(file_path)
-        .map_err(|e| CommandError::CSVFile(e.to_string()))?;
+    let file = create_owner_only(&file_path).map_err(|e| CommandError::CSVFile(e.to_string()))?;
     let mut csv_file = LineWriter::new(file);
     writeln!(csv_file, "{UTXO_CSV_HEADER}").map_err(|e| CommandError::CSVFile(e.to_string()))?;
     for (i, utxo) in utxos.iter().enumerate() {
