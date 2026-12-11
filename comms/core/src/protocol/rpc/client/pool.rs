@@ -92,6 +92,7 @@ where T: RpcPoolClient + From<RpcClient> + NamedProtocolService + Clone
     pub async fn get_least_used_or_connect(&mut self) -> Result<RpcClientLease<T>, RpcClientPoolError> {
         {
             self.check_peer_connection()?;
+            self.prune();
             let peer_node_id = self.connection.peer_node_id().clone();
 
             let clients_capacity = self.clients.capacity();
@@ -162,7 +163,7 @@ where T: RpcPoolClient + From<RpcClient> + NamedProtocolService + Clone
     }
 
     #[allow(dead_code)]
-    pub(super) fn refresh_num_active_connections(&mut self) -> usize {
+    pub(in crate::protocol::rpc) fn refresh_num_active_connections(&mut self) -> usize {
         self.prune();
         self.clients.len()
     }
@@ -202,6 +203,9 @@ where T: RpcPoolClient + From<RpcClient> + NamedProtocolService + Clone
         let mut min_count = usize::MAX;
         let mut selected_client = None;
         for client in &self.clients {
+            if !client.is_connected() {
+                continue;
+            }
             let lease_count = client.lease_count();
             if lease_count == 0 {
                 return Some(client);
@@ -231,22 +235,25 @@ where T: RpcPoolClient + From<RpcClient> + NamedProtocolService + Clone
         Ok((self.clients.last().unwrap(), self.clients.len()))
     }
 
+    #[cfg(test)]
+    pub(in crate::protocol::rpc) fn clients_ptr_and_capacity(&self) -> (*const RpcClientLease<T>, usize) {
+        (self.clients.as_ptr(), self.clients.capacity())
+    }
+
     fn prune(&mut self) {
-        let initial_len = self.clients.len();
+        let before_len = self.clients.len();
         let cap = self.clients.capacity();
-        self.clients = self.clients.drain(..).fold(Vec::with_capacity(cap), |mut vec, c| {
-            if c.is_connected() {
-                vec.push(c);
-            }
-            vec
-        });
+        self.clients.retain(|c| c.is_connected());
         debug_assert_eq!(self.clients.capacity(), cap);
-        debug!(
-            target: LOG_TARGET,
-            "Pruned {} client(s) (total connections: {})",
-            initial_len.saturating_sub(self.clients.len()),
-            self.clients.len()
-        )
+        let removed = before_len.saturating_sub(self.clients.len());
+        if removed > 0 {
+            debug!(
+                target: LOG_TARGET,
+                "Pruned {} client(s) (total connections: {})",
+                removed,
+                self.clients.len()
+            );
+        }
     }
 }
 
@@ -268,7 +275,7 @@ impl<T> RpcClientLease<T> {
     }
 
     /// Returns the number of active leases for this client
-    pub(super) fn lease_count(&self) -> usize {
+    pub(in crate::protocol::rpc) fn lease_count(&self) -> usize {
         Arc::strong_count(&self.rc).saturating_sub(1)
     }
 }

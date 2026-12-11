@@ -43,6 +43,23 @@ const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONCURRENT_DNS_LOOKUPS: usize = 16;
 static DNS_LOOKUP_PERMITS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_DNS_LOOKUPS);
 
+#[derive(Clone, Copy)]
+enum DnsFamily {
+    Any,
+    Ipv4,
+    Ipv6,
+}
+
+impl DnsFamily {
+    fn matches(self, addr: &SocketAddr) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Ipv4 => addr.is_ipv4(),
+            Self::Ipv6 => addr.is_ipv6(),
+        }
+    }
+}
+
 /// Resolves DNS addresses using the system settings
 pub struct SystemDnsResolver;
 
@@ -54,8 +71,14 @@ impl DnsResolver for SystemDnsResolver {
         };
 
         match protos {
-            (Protocol::Dns(domain), Protocol::Tcp(port)) | (Protocol::Dns4(domain), Protocol::Tcp(port)) => {
-                dns_lookup(format!("{domain}:{port}")).boxed()
+            (Protocol::Dns(domain), Protocol::Tcp(port)) => {
+                dns_lookup((domain.into_owned(), port), DnsFamily::Any).boxed()
+            },
+            (Protocol::Dns4(domain), Protocol::Tcp(port)) => {
+                dns_lookup((domain.into_owned(), port), DnsFamily::Ipv4).boxed()
+            },
+            (Protocol::Dns6(domain), Protocol::Tcp(port)) => {
+                dns_lookup((domain.into_owned(), port), DnsFamily::Ipv6).boxed()
             },
             (Protocol::Ip4(host), Protocol::Tcp(port)) => boxed_ready(Ok((host, port).into())),
             (Protocol::Ip6(host), Protocol::Tcp(port)) => boxed_ready(Ok((host, port).into())),
@@ -67,8 +90,8 @@ impl DnsResolver for SystemDnsResolver {
 /// Performs an non-blocking DNS lookup of the given address. If [MAX_CONCURRENT_DNS_LOOKUPS] lookups are in progress,
 /// waits for one to finish. Gives up after [DNS_LOOKUP_TIMEOUT], which covers the wait and the lookup; the blocking
 /// thread cannot be cancelled and finishes in the background.
-async fn dns_lookup<T>(addr: T) -> Result<SocketAddr, DnsResolverError>
-where T: ToSocketAddrs + Display + Send + Sync + 'static {
+async fn dns_lookup<T>(addr: (T, u16), family: DnsFamily) -> Result<SocketAddr, DnsResolverError>
+where T: AsRef<str> + Display + Send + Sync + 'static {
     let lookup = async move {
         let permit = DNS_LOOKUP_PERMITS
             .acquire()
@@ -77,13 +100,16 @@ where T: ToSocketAddrs + Display + Send + Sync + 'static {
         tokio::task::spawn_blocking(move || {
             // Held until the system resolver returns, even if the caller timed out
             let _permit = permit;
-            debug!(target: LOG_TARGET, "Resolving address `{addr}` using system resolver");
-            addr.to_socket_addrs()
+            let (host, port) = addr;
+            let address_str = format!("{host}:{port}");
+            debug!(target: LOG_TARGET, "Resolving address `{address_str}` using system resolver");
+            (host.as_ref(), port)
+                .to_socket_addrs()
                 .map_err(|err| DnsResolverError::NameResolutionFailed {
                     source: err,
-                    address_str: addr.to_string(),
+                    address_str,
                 })?
-                .next()
+                .find(|sock_addr| family.matches(sock_addr))
                 .ok_or(DnsResolverError::DnsAddressNotFound)
         })
         .await?
@@ -108,7 +134,7 @@ mod test {
             .acquire_many(u32::try_from(MAX_CONCURRENT_DNS_LOOKUPS).unwrap())
             .await
             .unwrap();
-        let lookup = tokio::spawn(dns_lookup("localhost:18189"));
+        let lookup = tokio::spawn(dns_lookup(("localhost", 18189), DnsFamily::Any));
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!lookup.is_finished(), "the lookup did not wait for a slot");
 
@@ -118,5 +144,50 @@ mod test {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_trailing_protocols_and_enforces_dns_address_family() {
+        let trailing = SystemDnsResolver
+            .resolve("/ip4/127.0.0.1/tcp/18189/http".parse().unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(trailing, DnsResolverError::InvalidAddress { .. }),
+            "{trailing:?}"
+        );
+
+        let trailing_dns = SystemDnsResolver
+            .resolve("/dns4/localhost/tcp/18189/http".parse().unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(trailing_dns, DnsResolverError::InvalidAddress { .. }),
+            "{trailing_dns:?}"
+        );
+
+        // Numeric IPv4 literal under /dns6 resolves only to an IPv4 SocketAddr via getaddrinfo,
+        // so /dns6 must return DnsAddressNotFound rather than UnsupportedAddress or an IPv4 address.
+        let dns6_v4_only = SystemDnsResolver
+            .resolve("/dns6/127.0.0.1/tcp/18189".parse().unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(dns6_v4_only, DnsResolverError::DnsAddressNotFound),
+            "{dns6_v4_only:?}"
+        );
+
+        // Likewise an IPv6 literal under /dns4 must not return an IPv6 SocketAddr.
+        let dns4_v6_only = SystemDnsResolver
+            .resolve("/dns4/::1/tcp/18189".parse().unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                dns4_v6_only,
+                DnsResolverError::DnsAddressNotFound | DnsResolverError::NameResolutionFailed { .. }
+            ),
+            "{dns4_v6_only:?}"
+        );
     }
 }
