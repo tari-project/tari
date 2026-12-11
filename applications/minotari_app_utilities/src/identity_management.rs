@@ -102,16 +102,7 @@ where
     match load_node_identity(&identity_file, transport_type, persist) {
         Ok(mut id) => {
             id.set_peer_features(peer_features);
-            // Filter addresses based on transport type
-            let filtered_addresses = filter_addresses_for_transport(public_addresses, transport_type);
-            for public_address in filtered_addresses {
-                id.add_public_address(public_address.clone());
-                debug!(
-                    target: LOG_TARGET,
-                    "Added address: {}",
-                    public_address
-                );
-            }
+            apply_configured_addresses(&id, identity_file.as_ref(), public_addresses, transport_type, persist);
             Ok(Arc::new(id))
         },
         Err(IdentityError::InvalidPermissions) => Err(invalid_permissions_error(
@@ -140,10 +131,7 @@ where
             Err(ExitError::new(ExitCode::ConfigError, msg))
         },
         Err(e @ (IdentityError::Malformed { .. } | IdentityError::Io(_)))
-            if identity_file
-                .as_ref()
-                .metadata()
-                .is_ok_and(|m| m.permissions().readonly()) =>
+            if is_identity_file_read_only(identity_file.as_ref()) =>
         {
             let msg = format!(
                 "Node identity file '{}' is read-only and could not be loaded ({e}); it will not be replaced.",
@@ -172,6 +160,57 @@ where
                 prompt_corrupt,
             )
         },
+    }
+}
+
+fn apply_configured_addresses(
+    id: &NodeIdentity,
+    identity_file: &Path,
+    public_addresses: Vec<Multiaddr>,
+    transport_type: TransportType,
+    persist: bool,
+) {
+    // Filter and deduplicate addresses based on transport type
+    let mut filtered_addresses = Vec::new();
+    for addr in filter_addresses_for_transport(public_addresses, transport_type) {
+        if !filtered_addresses.contains(&addr) {
+            filtered_addresses.push(addr);
+        }
+    }
+    let persisted_addresses = id.public_addresses();
+    if transport_type != TransportType::Tcp {
+        for addr in &persisted_addresses {
+            if addr.iter().any(|p| matches!(p, Protocol::Onion3(_))) && !filtered_addresses.contains(addr) {
+                filtered_addresses.push(addr.clone());
+            }
+        }
+    }
+    let dropped: Vec<&Multiaddr> = persisted_addresses
+        .iter()
+        .filter(|addr| !filtered_addresses.contains(addr))
+        .collect();
+    if persist && transport_type != TransportType::Tcp && is_identity_file_read_only(identity_file) {
+        if !dropped.is_empty() {
+            warn!(
+                target: LOG_TARGET,
+                "Node identity file '{}' cannot be written; keeping unconfigured public addresses {dropped:?} (new \
+                 configured addresses also cannot be persisted while read-only). Make the file and its directory \
+                 writable once or add the addresses to p2p.public_addresses.",
+                identity_file.display(),
+            );
+        }
+        for addr in filtered_addresses {
+            id.add_public_address(addr);
+        }
+    } else {
+        if !dropped.is_empty() {
+            warn!(
+                target: LOG_TARGET,
+                "Dropping persisted public addresses not listed in p2p.public_addresses: {dropped:?}. Add them to \
+                 p2p.public_addresses to keep advertising them."
+            );
+        }
+        id.set_public_addresses(filtered_addresses);
     }
 }
 
@@ -306,8 +345,8 @@ fn load_node_identity<P: AsRef<Path>>(
             .verify(id.public_key(), id.features(), &id.public_addresses())
             .is_ok()
     });
-    // Only these changes are written back, so an unchanged file is never rewritten on the read path.
-    let mut changed = !signature_is_valid;
+    // Only a missing or invalid signature is written back, so an unchanged file is never rewritten on the read path.
+    let changed = !signature_is_valid;
     if !signature_is_valid {
         warn!(
             target: LOG_TARGET,
@@ -316,39 +355,6 @@ fn load_node_identity<P: AsRef<Path>>(
         );
         id.sign();
     }
-
-    let id = if transport_type == TransportType::Tcp {
-        let current_addresses = id.public_addresses();
-        let current_addresses_len = current_addresses.len();
-        debug!(
-            target: LOG_TARGET,
-            "Filtering addresses for TCP transport. Current addresses: {:?}",
-            current_addresses
-        );
-        // For TCP transport remove all onion addresses
-        let filtered_addresses: Vec<Multiaddr> = current_addresses
-            .into_iter()
-            .filter(|addr| !addr.iter().any(|p| matches!(p, Protocol::Onion3(_))))
-            .collect();
-        debug!(
-            target: LOG_TARGET,
-            "After filtering for TCP transport, {} addresses remain: {:?}",
-            filtered_addresses.len(),
-            filtered_addresses
-        );
-        changed |= filtered_addresses.len() != current_addresses_len;
-        id.set_public_addresses(filtered_addresses);
-        id
-    } else {
-        id
-    };
-
-    debug!(
-        target: LOG_TARGET,
-        "Node ID loaded with public key {} and Node id {}",
-        id.public_key().to_hex(),
-        id.node_id().to_hex()
-    );
     if persist && changed {
         // Never let a save failure reach the caller as a load error, which would back up and replace a good identity.
         save_as_json(&path, &id).map_err(|e| {
@@ -366,6 +372,37 @@ fn load_node_identity<P: AsRef<Path>>(
             }
         })?;
     }
+
+    let id = if transport_type == TransportType::Tcp {
+        let current_addresses = id.public_addresses();
+        debug!(
+            target: LOG_TARGET,
+            "Filtering addresses for TCP transport. Current addresses: {:?}",
+            current_addresses
+        );
+        // For TCP transport remove all onion addresses in memory only
+        let filtered_addresses: Vec<Multiaddr> = current_addresses
+            .into_iter()
+            .filter(|addr| !addr.iter().any(|p| matches!(p, Protocol::Onion3(_))))
+            .collect();
+        debug!(
+            target: LOG_TARGET,
+            "After filtering for TCP transport, {} addresses remain: {:?}",
+            filtered_addresses.len(),
+            filtered_addresses
+        );
+        id.set_public_addresses(filtered_addresses);
+        id
+    } else {
+        id
+    };
+
+    debug!(
+        target: LOG_TARGET,
+        "Node ID loaded with public key {} and Node id {}",
+        id.public_key().to_hex(),
+        id.node_id().to_hex()
+    );
     Ok(id)
 }
 
@@ -690,6 +727,61 @@ fn has_permissions<P: AsRef<Path>>(path: P, perms: u32) -> io::Result<bool> {
 #[cfg(target_family = "windows")]
 fn has_permissions<P: AsRef<Path>>(_: P, _: u32) -> io::Result<bool> {
     Ok(true)
+}
+
+/// Returns true when saving `path` would fail because the file or its parent directory is not writable (for example
+/// mode `0400`, a `:ro` bind mount or read-only filesystem, `chattr +i`, or a non-writable parent directory).
+fn is_identity_file_read_only(path: &Path) -> bool {
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if target.metadata().is_ok_and(|m| m.permissions().readonly()) {
+        return true;
+    }
+    match fs::OpenOptions::new().write(true).open(&target) {
+        Ok(_) => {},
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            return true;
+        },
+        Err(_) => {},
+    }
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    is_dir_read_only(parent)
+}
+
+#[cfg(target_family = "unix")]
+fn is_dir_read_only(dir: &Path) -> bool {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    if dir.metadata().is_ok_and(|m| m.permissions().readonly()) {
+        return true;
+    }
+    let Ok(c_dir) = CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe extern "C" {
+        fn access(pathname: *const std::ffi::c_char, mode: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // W_OK (2) | X_OK (1): saving writes `<name>.tmp` in `dir` and renames it over the identity file.
+    const W_OK_AND_X_OK: std::ffi::c_int = 3;
+    // SAFETY: `c_dir` is a valid NUL-terminated C string that outlives the `access` call.
+    if unsafe { access(c_dir.as_ptr(), W_OK_AND_X_OK) } != 0 {
+        return matches!(
+            io::Error::last_os_error().kind(),
+            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+        );
+    }
+    false
+}
+
+#[cfg(target_family = "windows")]
+fn is_dir_read_only(dir: &Path) -> bool {
+    dir.metadata().is_ok_and(|m| m.permissions().readonly())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1514,36 +1606,45 @@ mod test {
     }
 
     #[test]
-    fn tcp_load_persists_removal_of_onion_addresses() {
+    fn loading_identity_with_onion_addresses_under_tcp_leaves_file_unchanged() {
         let tcp: Multiaddr = "/ip4/127.0.0.1/tcp/18141".parse().unwrap();
         let onion: Multiaddr = "/onion3/pd6sf3mqkkkfrn4rk5odgcr2j5sn7m523a4tt7pzy5hrdvhafdgn7ydt:18141"
             .parse()
             .unwrap();
-        let write_signed = |path: &Path| {
-            let id = NodeIdentity::random_multiple_addresses(
-                &mut rand::rng(),
-                vec![tcp.clone(), onion.clone()],
-                PeerFeatures::COMMUNICATION_NODE,
-            );
-            save_as_json(path, &id).unwrap();
-        };
         let (_dir, path) = temp_path();
-
-        // Non-TCP transports keep the onion address, so nothing changed and nothing is written.
-        write_signed(&path);
+        let id = NodeIdentity::random_multiple_addresses(
+            &mut rand::rng(),
+            vec![tcp.clone(), onion.clone()],
+            PeerFeatures::COMMUNICATION_NODE,
+        );
+        save_as_json(&path, &id).unwrap();
+        let original = fs::read(&path).unwrap();
         let before = mtime_and_inode(&path);
-        load_node_identity(&path, TransportType::Tor, true).unwrap();
+
+        let loaded_tcp = load_node_identity(&path, TransportType::Tcp, true).unwrap();
+        assert_eq!(loaded_tcp.public_addresses(), vec![tcp.clone()]);
+        assert_eq!(fs::read(&path).unwrap(), original);
         assert_eq!(mtime_and_inode(&path), before);
 
-        load_node_identity(&path, TransportType::Tcp, true).unwrap();
-        assert_ne!(
-            mtime_and_inode(&path).1,
-            before.1,
-            "the filtered addresses must be persisted"
+        // A read-only (0400) signed identity with an onion address also loads under TCP without writing.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        let loaded_ro = load_node_identity(&path, TransportType::Tcp, true).unwrap();
+        assert_eq!(loaded_ro.public_addresses(), vec![tcp.clone()]);
+        assert_eq!(mtime_and_inode(&path), before);
+
+        // A writable (0600) unsigned identity repairs its signature without stripping onion addresses.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let unsigned = NodeIdentity::with_signature_unchecked(
+            tari_comms::types::CommsSecretKey::random(&mut rand::rng()),
+            vec![tcp.clone(), onion.clone()],
+            PeerFeatures::COMMUNICATION_NODE,
+            None,
         );
-        assert!(!tmp_path(&path).exists());
+        save_as_json(&path, &unsigned).unwrap();
+        let repaired_tcp = load_node_identity(&path, TransportType::Tcp, true).unwrap();
+        assert_eq!(repaired_tcp.public_addresses(), vec![tcp.clone()]);
         let reloaded = load_node_identity(&path, TransportType::Tor, false).unwrap();
-        assert_eq!(reloaded.public_addresses(), vec![tcp.clone()]);
+        assert_eq!(reloaded.public_addresses(), vec![tcp.clone(), onion.clone()]);
         reloaded
             .identity_signature_read()
             .as_ref()
@@ -1551,13 +1652,210 @@ mod test {
             .verify(reloaded.public_key(), reloaded.features(), &reloaded.public_addresses())
             .unwrap();
 
-        let _unused = fs::remove_file(&path);
-        write_signed(&path);
+        // An unsigned 0400 identity loaded under TCP still fails with ReadOnly.
+        save_as_json(&path, &unsigned).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
-        let before = mtime_and_inode(&path);
+        let before_unsigned = mtime_and_inode(&path);
         let err = load_node_identity(&path, TransportType::Tcp, true).unwrap_err();
         assert!(matches!(err, IdentityError::ReadOnly(_)), "got {err:?}");
+        assert_eq!(mtime_and_inode(&path), before_unsigned);
+    }
+
+    #[test]
+    fn setup_node_identity_replaces_persisted_addresses_with_configured_set() {
+        let (_dir, path) = temp_path();
+        let addr_a: Multiaddr = "/ip4/127.0.0.1/tcp/18141".parse().unwrap();
+        let addr_b: Multiaddr = "/ip4/127.0.0.1/tcp/18142".parse().unwrap();
+        let onion: Multiaddr = "/onion3/pd6sf3mqkkkfrn4rk5odgcr2j5sn7m523a4tt7pzy5hrdvhafdgn7ydt:18141"
+            .parse()
+            .unwrap();
+        let created = setup_node_identity(
+            &path,
+            vec![addr_a.clone(), onion.clone()],
+            true,
+            PeerFeatures::COMMUNICATION_NODE,
+            TransportType::Tor,
+            true,
+        )
+        .unwrap();
+
+        // Non-TCP transports preserve persisted Onion3 addresses and warn on dropped ones.
+        let (res, logs) = with_captured_logs(|| {
+            setup_node_identity(
+                &path,
+                vec![addr_b.clone()],
+                false,
+                PeerFeatures::COMMUNICATION_NODE,
+                TransportType::Socks5,
+                true,
+            )
+        });
+        let reloaded = res.unwrap();
+        assert_eq!(reloaded.node_id(), created.node_id());
+        assert_eq!(reloaded.public_addresses(), vec![addr_b.clone(), onion.clone()]);
+        let warn_logs: Vec<&String> = logs
+            .iter()
+            .filter_map(|(lvl, msg)| (*lvl == Level::Warn).then_some(msg))
+            .collect();
+        assert_eq!(warn_logs.len(), 1, "expected one warn log, got: {warn_logs:?}");
+        let warn_log = warn_logs.first().unwrap();
+        assert!(warn_log.contains(&addr_a.to_string()), "got: {warn_log}");
+        assert!(warn_log.contains("p2p.public_addresses"), "got: {warn_log}");
+        save_as_json(&path, &*reloaded).unwrap();
+        let expected_sig = reloaded.identity_signature_read().clone();
+
+        // A read-only (0400) signed identity holding [tcp, onion] with configured [tcp] (including duplicates)
+        // loads under TcpTor and TorTcp with the address list and signature unchanged.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        let before_ro = mtime_and_inode(&path);
+        for transport in [TransportType::TcpTor, TransportType::TorTcp] {
+            let loaded = setup_node_identity(
+                &path,
+                vec![addr_b.clone(), addr_b.clone()],
+                false,
+                PeerFeatures::COMMUNICATION_NODE,
+                transport,
+                true,
+            )
+            .unwrap();
+            assert_eq!(loaded.public_addresses(), vec![addr_b.clone(), onion.clone()]);
+            assert_eq!(*loaded.identity_signature_read(), expected_sig);
+            assert_eq!(mtime_and_inode(&path), before_ro);
+        }
+
+        // Under TCP, only the configured TCP addresses remain in memory.
+        let reloaded_tcp = setup_node_identity(
+            &path,
+            vec![addr_b.clone()],
+            false,
+            PeerFeatures::COMMUNICATION_NODE,
+            TransportType::Tcp,
+            true,
+        )
+        .unwrap();
+        assert_eq!(reloaded_tcp.node_id(), created.node_id());
+        assert_eq!(reloaded_tcp.public_addresses(), vec![addr_b]);
+    }
+
+    #[test]
+    fn read_only_identity_keeps_unconfigured_persisted_addresses() {
+        let (_dir, path) = temp_path();
+        let tcp: Multiaddr = "/ip4/127.0.0.1/tcp/18141".parse().unwrap();
+        let onion: Multiaddr = "/onion3/pd6sf3mqkkkfrn4rk5odgcr2j5sn7m523a4tt7pzy5hrdvhafdgn7ydt:18141"
+            .parse()
+            .unwrap();
+        let id = NodeIdentity::random_multiple_addresses(
+            &mut rand::rng(),
+            vec![tcp.clone(), onion.clone()],
+            PeerFeatures::COMMUNICATION_NODE,
+        );
+        save_as_json(&path, &id).unwrap();
+        let expected_sig = id.identity_signature_read().clone();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        let before = mtime_and_inode(&path);
+
+        // When persist is true and the file is 0400, unconfigured persisted addresses are kept with a warning.
+        let (res, logs) = with_captured_logs(|| {
+            setup_node_identity(
+                &path,
+                Vec::new(),
+                false,
+                PeerFeatures::COMMUNICATION_NODE,
+                TransportType::TcpTor,
+                true,
+            )
+        });
+        let loaded = res.unwrap();
+        assert_eq!(loaded.public_addresses(), vec![tcp.clone(), onion.clone()]);
+        assert_eq!(*loaded.identity_signature_read(), expected_sig);
+        save_as_json(&path, &*loaded).unwrap();
         assert_eq!(mtime_and_inode(&path), before);
+
+        let warn_logs: Vec<&String> = logs
+            .iter()
+            .filter_map(|(lvl, msg)| (*lvl == Level::Warn).then_some(msg))
+            .collect();
+        assert_eq!(warn_logs.len(), 1, "expected one warn log, got: {warn_logs:?}");
+        let warn_log = warn_logs.first().unwrap();
+        assert!(warn_log.contains(&tcp.to_string()), "got: {warn_log}");
+        assert!(warn_log.contains("writable"), "got: {warn_log}");
+        assert!(warn_log.contains("p2p.public_addresses"), "got: {warn_log}");
+
+        // Under TCP, bootstrap does not persist the identity, so even a 0400 file replaces addresses in memory.
+        let loaded_tcp = setup_node_identity(
+            &path,
+            Vec::new(),
+            false,
+            PeerFeatures::COMMUNICATION_NODE,
+            TransportType::Tcp,
+            true,
+        )
+        .unwrap();
+        assert!(loaded_tcp.public_addresses().is_empty());
+        assert_eq!(mtime_and_inode(&path), before);
+
+        // Making the file writable once allows the authoritative replace to drop the unconfigured address.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let writable = setup_node_identity(
+            &path,
+            Vec::new(),
+            false,
+            PeerFeatures::COMMUNICATION_NODE,
+            TransportType::TcpTor,
+            true,
+        )
+        .unwrap();
+        assert_eq!(writable.public_addresses(), vec![onion]);
+    }
+
+    #[test]
+    fn identity_in_unwritable_directory_keeps_unconfigured_persisted_addresses() {
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        if unsafe { geteuid() } == 0 {
+            return;
+        }
+        let (dir, path) = temp_path();
+        let tcp: Multiaddr = "/ip4/127.0.0.1/tcp/18141".parse().unwrap();
+        let onion: Multiaddr = "/onion3/pd6sf3mqkkkfrn4rk5odgcr2j5sn7m523a4tt7pzy5hrdvhafdgn7ydt:18141"
+            .parse()
+            .unwrap();
+        let id = NodeIdentity::random_multiple_addresses(
+            &mut rand::rng(),
+            vec![tcp.clone(), onion.clone()],
+            PeerFeatures::COMMUNICATION_NODE,
+        );
+        save_as_json(&path, &id).unwrap();
+        assert!(has_permissions(&path, REQUIRED_IDENTITY_PERMS).unwrap());
+        let expected_sig = id.identity_signature_read().clone();
+        let before = mtime_and_inode(&path);
+
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let (load_res, logs) = with_captured_logs(|| {
+            setup_node_identity(
+                &path,
+                Vec::new(),
+                false,
+                PeerFeatures::COMMUNICATION_NODE,
+                TransportType::TcpTor,
+                true,
+            )
+        });
+        let save_res = load_res.as_ref().ok().map(|loaded| save_as_json(&path, &**loaded));
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+        let loaded = load_res.unwrap();
+        save_res.unwrap().unwrap();
+        assert_eq!(loaded.public_addresses(), vec![tcp.clone(), onion]);
+        assert_eq!(*loaded.identity_signature_read(), expected_sig);
+        assert_eq!(mtime_and_inode(&path), before);
+        assert!(
+            logs.iter()
+                .any(|(lvl, msg)| *lvl == Level::Warn && msg.contains(&tcp.to_string())),
+            "expected warning naming unconfigured address, got {logs:?}"
+        );
     }
 
     #[test]
