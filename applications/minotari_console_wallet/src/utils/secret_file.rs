@@ -20,47 +20,74 @@
 // WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 // USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use std::{fs, path::Path};
+use std::{fs, io, path::Path};
 
-/// Opens `path` for writing secret material, emptied and owner-only (0600) on unix. `mode()` only applies when the
-/// file is created and is subject to the umask, so an existing file is fchmod'ed to 0600 through the open handle
-/// before it is truncated. Only the mode bits are set; extended ACLs (e.g. inherited ACLs on macOS) are not cleared.
-/// On unix, a symlink, a hard-linked or foreign-owned file, or a non-regular destination that is neither a character
-/// device (`/dev/null`, a tty) nor ours is refused and left untouched; non-regular files are never chmod'ed. On Windows
-/// the file inherits the directory's ACL.
-pub fn create_owner_only(path: &Path) -> std::io::Result<fs::File> {
-    let mut options = fs::OpenOptions::new();
-    // Unix truncates only after the ownership checks, so a refused destination is not destroyed.
-    options.write(true).create(true).truncate(cfg!(not(unix)));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+/// Opens `path` for writing secret material, emptied and owner-only (0600), never through a symlink. A file this call
+/// creates is trusted. An existing file is reused only if it is ours and single-linked: it is fchmod'ed to 0600 through
+/// the open handle (`mode()` only applies on create) and only then truncated, so a refused file is left untouched.
+/// Non-regular destinations are allowed unchanged only if they are character devices (`/dev/null`, a tty) or ours. A
+/// filesystem that cannot hold 0600 (e.g. FAT) makes this fail rather than leak. Only the mode bits are set; extended
+/// ACLs (e.g. inherited ACLs on macOS) are not cleared.
+#[cfg(unix)]
+pub fn create_owner_only(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let open = |options: &mut fs::OpenOptions| {
+        options
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+    };
+    match open(fs::OpenOptions::new().create_new(true)) {
+        Ok(file) => {
+            if file.metadata()?.mode() & 0o077 != 0 &&
+                let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600))
+            {
+                drop(file);
+                // Best effort: the original error is the one worth reporting.
+                fs::remove_file(path).ok();
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("the destination filesystem cannot hold owner-only (0600) permissions: {e}"),
+                ));
+            }
+            Ok(file)
+        },
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let file = open(&mut fs::OpenOptions::new())?;
+            let meta = file.metadata()?;
+            let refuse = |why: &str| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing to write secrets to {}: {why}", path.display()),
+                )
+            };
+            // SAFETY: geteuid takes no arguments and cannot fail.
+            if meta.uid() != unsafe { libc::geteuid() } && !meta.file_type().is_char_device() {
+                return Err(refuse("it is not owned by the current user"));
+            }
+            if meta.is_file() {
+                if meta.nlink() != 1 {
+                    return Err(refuse("it is hard-linked"));
+                }
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+                file.set_len(0)?;
+            }
+            Ok(file)
+        },
+        Err(e) => Err(e),
     }
-    let file = options.open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-        let meta = file.metadata()?;
-        // SAFETY: geteuid takes no arguments and cannot fail.
-        let ours = meta.uid() == unsafe { libc::geteuid() };
-        let refused = if meta.is_file() {
-            !ours || meta.nlink() != 1
-        } else {
-            !ours && !meta.file_type().is_char_device()
-        };
-        if refused {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "refusing to write secrets to a hard-linked or foreign-owned destination",
-            ));
-        }
-        if meta.is_file() {
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-            file.set_len(0)?;
-        }
-    }
-    Ok(file)
+}
+
+/// Opens `path` for writing secret material, created or truncated. The file inherits the directory's ACL.
+#[cfg(not(unix))]
+pub fn create_owner_only(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
 }
 
 #[cfg(all(test, unix))]
@@ -125,5 +152,11 @@ mod test {
         assert!(create_owner_only(&link).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"target content");
         assert_eq!(mode(&target), 0o644);
+
+        let dangling = dir.path().join("dangling");
+        let missing = dir.path().join("missing");
+        std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+        assert!(create_owner_only(&dangling).is_err());
+        assert!(!missing.exists());
     }
 }
