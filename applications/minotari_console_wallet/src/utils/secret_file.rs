@@ -26,8 +26,9 @@ use std::{fs, io, path::Path};
 /// creates is trusted. An existing file is reused only if it is ours and single-linked: it is fchmod'ed to 0600 through
 /// the open handle (`mode()` only applies on create) and only then truncated, so a refused file is left untouched.
 /// Non-regular destinations are allowed unchanged only if they are character devices (`/dev/null`, a tty) or ours. A
-/// filesystem that cannot hold 0600 (e.g. FAT) makes this fail rather than leak. Only the mode bits are set; extended
-/// ACLs (e.g. inherited ACLs on macOS) are not cleared.
+/// filesystem that cannot hold 0600 (e.g. FAT) makes this fail rather than leak. Only the final path component and its
+/// mode bits are protected: every directory on the path must be private to the user, since one another user can write
+/// lets them redirect the file, e.g. into a directory whose inherited ACL (macOS, not cleared here) grants them read.
 #[cfg(unix)]
 pub fn create_owner_only(path: &Path) -> io::Result<fs::File> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};

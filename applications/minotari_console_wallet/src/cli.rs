@@ -75,7 +75,7 @@ pub struct Cli {
     )]
     pub seed_words: Option<SeedWords>,
     /// Supply the optional file name to save the wallet seed words into. Written owner-only (0600) on unix; the file
-    /// contains secret material.
+    /// contains secret material. Use a directory only you can write to.
     #[clap(long, aliases = &["seed_words_file_name", "seed-words-file"])]
     pub seed_words_file_name: Option<PathBuf>,
     /// Run in non-interactive mode, with no UI.
@@ -590,7 +590,7 @@ pub struct ExportTxArgs {
 
 #[derive(Debug, Args, Clone)]
 pub struct ExportViewKeyAndSpendKeyArgs {
-    /// Written owner-only (0600) on unix; the file contains secret material.
+    /// Written owner-only (0600) on unix; the file contains secret material. Use a directory only you can write to.
     #[clap(short, long)]
     pub output_file: Option<PathBuf>,
 }
