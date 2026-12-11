@@ -125,6 +125,7 @@ use crate::{
             BACKGROUND_PRUNING_CHUNK_SIZE,
             BACKGROUND_PRUNING_THRESHOLD,
             BLOCKCHAIN_DATABASE_ORPHAN_STORAGE_CAPACITY,
+            BLOCKCHAIN_DATABASE_ORPHAN_TIP_WINDOW,
             BLOCKCHAIN_DATABASE_PRUNED_MODE_PRUNING_INTERVAL,
             BLOCKCHAIN_DATABASE_PRUNING_HORIZON,
         },
@@ -5624,112 +5625,118 @@ fn find_orphan_descendant_tips_of<T: BlockchainBackend>(
     // Linking a linked child fails, and only a main chain block can have one: an orphan's children link together
     skip_linked_children: bool,
 ) -> Result<(), ChainStorageError> {
-    let children = db.fetch_orphan_children_of(*prev_chain_header.hash())?;
-    debug!(
-        target: LOG_TARGET,
-        "Found {} children of orphan {} ({})",
-        children.len(),
-        prev_chain_header.height(),
-        prev_chain_header.hash()
-    );
+    let mut to_visit = VecDeque::new();
+    to_visit.push_back((
+        prev_chain_header,
+        prev_timestamps,
+        (vm_key_height, vm_key),
+        skip_linked_children,
+    ));
 
-    for child in children {
-        // A child whose accumulated data cannot be read, such as one with an unknown version, is treated as unlinked
-        // so that header validation rejects it rather than every walk failing on it
-        if skip_linked_children && matches!(db.fetch_orphan_chain_block(child.hash()), Ok(Some(_))) {
-            continue;
-        }
+    while let Some((parent_chain_header, parent_timestamps, (parent_vm_key_height, parent_vm_key), skip_linked)) =
+        to_visit.pop_front()
+    {
+        let children = db.fetch_orphan_children_of(*parent_chain_header.hash())?;
         debug!(
             target: LOG_TARGET,
-            "Validating header #{} ({}), descendant of #{} ({})",
-            child.header.height,
-            child.hash(),
-            prev_chain_header.height(),
-            prev_chain_header.hash(),
+            "Found {} children of orphan {} ({})",
+            children.len(),
+            parent_chain_header.height(),
+            parent_chain_header.hash()
         );
 
-        // we need to validate the header here because it may never have been validated.
-        // The VM key is looked up along this orphan chain when the child starts a new key epoch. A child at the wrong
-        // height keeps the key it has, it fails `check_height` anyway.
-        let mut child_vm_key = (vm_key_height, vm_key);
-        let child_vm_key_height = tari_rx_vm_key_height(child.header.height);
-        if child_vm_key_height != vm_key_height && child.header.height == prev_chain_header.height().saturating_add(1) {
-            let (key, _) = get_vm_key_for_candidate_header(db, child.header.clone())?;
-            child_vm_key = (child_vm_key_height, key);
+        for child in children {
+            // A child whose accumulated data cannot be read, such as one with an unknown version, is treated as
+            // unlinked so that header validation rejects it rather than every walk failing on it
+            if skip_linked && matches!(db.fetch_orphan_chain_block(child.hash()), Ok(Some(_))) {
+                continue;
+            }
+            debug!(
+                target: LOG_TARGET,
+                "Validating header #{} ({}), descendant of #{} ({})",
+                child.header.height,
+                child.hash(),
+                parent_chain_header.height(),
+                parent_chain_header.hash(),
+            );
+
+            // we need to validate the header here because it may never have been validated.
+            // The VM key is looked up along this orphan chain when the child starts a new key epoch. A child at the
+            // wrong height keeps the key it has, it fails `check_height` anyway.
+            let mut child_vm_key = (parent_vm_key_height, parent_vm_key);
+            let child_vm_key_height = tari_rx_vm_key_height(child.header.height);
+            if child_vm_key_height != parent_vm_key_height &&
+                child.header.height == parent_chain_header.height().saturating_add(1)
+            {
+                let (key, _) = get_vm_key_for_candidate_header(db, child.header.clone())?;
+                child_vm_key = (child_vm_key_height, key);
+            }
+            match validator.validate(
+                db,
+                &child.header,
+                parent_chain_header.header(),
+                &parent_timestamps,
+                None,
+                // As in `insert_orphan_and_find_new_tips`: no pending seeds for the orphan chain, so the seed age rule
+                // is deliberately best effort on this path and fails open, with body validation as the backstop.
+                HeaderChainContext::candidate_chain(child_vm_key.1, fork_height, None),
+            ) {
+                Ok(validated) => {
+                    let achieved_target = validated.achieved_target;
+                    // Append the child timestamp - a RollingVec ensures that the number of timestamps can never be
+                    // more than the median timestamp window size.
+                    let mut prev_timestamps_for_children = parent_timestamps.clone();
+                    prev_timestamps_for_children.push(child.header.timestamp);
+
+                    let child_hash = child.hash();
+                    let accum_data =
+                        BlockHeaderAccumulatedDataBuilder::from_previous(parent_chain_header.accumulated_data())
+                            .with_hash(child_hash)
+                            .with_achieved_target_difficulty(achieved_target)
+                            .with_total_kernel_offset(child.header.total_kernel_offset.clone())
+                            .build(rules.consensus_constants(child.header.height))?;
+
+                    let chain_header = ChainHeader::try_construct(child.header, accum_data).ok_or_else(|| {
+                        ChainStorageError::InvalidOperation(format!(
+                            "Attempt to create mismatched ChainHeader with hash {child_hash}"
+                        ))
+                    })?;
+
+                    // Set/overwrite accumulated data for this orphan block
+                    let mut txn = DbTransaction::new();
+                    txn.set_accumulated_data_for_orphan(
+                        chain_header.header().version,
+                        chain_header.accumulated_data().clone(),
+                    )
+                    // A main chain parent is not a tip
+                    .remove_orphan_chain_tip_if_exists(*parent_chain_header.hash())
+                    .insert_orphan_chain_tip(child_hash, chain_header.accumulated_data().total_accumulated_difficulty);
+                    db.write(txn)?;
+                    to_visit.push_back((chain_header, prev_timestamps_for_children, child_vm_key, false));
+                },
+                Err(e) => {
+                    let failure = classify_header_failure(&e);
+                    warn!(
+                        target: LOG_TARGET,
+                        "Orphan {} has a header that failed validation ({failure:?}): {e:?}",
+                        child.hash(),
+                    );
+                    let mut txn = DbTransaction::new();
+                    match failure {
+                        HeaderFailure::LocalFault => return Err(e.into()),
+                        HeaderFailure::NotAttributable => {
+                            txn.delete_orphan(child.hash());
+                        },
+                        HeaderFailure::Invalid => {
+                            for hash in orphan_subtree_hashes(db, child.hash())?.iter().rev() {
+                                txn.delete_orphan(*hash);
+                            }
+                        },
+                    }
+                    db.write(txn)?;
+                },
+            };
         }
-        match validator.validate(
-            db,
-            &child.header,
-            prev_chain_header.header(),
-            &prev_timestamps,
-            None,
-            // As in `insert_orphan_and_find_new_tips`: no pending seeds for the orphan chain, so the seed age rule
-            // is deliberately best effort on this path and fails open, with body validation as the backstop.
-            HeaderChainContext::candidate_chain(child_vm_key.1, fork_height, None),
-        ) {
-            Ok(validated) => {
-                let achieved_target = validated.achieved_target;
-                // Append the child timestamp - a RollingVec ensures that the number of timestamps can never be more
-                // than the median timestamp window size.
-                let mut prev_timestamps_for_children = prev_timestamps.clone();
-                prev_timestamps_for_children.push(child.header.timestamp);
-
-                let child_hash = child.hash();
-                let accum_data = BlockHeaderAccumulatedDataBuilder::from_previous(prev_chain_header.accumulated_data())
-                    .with_hash(child_hash)
-                    .with_achieved_target_difficulty(achieved_target)
-                    .with_total_kernel_offset(child.header.total_kernel_offset.clone())
-                    .build(rules.consensus_constants(child.header.height))?;
-
-                let chain_header = ChainHeader::try_construct(child.header, accum_data).ok_or_else(|| {
-                    ChainStorageError::InvalidOperation(format!(
-                        "Attempt to create mismatched ChainHeader with hash {child_hash}"
-                    ))
-                })?;
-
-                // Set/overwrite accumulated data for this orphan block
-                let mut txn = DbTransaction::new();
-                txn.set_accumulated_data_for_orphan(
-                    chain_header.header().version,
-                    chain_header.accumulated_data().clone(),
-                )
-                // A main chain parent is not a tip
-                .remove_orphan_chain_tip_if_exists(*prev_chain_header.hash())
-                .insert_orphan_chain_tip(child_hash, chain_header.accumulated_data().total_accumulated_difficulty);
-                db.write(txn)?;
-                find_orphan_descendant_tips_of(
-                    db,
-                    chain_header,
-                    prev_timestamps_for_children,
-                    validator,
-                    rules,
-                    child_vm_key,
-                    fork_height,
-                    false,
-                )?;
-            },
-            Err(e) => {
-                let failure = classify_header_failure(&e);
-                warn!(
-                    target: LOG_TARGET,
-                    "Orphan {} has a header that failed validation ({failure:?}): {e:?}",
-                    child.hash(),
-                );
-                let mut txn = DbTransaction::new();
-                match failure {
-                    HeaderFailure::LocalFault => return Err(e.into()),
-                    HeaderFailure::NotAttributable => {
-                        txn.delete_orphan(child.hash());
-                    },
-                    HeaderFailure::Invalid => {
-                        for hash in orphan_subtree_hashes(db, child.hash())?.iter().rev() {
-                            txn.delete_orphan(*hash);
-                        }
-                    },
-                }
-                db.write(txn)?;
-            },
-        };
     }
     Ok(())
 }
@@ -5809,9 +5816,9 @@ fn find_strongest_orphan_tip(
     best_block_header
 }
 
-// Perform a comprehensive search to remove all the minimum height orphans to maintain the configured orphan pool
-// storage limit. If the node is configured to run in pruned mode then orphan blocks with heights lower than the horizon
-// block height will also be discarded.
+// Trim the orphan pool to `orphan_storage_capacity`, purging orphans at or below the pruning horizon first, then
+// evicting unlinked orphans outside the tip window, stale linked orphans below the tip window, near-tip unlinked
+// orphans (farthest from the tip first), and finally near-tip linked orphans (oldest first).
 fn cleanup_orphans<T: BlockchainBackend>(db: &mut T, orphan_storage_capacity: usize) -> Result<(), ChainStorageError> {
     let metadata = db.fetch_chain_metadata()?;
     let horizon_height = metadata.pruned_height_at_given_chain_tip(metadata.best_block_height());
@@ -8885,7 +8892,11 @@ mod test {
         use tari_transaction_components::aggregated_body::AggregateBody;
 
         use super::*;
-        use crate::test_helpers::blockchain::create_store_with_consensus_and_validators_and_config;
+        use crate::test_helpers::blockchain::{
+            create_chained_blocks_with_range_proof_type,
+            create_main_chain_with_range_proof_type,
+            create_store_with_consensus_and_validators_and_config,
+        };
 
         /// A body validator that fails exactly the blocks in its lists: the first with a consensus error, which is a
         /// long ban, and the second with a storage error, which is not the block's fault. The third list records every
@@ -8980,6 +8991,10 @@ mod test {
 
         impl Harness {
             fn new() -> Self {
+                Self::with_orphan_capacity(BLOCKCHAIN_DATABASE_ORPHAN_STORAGE_CAPACITY)
+            }
+
+            fn with_orphan_capacity(orphan_storage_capacity: usize) -> Self {
                 let network = Network::LocalNet;
                 let rules = BaseNodeConsensusManager::builder(network)
                     .add_consensus_constants(ConsensusConstantsBuilder::new(network).build())
@@ -8991,6 +9006,7 @@ mod test {
                 let validators = Validators::new(failing.clone(), failing_headers.clone(), MockValidator::new(true));
                 // Orphans are kept over a restart, so that a test can see what startup does to them
                 let config = BlockchainDatabaseConfig {
+                    orphan_storage_capacity,
                     cleanup_orphans_at_startup: false,
                     ..Default::default()
                 };
@@ -10126,6 +10142,137 @@ mod test {
                 panic!("expected a reorg to F2, got {}", outcome.result);
             };
             assert_eq!(hashes(&added), vec![*f1.hash(), *f2.hash()]);
+        }
+
+        /// Near the tip, unlinked orphans are evicted before linked ones, even when they claim a greater height.
+        #[tokio::test]
+        async fn unlinked_orphans_are_evicted_before_linked_ones() {
+            let h = Harness::new();
+            let (f1, _x, x2) = with_a_fork_and_ours(&h, 1);
+            h.add(&f1).result.assert_orphaned();
+            h.add(&x2).result.assert_orphaned();
+
+            h.db.db_write_access().unwrap().delete_oldest_orphans(0, 1).unwrap();
+
+            assert!(h.is_orphan(&f1));
+            assert!(!h.is_orphan(&x2));
+        }
+
+        /// On an archival node (`pruning_horizon = 0`), linked orphans older than the tip window age out before a new
+        /// unlinked orphan at `tip + 1`.
+        #[tokio::test]
+        async fn stale_linked_orphans_are_evicted_before_near_tip_unlinked_ones() {
+            let h = Harness::with_orphan_capacity(3);
+            let tip_height = BLOCKCHAIN_DATABASE_ORPHAN_TIP_WINDOW + 10;
+            let main_specs = (1..=tip_height)
+                .map(|height| {
+                    let name = if height == 1 {
+                        leaked("M1->GB".to_string())
+                    } else {
+                        leaked(format!("M{height}->M{}", height - 1))
+                    };
+                    fixture_spec(name, 1, 120)
+                })
+                .collect::<Vec<_>>();
+            let (_, mainchain) =
+                create_main_chain_with_range_proof_type(&h.db, main_specs, Some(RangeProofType::RevealedValue));
+
+            // Fill the orphan pool to capacity with three old, low-height linked fork orphans (heights 2, 3 and 4).
+            let mut old_linked = Vec::new();
+            for parent_height in [1u64, 2, 3] {
+                let parent = mainchain.get(&format!("M{parent_height}")).unwrap().clone();
+                let fork_name = leaked(format!("OLD{parent_height}"));
+                let spec_name = leaked(format!("{fork_name}->GB"));
+                let (_, fork) = create_chained_blocks_with_range_proof_type(
+                    &h.db,
+                    &[(spec_name, 1, 120)],
+                    parent,
+                    Some(RangeProofType::RevealedValue),
+                );
+                let block = fork.get(fork_name).unwrap().clone();
+                h.add(&block).result.assert_orphaned();
+                assert!(h.is_orphan_tip(&block));
+                old_linked.push(block);
+            }
+
+            // Build an unlinked orphan at `tip + 1` whose parent at `tip_height` has not arrived yet, then add it so
+            // `add_block`'s `cleanup_orphans` must evict one entry.
+            let near_tip_parent_anchor = mainchain.get(&format!("M{}", tip_height - 1)).unwrap().clone();
+            let (_, unseen_fork) = create_chained_blocks_with_range_proof_type(
+                &h.db,
+                &[("UNSEEN_P->GB", 1, 120), ("TIP_PLUS_ONE->UNSEEN_P", 1, 120)],
+                near_tip_parent_anchor,
+                Some(RangeProofType::RevealedValue),
+            );
+            let tip_plus_one = unseen_fork.get("TIP_PLUS_ONE").unwrap().clone();
+            assert_eq!(tip_plus_one.height(), tip_height + 1);
+
+            h.add(&tip_plus_one).result.assert_orphaned();
+
+            // The oldest stale linked orphan (height 2) is evicted while the `tip + 1` unlinked orphan survives.
+            assert!(!h.is_orphan(&old_linked[0]));
+            assert!(h.is_orphan(&old_linked[1]));
+            assert!(h.is_orphan(&old_linked[2]));
+            assert!(h.is_orphan(&tip_plus_one));
+        }
+
+        /// Within the unlinked group, orphans claiming heights farther from the tip (including far-future heights) are
+        /// evicted before honest out-of-order blocks near `tip + 1`.
+        #[tokio::test]
+        async fn far_from_tip_unlinked_orphans_are_evicted_before_near_tip_ones() {
+            let h = Harness::with_orphan_capacity(2);
+            let (_f1, _x, near_tip_unlinked) = with_a_fork_and_ours(&h, 1);
+            assert_eq!(h.db.get_height().unwrap(), 3);
+            assert_eq!(near_tip_unlinked.height(), 4);
+
+            let make_unlinked_at_height = |claimed_height: u64, tag: u8| -> Arc<Block> {
+                let mut header = near_tip_unlinked.header().clone();
+                header.height = claimed_height;
+                header.prev_hash = FixedHash::from([tag; 32]);
+                Arc::new(Block::new(header, AggregateBody::empty()))
+            };
+
+            let moderate_future = make_unlinked_at_height(50, 0xAA);
+            let far_future = make_unlinked_at_height(10_000, 0xBB);
+            let moderate_hash = moderate_future.hash();
+            let far_hash = far_future.hash();
+
+            h.db.add_block(near_tip_unlinked.to_arc_block())
+                .unwrap()
+                .result
+                .assert_orphaned();
+            h.db.add_block(far_future).unwrap().result.assert_orphaned();
+            // Adding a third unlinked orphan pushes the pool over capacity (2): the far-future orphan (10_000) is
+            // evicted first, leaving `near_tip_unlinked` (4) and `moderate_future` (50).
+            h.db.add_block(moderate_future).unwrap().result.assert_orphaned();
+
+            assert!(h.is_orphan(&near_tip_unlinked));
+            assert!(
+                h.db.db_read_access()
+                    .unwrap()
+                    .contains(&DbKey::OrphanBlock(moderate_hash))
+                    .unwrap()
+            );
+            assert!(
+                !h.db
+                    .db_read_access()
+                    .unwrap()
+                    .contains(&DbKey::OrphanBlock(far_hash))
+                    .unwrap()
+            );
+
+            // Tightening capacity to 1 evicts `moderate_future` (distance 47) ahead of `near_tip_unlinked` (distance
+            // 1), even though both are within `BLOCKCHAIN_DATABASE_ORPHAN_TIP_WINDOW`.
+            h.db.db_write_access().unwrap().delete_oldest_orphans(0, 1).unwrap();
+
+            assert!(h.is_orphan(&near_tip_unlinked));
+            assert!(
+                !h.db
+                    .db_read_access()
+                    .unwrap()
+                    .contains(&DbKey::OrphanBlock(moderate_hash))
+                    .unwrap()
+            );
         }
 
         /// The strongest tip Z2 has lost its parent Z1. Trying it drops it, and the next tip V is tried.

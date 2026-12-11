@@ -181,6 +181,7 @@ use crate::{
         ValidatorNodeEntry,
         ValidatorNodeRegistrationInfo,
         blockchain_database::orphan_subtree_hashes,
+        consts::BLOCKCHAIN_DATABASE_ORPHAN_TIP_WINDOW,
         db_transaction::{
             DbKey,
             DbTransaction,
@@ -4553,22 +4554,41 @@ impl BlockchainBackend for LMDBDatabase {
             "Orphan block storage limit of {orphan_storage_capacity} reached, performing cleanup of {num_over_limit} entries."
         );
 
-        let mut orphans;
+        let mut orphans = Vec::with_capacity(orphan_count);
 
-        {
+        let (best_block_height, header_tip_height) = {
             let read_txn = self.read_transaction()?;
+            let best_block_height = fetch_chain_height(&read_txn, &self.metadata_db).unwrap_or(0);
+            let header_tip_height = max(
+                best_block_height,
+                self.fetch_last_header_in_txn(&read_txn)?
+                    .map_or(best_block_height, |header| header.height),
+            );
 
-            orphans = lmdb_filter_map_values(&read_txn, &self.orphans_db, |block: Block| {
+            for (height, block_hash) in lmdb_filter_map_values(&read_txn, &self.orphans_db, |block: Block| {
                 Some((block.header.height, block.hash()))
-            })?;
-        }
+            })? {
+                let is_linked = lmdb_exists_typed(
+                    &read_txn,
+                    &self.orphan_header_accumulated_data_db,
+                    block_hash.as_slice(),
+                )? || lmdb_exists_typed(
+                    &read_txn,
+                    &self.orphan_header_accumulated_data_v2_db,
+                    block_hash.as_slice(),
+                )?;
+                orphans.push((height, is_linked, block_hash));
+            }
+            (best_block_height, header_tip_height)
+        };
 
-        // Sort the orphans by age, oldest first
-        orphans.sort_by_key(|a| a.0);
+        orphans.sort_by_key(|&(height, is_linked, _)| {
+            orphan_eviction_rank(height, is_linked, horizon_height, best_block_height, header_tip_height)
+        });
         // Each orphan goes with everything built on it, children first, so no chain is left without its parent
         let mut evicted = HashSet::new();
         let mut txn = DbTransaction::new();
-        for (height, block_hash) in orphans {
+        for (height, _is_linked, block_hash) in orphans {
             if evicted.contains(&block_hash) {
                 continue;
             }
@@ -5127,6 +5147,61 @@ fn update_blockchain_check_status_inner(
     )?;
     write_txn.commit()?;
     Ok(status)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum OrphanEvictionRank {
+    AtOrBelowHorizon {
+        height: u64,
+    },
+    FarUnlinked {
+        rev_tip_distance: Reverse<u64>,
+        height: u64,
+    },
+    StaleLinked {
+        height: u64,
+    },
+    NearTipUnlinked {
+        rev_tip_distance: Reverse<u64>,
+        height: u64,
+    },
+    NearTipLinked {
+        height: u64,
+    },
+}
+
+fn orphan_eviction_rank(
+    height: u64,
+    is_linked: bool,
+    horizon_height: u64,
+    best_block_height: u64,
+    header_tip_height: u64,
+) -> OrphanEvictionRank {
+    if height <= horizon_height {
+        return OrphanEvictionRank::AtOrBelowHorizon { height };
+    }
+    let tip_distance = if height < best_block_height {
+        best_block_height.saturating_sub(height)
+    } else {
+        height.saturating_sub(header_tip_height)
+    };
+    if is_linked {
+        if height.saturating_add(BLOCKCHAIN_DATABASE_ORPHAN_TIP_WINDOW) < best_block_height {
+            OrphanEvictionRank::StaleLinked { height }
+        } else {
+            OrphanEvictionRank::NearTipLinked { height }
+        }
+    } else if tip_distance > BLOCKCHAIN_DATABASE_ORPHAN_TIP_WINDOW {
+        OrphanEvictionRank::FarUnlinked {
+            rev_tip_distance: Reverse(tip_distance),
+            height,
+        }
+    } else {
+        OrphanEvictionRank::NearTipUnlinked {
+            rev_tip_distance: Reverse(tip_distance),
+            height,
+        }
+    }
 }
 
 // Fetch the chain metadata
