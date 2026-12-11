@@ -207,6 +207,24 @@ mod test {
         assert!(pending.try_accept(&node_id(4)).is_some());
     }
 
+    #[test]
+    fn a_peers_permits_are_shared_by_its_pending_messages_and_go_with_the_last() {
+        let mut pending = PendingByPeer::new(4, 10, "test", "test").with_permits_per_peer(2);
+        let peer = node_id(1);
+        let first = pending.try_accept(&peer).unwrap();
+        let second = pending.try_accept(&peer).unwrap();
+        assert!(Arc::ptr_eq(&first.peer_permits(), &second.peer_permits()));
+        let permits = first.peer_permits();
+        assert_eq!(permits.available_permits(), 2);
+        let _taken = permits.clone().try_acquire_owned().unwrap();
+
+        drop((first, second));
+        assert!(lock(&pending.counts).by_peer.is_empty());
+        let again = pending.try_accept(&peer).unwrap();
+        assert!(!Arc::ptr_eq(&again.peer_permits(), &permits));
+        assert_eq!(again.peer_permits().available_permits(), 2);
+    }
+
     #[tokio::test]
     async fn a_panicking_task_releases_its_slot() {
         let mut pending = PendingByPeer::new(1, 10, "test", "test");

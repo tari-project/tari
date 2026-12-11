@@ -1385,6 +1385,68 @@ mod test {
             .expect("the reply was not sent once a permit was free");
     }
 
+    /// A request that waits too long for its peer's share of the build permits is dropped without a ban, even with
+    /// shared permits free
+    #[tokio::test]
+    async fn a_request_that_gets_no_permit_from_its_peers_share_in_time_is_dropped_without_a_ban() {
+        use tari_comms::{
+            peer_manager::PeerFeatures,
+            test_utils::{mocks::create_peer_connection_mock_pair, node_identity::build_node_identity},
+        };
+        use tari_comms_dht::outbound::mock::create_outbound_service_mock;
+
+        let (inbound_nch, db, _mempool, _requests) = create_handlers();
+        // The outbound service never answers, so a request holds its build permits while handing over its reply
+        let (outbound_requester, _outbound_mock) = create_outbound_service_mock();
+        let peer = build_node_identity(PeerFeatures::COMMUNICATION_NODE).to_peer();
+        let (mut connectivity, connectivity_mock) = create_connectivity_mock();
+        let connectivity_state = connectivity_mock.spawn();
+        let ourselves = build_node_identity(PeerFeatures::COMMUNICATION_NODE).to_peer();
+        let (conn, _, _, _) = create_peer_connection_mock_pair(ourselves, peer.clone()).await;
+        connectivity_state.add_active_connection(conn).await;
+        let mut service = BaseNodeService::new(
+            outbound_requester,
+            inbound_nch,
+            Duration::from_secs(60),
+            test_state_machine_handle(),
+            connectivity.clone(),
+            BaseNodeStateMachineConfig::default(),
+        );
+        service.request_build_permit_wait = Duration::from_millis(50);
+        let held = |service: &BaseNodeService<TempDatabase>| {
+            MAX_CONCURRENT_REQUEST_BUILDS - service.request_build_permits.available_permits()
+        };
+
+        for _ in 0..MAX_REQUEST_BUILDS_PER_PEER {
+            service.spawn_handle_incoming_request(block_request(&db, peer.clone(), None));
+        }
+        for _ in 0..100 {
+            if held(&service) == MAX_REQUEST_BUILDS_PER_PEER {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(held(&service), MAX_REQUEST_BUILDS_PER_PEER);
+
+        service.spawn_handle_incoming_request(block_request(&db, peer.clone(), None));
+        assert_eq!(
+            service.inflight_inbound_requests.pending_for(&peer.node_id),
+            MAX_REQUEST_BUILDS_PER_PEER + 1
+        );
+        for _ in 0..100 {
+            if service.inflight_inbound_requests.pending_for(&peer.node_id) == MAX_REQUEST_BUILDS_PER_PEER {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            service.inflight_inbound_requests.pending_for(&peer.node_id),
+            MAX_REQUEST_BUILDS_PER_PEER
+        );
+        assert_eq!(held(&service), MAX_REQUEST_BUILDS_PER_PEER);
+        assert!(banned_peers(&mut connectivity, &connectivity_state, 0).await.is_empty());
+    }
+
     /// One peer holds or waits on at most its share of the build permits; its other requests wait behind those, out of
     /// the way of other peers' requests
     #[tokio::test]
@@ -1464,7 +1526,8 @@ mod test {
         assert!(banned_peers(&mut connectivity, &connectivity_state, 0).await.is_empty());
     }
 
-    /// The build permit is released once the reply is in the outbound queue, not when it has been sent
+    /// Both build permits are released once the reply is handed to the outbound service, before waiting for it to be
+    /// queued (`resolve`, which waits out discovery) or sent (`wait_single`)
     #[tokio::test]
     async fn a_reply_waiting_to_be_sent_holds_no_reply_build_permit() {
         use tari_comms::{
@@ -1475,29 +1538,36 @@ mod test {
         use tari_comms_dht::outbound::{MessageSendState, SendMessageResponse};
         use tokio::sync::oneshot;
 
-        let peer = build_node_identity(PeerFeatures::COMMUNICATION_NODE).to_peer();
-        let (mut service, db, outbound_state) = service_answering(&peer).await;
-        service.request_build_permits = Arc::new(Semaphore::new(1));
-        // The first reply never leaves the outbound queue
-        let (_never_sent, send_result) = oneshot::channel();
-        outbound_state
-            .set_next_response(SendMessageResponse::Queued(
-                vec![MessageSendState::new(MessageTag::new(), send_result)].into(),
-            ))
-            .await;
-
-        service.spawn_handle_incoming_request(block_request(&db, peer.clone(), None));
-        outbound_state
-            .wait_call_count(1, Duration::from_secs(10))
-            .await
-            .unwrap();
-        // Still in flight, waiting for its reply to be sent
-        assert_eq!(service.inflight_inbound_requests.pending_for(&peer.node_id), 1);
-        service.spawn_handle_incoming_request(block_request(&db, peer.clone(), None));
-        outbound_state
-            .wait_call_count(2, Duration::from_secs(10))
-            .await
-            .expect("a reply waiting to be sent held the only build permit");
+        for pending_discovery in [false, true] {
+            let peer = build_node_identity(PeerFeatures::COMMUNICATION_NODE).to_peer();
+            let (mut service, db, outbound_state) = service_answering(&peer).await;
+            service.request_build_permits = Arc::new(Semaphore::new(1));
+            // More requests from one peer than either its share or the shared pool, each reply stuck for good
+            let mut never_answered = vec![];
+            let mut never_sent = vec![];
+            for n in 1..=MAX_REQUEST_BUILDS_PER_PEER + 1 {
+                let stuck = if pending_discovery {
+                    let (tx, rx) = oneshot::channel();
+                    never_answered.push(tx);
+                    SendMessageResponse::PendingDiscovery(rx)
+                } else {
+                    let (tx, rx) = oneshot::channel();
+                    never_sent.push(tx);
+                    SendMessageResponse::Queued(vec![MessageSendState::new(MessageTag::new(), rx)].into())
+                };
+                outbound_state.set_next_response(stuck).await;
+                service.spawn_handle_incoming_request(block_request(&db, peer.clone(), None));
+                outbound_state
+                    .wait_call_count(n, Duration::from_secs(10))
+                    .await
+                    .unwrap_or_else(|_| panic!("reply {n} was not built (pending discovery: {pending_discovery})"));
+            }
+            // All still in flight, waiting on their replies
+            assert_eq!(
+                service.inflight_inbound_requests.pending_for(&peer.node_id),
+                MAX_REQUEST_BUILDS_PER_PEER + 1
+            );
+        }
     }
 
     /// Runs `handle_outbound_request` with an outbound mock whose send of the request resolves to whatever is sent on
