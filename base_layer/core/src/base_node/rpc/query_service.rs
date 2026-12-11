@@ -1,9 +1,13 @@
 // Copyright 2025 The Tari Project
 // SPDX-License-Identifier: BSD-3-Clause
 
-use std::cmp;
+use std::{
+    cmp,
+    sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
+};
 
-use log::trace;
+use log::{debug, trace};
 use serde_valid::{Validate, validation};
 use tari_common_types::{
     types,
@@ -46,6 +50,20 @@ const LOG_TARGET: &str = "c::bn::rpc::query_service";
 const SYNC_UTXOS_SPEND_TIP_SAFETY_LIMIT: u64 = 1000;
 const WALLET_MAX_BLOCKS_PER_REQUEST: u64 = 100;
 const MAX_UTXO_CHUNK_SIZE: usize = 2000;
+/// The JSON a sync response may hold, as estimated by `block_response_bound`. A response ends at the block boundary
+/// before it would go over, but a first block larger than this is sent whole.
+const SYNC_RESPONSE_BYTE_BUDGET: usize = 16 * 1024 * 1024;
+/// v0 encodes a byte as up to 4 JSON bytes ("255,"); v1's base64 is smaller
+const JSON_BYTES_PER_BYTE: usize = 4;
+/// Output hash, commitment and sender offset public key
+const OUTPUT_FIXED_BYTES: usize = 3 * 32;
+/// An output's JSON keys, brackets and separators
+const PER_OUTPUT_OVERHEAD: usize = 128;
+/// An input's brackets and separator
+const PER_INPUT_OVERHEAD: usize = 8;
+/// A chunk's header hash (4 * 32), height and timestamp (20 digits each), keys, brackets and separator
+const PER_CHUNK_OVERHEAD: usize = 256;
+const BUDGET_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -90,6 +108,36 @@ pub struct Service<B> {
     state_machine: StateMachineHandle,
     mempool: MempoolHandle,
     max_utxo_chunk_size: usize,
+    max_response_bytes: usize,
+    /// When a response cut short by the byte budget was last logged, and how many were since
+    budget_cuts: Mutex<(Option<Instant>, u64)>,
+}
+
+/// An upper bound on the JSON (v0 or v1) of the chunks `fetch_utxos` makes for a block with these outputs and inputs
+fn block_response_bound(outputs: &[TransactionOutput], inputs: &[FixedHash], chunk_size: usize) -> usize {
+    let output_bytes = outputs
+        .iter()
+        .map(|output| {
+            OUTPUT_FIXED_BYTES
+                .saturating_add(output.encrypted_data().as_bytes().len())
+                .saturating_mul(JSON_BYTES_PER_BYTE)
+                .saturating_add(PER_OUTPUT_OVERHEAD)
+        })
+        .fold(0usize, usize::saturating_add);
+    let input_bytes = inputs.len().saturating_mul(
+        FixedHash::byte_size()
+            .saturating_mul(JSON_BYTES_PER_BYTE)
+            .saturating_add(PER_INPUT_OVERHEAD),
+    );
+    // An empty block still gets a placeholder chunk
+    let chunks = outputs
+        .len()
+        .div_ceil(chunk_size)
+        .max(inputs.len().div_ceil(chunk_size))
+        .max(1);
+    output_bytes
+        .saturating_add(input_bytes)
+        .saturating_add(chunks.saturating_mul(PER_CHUNK_OVERHEAD))
 }
 
 impl<B: BlockchainBackend + 'static> Service<B> {
@@ -99,7 +147,25 @@ impl<B: BlockchainBackend + 'static> Service<B> {
             state_machine,
             mempool,
             max_utxo_chunk_size: MAX_UTXO_CHUNK_SIZE,
+            max_response_bytes: SYNC_RESPONSE_BYTE_BUDGET,
+            budget_cuts: Mutex::new((None, 0)),
         }
+    }
+
+    fn log_budget_cut(&self, height: u64) {
+        let now = Instant::now();
+        let mut state = self.budget_cuts.lock().unwrap_or_else(PoisonError::into_inner);
+        let (last, count) = &mut *state;
+        *count = count.saturating_add(1);
+        if last.is_some_and(|last| now.saturating_duration_since(last) < BUDGET_LOG_INTERVAL) {
+            return;
+        }
+        *last = Some(now);
+        debug!(
+            target: LOG_TARGET,
+            "Sync UTXO response ended before block {height} at the byte budget ({} times)",
+            std::mem::take(count)
+        );
     }
 
     pub async fn classify_spent_rejection(
@@ -244,6 +310,7 @@ impl<B: BlockchainBackend + 'static> Service<B> {
         let next_page_start_height = start_header.height.saturating_add(request.limit);
         let mut current_header = start_header;
         let mut fetched_chunks = 0u64;
+        let mut response_bytes = 0usize;
         let spending_end_header_hash = self
             .db
             .fetch_header(
@@ -296,6 +363,15 @@ impl<B: BlockchainBackend + 'static> Service<B> {
                     .map(|input| input.output_hash())
                     .collect::<Vec<FixedHash>>()
             };
+            let bound = block_response_bound(&outputs, &inputs, self.max_utxo_chunk_size);
+            if !utxos.is_empty() && response_bytes.saturating_add(bound) > self.max_response_bytes {
+                // The next request starts at this block, like the chunk limit case below
+                self.log_budget_cut(current_header.height);
+                next_header_to_request = current_header_hash.to_vec();
+                has_next_page = false;
+                break;
+            }
+            response_bytes = response_bytes.saturating_add(bound);
             if outputs.is_empty() && inputs.is_empty() {
                 // No outputs or inputs in this block, put empty placeholder here so wallet knows this height has been
                 // scanned This can happen if all the outputs are spent and exclude_spent is true
@@ -1395,6 +1471,179 @@ mod tests {
 
         assert_eq!(first_page_heights, (7..=30).collect::<Vec<u64>>());
         assert_eq!(visited_heights, (start_height..=tip_height).collect::<Vec<u64>>());
+    }
+
+    /// The chunks `fetch_utxos` makes for a block with these outputs and this many inputs, with every byte 255 (the
+    /// longest v0 JSON) and the largest numbers
+    fn worst_case_chunks(outputs: &[TransactionOutput], inputs: usize, chunk_size: usize) -> Vec<BlockUtxoInfo> {
+        let chunks = outputs
+            .len()
+            .div_ceil(chunk_size)
+            .max(inputs.div_ceil(chunk_size))
+            .max(1);
+        (0..chunks)
+            .map(|i| BlockUtxoInfo {
+                header_hash: vec![255; 32],
+                height: u64::MAX,
+                outputs: outputs
+                    .iter()
+                    .skip(i.saturating_mul(chunk_size))
+                    .take(chunk_size)
+                    .map(|output| MinimalUtxoSyncInfo {
+                        output_hash: vec![255; 32],
+                        commitment: vec![255; 32],
+                        encrypted_data: vec![255; output.encrypted_data().as_bytes().len()],
+                        sender_offset_public_key: vec![255; 32],
+                    })
+                    .collect(),
+                inputs: vec![vec![255; 32]; inputs.saturating_sub(i.saturating_mul(chunk_size)).min(chunk_size)],
+                mined_timestamp: u64::MAX,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn block_response_bound_covers_the_json() {
+        use tari_transaction_components::transaction_components::encrypted_data::{
+            EncryptedData,
+            MAX_ENCRYPTED_DATA_SIZE,
+        };
+
+        let max_data_output = TransactionOutput {
+            encrypted_data: EncryptedData::from_bytes(&[255; MAX_ENCRYPTED_DATA_SIZE]).unwrap(),
+            ..Default::default()
+        };
+        let cases = [
+            (vec![], 0, MAX_UTXO_CHUNK_SIZE),
+            (
+                vec![TransactionOutput::default(); 2 * MAX_UTXO_CHUNK_SIZE + 1],
+                0,
+                MAX_UTXO_CHUNK_SIZE,
+            ),
+            (vec![], 3 * MAX_UTXO_CHUNK_SIZE, MAX_UTXO_CHUNK_SIZE),
+            (
+                vec![max_data_output.clone(); 2 * MAX_UTXO_CHUNK_SIZE],
+                5,
+                MAX_UTXO_CHUNK_SIZE,
+            ),
+            (vec![max_data_output; 3], 5, 1),
+        ];
+        for (outputs, inputs, chunk_size) in cases {
+            let bound = block_response_bound(&outputs, &vec![FixedHash::zero(); inputs], chunk_size);
+            let v0 = SyncUtxosByBlockResponseV0 {
+                blocks: worst_case_chunks(&outputs, inputs, chunk_size),
+                has_next_page: false,
+                next_header_to_scan: vec![],
+            };
+            let v0_len = serde_json::to_vec(&v0.blocks).unwrap().len();
+            let v1_len = serde_json::to_vec(&SyncUtxosByBlockResponseV1::from(v0).blocks)
+                .unwrap()
+                .len();
+            assert!(
+                bound >= v0_len,
+                "{} outputs, {inputs} inputs: {bound} < {v0_len}",
+                outputs.len()
+            );
+            assert!(
+                bound >= v1_len,
+                "{} outputs, {inputs} inputs: {bound} < {v1_len}",
+                outputs.len()
+            );
+        }
+    }
+
+    /// Bounds of the blocks at these heights, as `fetch_utxos` computes them
+    fn block_bounds(blockchain: &crate::test_helpers::blockchain::TestBlockchain, heights: &[u64]) -> Vec<usize> {
+        heights
+            .iter()
+            .map(|height| {
+                let block = blockchain.db().fetch_block(*height, true).unwrap();
+                let body = &block.block().body;
+                let inputs = body
+                    .inputs()
+                    .iter()
+                    .map(|input| input.output_hash())
+                    .collect::<Vec<_>>();
+                block_response_bound(body.outputs(), &inputs, MAX_UTXO_CHUNK_SIZE)
+            })
+            .collect()
+    }
+
+    async fn fetch(
+        service: &Service<crate::test_helpers::blockchain::TempDatabase>,
+        start: Vec<u8>,
+    ) -> SyncUtxosByBlockResponseV0 {
+        service.fetch_utxos(sync_request(start, 100)).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn byte_budget_ends_the_response_at_a_block_boundary() {
+        use tari_transaction_components::{tari_amount::T, test_helpers::schema_to_transaction, txn_schema};
+
+        use crate::{consensus::BaseNodeConsensusManager, test_helpers::blockchain::TestBlockchain};
+
+        let rules = BaseNodeConsensusManager::builder(Network::LocalNet).build().unwrap();
+        let mut blockchain = TestBlockchain::create(rules);
+        let (block_a, coinbase_a) = blockchain.add_next_tip(block_spec!("A")).unwrap();
+        blockchain.add_next_tip(block_spec!("B")).unwrap();
+        // C has an input and several outputs
+        let schema = txn_schema!(from: vec![coinbase_a], to: vec![1 * T, 1 * T]);
+        let (txs, _) = schema_to_transaction(&[schema], &blockchain.km);
+        let txs = txs.iter().map(|t| (**t).clone()).collect();
+        let (block_c, _) = blockchain.add_next_tip(block_spec!("C", transactions: txs)).unwrap();
+        blockchain.add_next_tip(block_spec!("D")).unwrap();
+        let bounds = block_bounds(&blockchain, &[1, 2, 3, 4]);
+
+        let mut service = Service::new(
+            blockchain.db().clone().into(),
+            make_state_machine_handle(),
+            make_mempool_handle(),
+        );
+
+        // Everything fits
+        let resp = fetch(&service, block_a.hash().to_vec()).await;
+        let heights = resp.blocks.iter().map(|b| b.height).collect::<Vec<_>>();
+        assert_eq!(heights.first(), Some(&1));
+        assert_eq!(heights.last(), Some(&4));
+        assert!(resp.next_header_to_scan.is_empty());
+
+        // C does not fit after A and B: the response ends before it and the next one starts at it
+        service.max_response_bytes = bounds[0] + bounds[1] + bounds[2] - 1;
+        let resp = fetch(&service, block_a.hash().to_vec()).await;
+        assert!(resp.blocks.iter().all(|b| b.height <= 2), "no part of C is sent");
+        assert_eq!(resp.blocks.last().unwrap().height, 2);
+        assert_eq!(resp.next_header_to_scan, block_c.hash().to_vec());
+        assert!(!resp.has_next_page);
+        let mut heights = resp.blocks.iter().map(|b| b.height).collect::<Vec<_>>();
+
+        // The next request carries on from C with no gap or repeat
+        let resp = fetch(&service, resp.next_header_to_scan).await;
+        heights.extend(resp.blocks.iter().map(|b| b.height));
+        heights.dedup();
+        assert_eq!(heights, vec![1, 2, 3, 4]);
+        assert!(resp.next_header_to_scan.is_empty());
+        assert_eq!(resp.blocks.first().unwrap().height, 3);
+        assert_eq!(
+            resp.blocks.iter().filter(|b| b.height == 3).count(),
+            fetch(&service, block_c.hash().to_vec())
+                .await
+                .blocks
+                .iter()
+                .filter(|b| b.height == 3)
+                .count()
+        );
+
+        // A first block over the budget is sent whole
+        service.max_response_bytes = 1;
+        let resp = fetch(&service, block_c.hash().to_vec()).await;
+        assert!(resp.blocks.iter().all(|b| b.height == 3));
+        let outputs: usize = resp.blocks.iter().map(|b| b.outputs.len()).sum();
+        assert_eq!(outputs, block_c.block().body.outputs().len());
+        assert_eq!(
+            resp.next_header_to_scan,
+            blockchain.db().fetch_header(4).unwrap().unwrap().hash().to_vec()
+        );
+        assert!(!resp.has_next_page);
     }
 
     #[tokio::test]
