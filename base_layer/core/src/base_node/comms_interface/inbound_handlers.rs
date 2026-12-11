@@ -1015,14 +1015,14 @@ where B: BlockchainBackend + 'static
             .await?;
         // Whether the proof of work is checked against the block's own chain
         let mut own_chain_checked = true;
-        // The VM of a RandomX key that was not cached, cached only once the block's PoW passes
+        // The RandomXM key and VM, cached (if they are not already) only once the block's PoW passes
         let mut unpromoted_vm = None;
         let achieved = match new_block.header.pow_algo() {
             PowAlgorithm::RandomXM => {
-                let (achieved, unpromoted) = self
+                let (achieved, key, vm) = self
                     .monero_randomx_difficulty(&new_block.header, source_peer, tip_height, rules_height)
                     .await?;
-                unpromoted_vm = unpromoted;
+                unpromoted_vm = Some((key, vm));
                 achieved
             },
             PowAlgorithm::Sha3x => sha3x_difficulty(&new_block.header)?,
@@ -1098,15 +1098,15 @@ where B: BlockchainBackend + 'static
     }
 
     /// The gossip gate's merge mined difficulty. A key that is neither cached nor a recent seed of our chain is built
-    /// only for a block that passes `check_unknown_monero_key`. Any key without a cached VM is built outside the VM
-    /// cache: its VM is returned with the difficulty, for the caller to cache once the PoW passes.
+    /// only for a block that passes `check_unknown_monero_key`. A VM that is not cached is built outside the VM cache,
+    /// so the key and VM are returned with the difficulty for the caller to cache once the PoW passes.
     async fn monero_randomx_difficulty(
         &self,
         header: &BlockHeader,
         source_peer: &NodeId,
         tip_height: u64,
         rules_height: u64,
-    ) -> Result<(Difficulty, Option<(Vec<u8>, RandomXVMInstance)>), CommsInterfaceError> {
+    ) -> Result<(Difficulty, Vec<u8>, RandomXVMInstance), CommsInterfaceError> {
         let gen_hash = *self.consensus_manager.get_genesis_block().hash();
         let monero_pow_data = verify_header_at_rules_height(header, &gen_hash, &self.consensus_manager, rules_height)?;
         let key = monero_pow_data.randomx_key().to_vec();
@@ -1114,8 +1114,7 @@ where B: BlockchainBackend + 'static
             .consensus_manager
             .consensus_constants(tip_height)
             .max_randomx_seed_height();
-        let cached = self.randomx_factory.has_vm(&key);
-        let known = cached ||
+        let known = self.randomx_factory.has_vm(&key) ||
             self.blockchain_db
                 .fetch_monero_seed_height(key.clone())
                 .await?
@@ -1131,18 +1130,14 @@ where B: BlockchainBackend + 'static
         }
         // A RandomX VM build can take most of a second, so keep it off the tokio worker threads
         let randomx_factory = self.randomx_factory.clone();
-        let (achieved, key, vm) = task::spawn_blocking(move || {
-            let vm = if cached {
-                randomx_factory.create(&key, None, None)?
-            } else {
-                randomx_factory.create_unpromoted(&key)?
-            };
+        task::spawn_blocking(move || {
+            let vm = randomx_factory.create_unpromoted(&key)?;
             let achieved = monero_randomx_difficulty_with_vm(&monero_pow_data, &vm)?;
             Ok::<_, MergeMineError>((achieved, key, vm))
         })
         .await
-        .map_err(|e| CommsInterfaceError::InternalError(format!("RandomX difficulty task failed: {e}")))??;
-        Ok((achieved, (!cached).then_some((key, vm))))
+        .map_err(|e| CommsInterfaceError::InternalError(format!("RandomX difficulty task failed: {e}")))?
+        .map_err(Into::into)
     }
 
     async fn check_exists_and_not_bad_block(&self, block: FixedHash) -> Result<bool, CommsInterfaceError> {
@@ -2354,6 +2349,7 @@ mod test {
             rules: BaseNodeConsensusManager,
             tip: BlockHeader,
             factory: RandomXFactory,
+            builds: Arc<std::sync::atomic::AtomicUsize>,
         }
 
         /// Handlers on a chain of headers up to `TIP`, with both RandomX algorithms at `min_difficulty`, a factory
@@ -2406,6 +2402,7 @@ mod test {
             let (block_sender, _) = mpsc::unbounded_channel();
             let (connectivity, _) = create_connectivity_mock();
             let factory = RandomXFactory::new(max_vms);
+            let builds = factory.count_builds();
             let handlers = InboundNodeCommsHandlers::new(
                 block_event_sender,
                 db.into(),
@@ -2420,6 +2417,7 @@ mod test {
                 rules,
                 tip: chain.last().unwrap().header().clone(),
                 factory,
+                builds,
             }
         }
 
@@ -2496,6 +2494,11 @@ mod test {
                 NewBlock::from(&Block::new(header, AggregateBody::empty()))
             }
 
+            /// How many VMs the factory has started building
+            fn builds(&self) -> usize {
+                self.builds.load(std::sync::atomic::Ordering::SeqCst)
+            }
+
             fn checks_left(&self, peer: &NodeId) -> u32 {
                 self.handlers
                     .unknown_ancestry_randomx_checks
@@ -2524,7 +2527,7 @@ mod test {
                 .unwrap_err();
 
             assert_dropped_without_ban(&err);
-            assert!(!setup.factory.has_vm(&[1; 32]));
+            assert_eq!(setup.builds(), 0);
             assert_eq!(setup.checks_left(&peer), UNKNOWN_ANCESTRY_RANDOMX_CHECKS);
         }
 
@@ -2552,6 +2555,7 @@ mod test {
                 "{err:?}"
             );
             assert_eq!(err.get_ban_reason().unwrap().ban_duration, BanPeriod::Long);
+            assert_eq!(setup.builds(), 0);
             assert_eq!(setup.checks_left(&peer), UNKNOWN_ANCESTRY_RANDOMX_CHECKS);
         }
 
@@ -2571,6 +2575,7 @@ mod test {
 
             assert!(matches!(err, CommsInterfaceError::MergeMineError(_)), "{err:?}");
             assert!(err.get_ban_reason().is_some());
+            assert_eq!(setup.builds(), 0);
             assert_eq!(setup.checks_left(&peer), UNKNOWN_ANCESTRY_RANDOMX_CHECKS);
         }
 
@@ -2583,6 +2588,7 @@ mod test {
             for key in &cached {
                 setup.factory.create(key, None, None).unwrap();
             }
+            let prefilled = setup.builds();
             let peer = NodeId::default();
 
             for i in 1..=3u8 {
@@ -2606,6 +2612,7 @@ mod test {
                 assert!(cached.iter().all(|key| setup.factory.has_vm(key)));
             }
             assert_eq!(setup.factory.get_count().unwrap(), 2);
+            assert_eq!(setup.builds(), prefilled + 3);
             assert_eq!(setup.checks_left(&peer), UNKNOWN_ANCESTRY_RANDOMX_CHECKS - 3);
         }
 
@@ -2619,6 +2626,7 @@ mod test {
 
             setup.handlers.check_min_block_difficulty(&block, &peer).await.unwrap();
             assert!(setup.factory.has_vm(&[1; 32]));
+            assert_eq!(setup.builds(), 1);
             assert_eq!(setup.checks_left(&peer), UNKNOWN_ANCESTRY_RANDOMX_CHECKS - 1);
 
             setup
@@ -2630,7 +2638,7 @@ mod test {
 
             let gen_hash = *setup.rules.get_genesis_block().hash();
             monero_randomx_difficulty(&block.header, &setup.factory, &gen_hash, &setup.rules).unwrap();
-            assert_eq!(setup.factory.get_count().unwrap(), 1);
+            assert_eq!(setup.builds(), 1);
         }
 
         /// A seed our chain used recently builds without a check, even with the block's ancestry unknown, and is
@@ -2657,6 +2665,7 @@ mod test {
                 .check_min_block_difficulty(&setup.of_unknown_ancestry(recent), &peer)
                 .await
                 .unwrap();
+            assert_eq!(setup.builds(), 1);
             assert_eq!(setup.checks_left(&peer), UNKNOWN_ANCESTRY_RANDOMX_CHECKS);
 
             let err = setup
@@ -2665,11 +2674,13 @@ mod test {
                 .await
                 .unwrap_err();
             assert_dropped_without_ban(&err);
+            assert_eq!(setup.builds(), 1);
             setup
                 .handlers
                 .check_min_block_difficulty(&setup.on_tip(old), &peer)
                 .await
                 .unwrap();
+            assert_eq!(setup.builds(), 2);
             assert_eq!(setup.checks_left(&peer), UNKNOWN_ANCESTRY_RANDOMX_CHECKS - 1);
         }
 
@@ -2683,6 +2694,7 @@ mod test {
             for key in &cached {
                 setup.factory.create(key, None, None).unwrap();
             }
+            let prefilled = setup.builds();
             let peer = NodeId::default();
 
             let err = setup
@@ -2704,6 +2716,7 @@ mod test {
             assert!(!setup.factory.has_vm(&recent));
             assert!(cached.iter().all(|key| setup.factory.has_vm(key)));
             assert_eq!(setup.factory.get_count().unwrap(), 2);
+            assert_eq!(setup.builds(), prefilled + 1);
             assert_eq!(setup.checks_left(&peer), UNKNOWN_ANCESTRY_RANDOMX_CHECKS);
         }
 
@@ -2728,12 +2741,14 @@ mod test {
                     .await
                     .unwrap();
             }
+            let builds = setup.builds();
             let err = setup
                 .handlers
                 .check_min_block_difficulty(&tari_rx_block(), &peer)
                 .await
                 .unwrap_err();
             assert_dropped_without_ban(&err);
+            assert_eq!(setup.builds(), builds);
 
             for _ in 0..UNKNOWN_ANCESTRY_RANDOMX_CHECKS {
                 setup
@@ -2742,13 +2757,14 @@ mod test {
                     .await
                     .unwrap();
             }
+            let builds = setup.builds();
             let err = setup
                 .handlers
                 .check_min_block_difficulty(&setup.on_tip([2; 32]), &other_peer)
                 .await
                 .unwrap_err();
             assert_dropped_without_ban(&err);
-            assert!(!setup.factory.has_vm(&[2; 32]));
+            assert_eq!(setup.builds(), builds);
         }
     }
 

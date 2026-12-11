@@ -143,6 +143,12 @@ impl RandomXFactory {
         self.inner.promote(key, vm)
     }
 
+    /// Count the builds this factory starts from now on
+    #[cfg(test)]
+    pub(crate) fn count_builds(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        test::count_builds(self)
+    }
+
     /// Get the number of built VMs currently cached. Builds still in flight are not counted.
     pub fn get_count(&self) -> Result<usize, RandomXVMFactoryError> {
         Ok(self.inner.get_count())
@@ -789,7 +795,7 @@ mod test {
         assert!(factory.inner.vms.lock().unwrap().in_flight.is_empty());
     }
 
-    fn count_builds(factory: &RandomXFactory) -> Arc<AtomicUsize> {
+    pub(super) fn count_builds(factory: &RandomXFactory) -> Arc<AtomicUsize> {
         let builds = Arc::new(AtomicUsize::new(0));
         let builds_hook = builds.clone();
         set_hook(factory, move |_key| {
