@@ -32,7 +32,7 @@ pub use helpers::{
     extract_aux_merkle_root_from_block,
     insert_aux_chain_mr_and_info_into_block,
     monero_randomx_difficulty,
-    monero_randomx_difficulty_at_rules_height,
+    monero_randomx_difficulty_with_vm,
     serialize_monero_block_to_hex,
     tari_randomx_difficulty,
     verify_header,

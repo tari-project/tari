@@ -128,6 +128,21 @@ impl RandomXFactory {
         self.inner.create(key, cache, dataset)
     }
 
+    /// Whether a built VM for `key` is cached. A build still in flight does not count.
+    pub fn has_vm(&self, key: &[u8]) -> bool {
+        self.inner.has_vm(key)
+    }
+
+    /// Get the VM for `key` from the cache, or build it without adding it to the cache (see [`Self::promote`]).
+    pub fn create_unpromoted(&self, key: &[u8]) -> Result<RandomXVMInstance, RandomXVMFactoryError> {
+        self.inner.create_unpromoted(key)
+    }
+
+    /// Cache `vm` for `key` as the newest entry, unless the key is already cached
+    pub fn promote(&self, key: &[u8], vm: RandomXVMInstance) {
+        self.inner.promote(key, vm)
+    }
+
     /// Get the number of built VMs currently cached. Builds still in flight are not counted.
     pub fn get_count(&self) -> Result<usize, RandomXVMFactoryError> {
         Ok(self.inner.get_count())
@@ -194,21 +209,10 @@ impl RandomXFactoryInner {
         dataset: Option<RandomXDataset>,
     ) -> Result<RandomXVMInstance, RandomXVMFactoryError> {
         let cell = self.get_or_insert_cell(key);
-        // Concurrent callers for the same key wait here for the one build and all get its result, success or error.
-        let result = cell.get_or_init(|| {
-            let _permit = self.acquire_build_permit();
-            #[cfg(test)]
-            self.test_hooks.before_build(key)?;
-            // The cache and VM are not Send, so they are built on this thread and only shared once wrapped.
-            RandomXVMInstance::create(key, self.flags, cache, dataset)
-        });
-
+        let result = self.build(&cell, key, cache, dataset);
         let mut vms = self.vms.lock().unwrap_or_else(|e| e.into_inner());
-        // The build is done, so later callers find the cell in the LRU (or start afresh) rather than via `in_flight`
-        if vms.in_flight.get(key).is_some_and(|w| w.as_ptr() == Arc::as_ptr(&cell)) {
-            vms.in_flight.remove(key);
-        }
-        match result.clone() {
+        Self::remove_in_flight(&mut vms, key, &cell);
+        match result {
             Ok(vm) => {
                 // If this key was evicted while it was building, cache the finished VM again as the newest entry. A
                 // different cell for the key belongs to a newer caller and is left alone.
@@ -225,6 +229,67 @@ impl RandomXFactoryInner {
                 }
                 Err(err)
             },
+        }
+    }
+
+    /// As `create`, but a VM that is not cached yet is built without entering the LRU, so it evicts nothing. Callers
+    /// for the same key, through either function, share the one build.
+    pub(crate) fn create_unpromoted(&self, key: &[u8]) -> Result<RandomXVMInstance, RandomXVMFactoryError> {
+        let cell = {
+            let mut vms = self.vms.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, cell)) = vms.lru.get(key) {
+                cell.clone()
+            } else if let Some(cell) = vms.in_flight.get(key).and_then(Weak::upgrade) {
+                cell
+            } else {
+                vms.in_flight.retain(|_, w| w.strong_count() > 0);
+                let cell = VmCell::default();
+                vms.in_flight.insert(Vec::from(key), Arc::downgrade(&cell));
+                cell
+            }
+        };
+        let result = self.build(&cell, key, None, None);
+        Self::remove_in_flight(&mut self.vms.lock().unwrap_or_else(|e| e.into_inner()), key, &cell);
+        result
+    }
+
+    pub(crate) fn has_vm(&self, key: &[u8]) -> bool {
+        let vms = self.vms.lock().unwrap_or_else(|e| e.into_inner());
+        vms.lru
+            .get(key)
+            .is_some_and(|(_, cell)| matches!(cell.get(), Some(Ok(_))))
+    }
+
+    pub(crate) fn promote(&self, key: &[u8], vm: RandomXVMInstance) {
+        let mut vms = self.vms.lock().unwrap_or_else(|e| e.into_inner());
+        if !vms.lru.contains_key(key) {
+            self.insert_newest(&mut vms.lru, key, Arc::new(OnceCell::with_value(Ok(vm))));
+        }
+    }
+
+    /// Run the one build for `cell`. Concurrent callers for the same cell wait here for it and all get its result,
+    /// success or error.
+    fn build(
+        &self,
+        cell: &VmCell,
+        key: &[u8],
+        cache: Option<RandomXCache>,
+        dataset: Option<RandomXDataset>,
+    ) -> Result<RandomXVMInstance, RandomXVMFactoryError> {
+        cell.get_or_init(|| {
+            let _permit = self.acquire_build_permit();
+            #[cfg(test)]
+            self.test_hooks.before_build(key)?;
+            // The cache and VM are not Send, so they are built on this thread and only shared once wrapped.
+            RandomXVMInstance::create(key, self.flags, cache, dataset)
+        })
+        .clone()
+    }
+
+    /// The build is done, so later callers find the cell in the LRU (or start afresh) rather than via `in_flight`
+    fn remove_in_flight(vms: &mut VmMaps, key: &[u8], cell: &VmCell) {
+        if vms.in_flight.get(key).is_some_and(|w| w.as_ptr() == Arc::as_ptr(cell)) {
+            vms.in_flight.remove(key);
         }
     }
 
@@ -721,6 +786,204 @@ mod test {
         assert!(builder_1.join().unwrap().is_err());
         assert!(builder_2.join().unwrap().is_err());
         assert_eq!(factory.get_count().unwrap(), 1);
+        assert!(factory.inner.vms.lock().unwrap().in_flight.is_empty());
+    }
+
+    fn count_builds(factory: &RandomXFactory) -> Arc<AtomicUsize> {
+        let builds = Arc::new(AtomicUsize::new(0));
+        let builds_hook = builds.clone();
+        set_hook(factory, move |_key| {
+            builds_hook.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        builds
+    }
+
+    fn lru_keys(factory: &RandomXFactory) -> HashMap<Vec<u8>, Instant> {
+        let vms = factory.inner.vms.lock().unwrap();
+        vms.lru.iter().map(|(k, (i, _))| (k.clone(), *i)).collect()
+    }
+
+    #[test]
+    fn unpromoted_build_leaves_the_cache_alone() {
+        let factory = RandomXFactory::new(2);
+        factory.create(b"key-a", None, None).unwrap();
+        factory.create(b"key-b", None, None).unwrap();
+        let before = lru_keys(&factory);
+
+        let vm = factory.create_unpromoted(b"key-c").unwrap();
+        vm.calculate_hash(b"hashme").unwrap();
+
+        assert_eq!(lru_keys(&factory), before);
+        assert!(!factory.has_vm(b"key-c"));
+        assert!(factory.has_vm(b"key-a") && factory.has_vm(b"key-b"));
+        assert!(factory.inner.vms.lock().unwrap().in_flight.is_empty());
+    }
+
+    #[test]
+    fn promote_caches_the_vm_and_evicts_the_oldest() {
+        let factory = RandomXFactory::new(2);
+        factory.create(b"key-a", None, None).unwrap();
+        factory.create(b"key-b", None, None).unwrap();
+        let vm = factory.create_unpromoted(b"key-c").unwrap();
+
+        factory.promote(b"key-c", vm.clone());
+        assert!(factory.has_vm(b"key-c"));
+        assert!(!factory.has_vm(b"key-a"));
+        assert!(factory.has_vm(b"key-b"));
+        assert_eq!(factory.get_count().unwrap(), 2);
+
+        // A cached key is not replaced, and later callers get the promoted VM without a build
+        let other = RandomXFactory::new(1).create_unpromoted(b"key-c").unwrap();
+        factory.promote(b"key-c", other);
+        let builds = count_builds(&factory);
+        let cached = factory.create(b"key-c", None, None).unwrap();
+        assert!(Arc::ptr_eq(&cached.instance, &vm.instance));
+        assert_eq!(builds.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn unpromoted_cache_hit_returns_the_cached_vm() {
+        let factory = RandomXFactory::new(2);
+        let vm = factory.create(b"key-a", None, None).unwrap();
+        let builds = count_builds(&factory);
+
+        let hit = factory.create_unpromoted(b"key-a").unwrap();
+        assert!(Arc::ptr_eq(&hit.instance, &vm.instance));
+        assert_eq!(builds.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn one_unpromoted_build_per_key() {
+        const CALLERS: usize = 8;
+        let factory = RandomXFactory::new(5);
+        let builds = count_builds(&factory);
+
+        let barrier = Arc::new(Barrier::new(CALLERS));
+        let callers = (0..CALLERS)
+            .map(|_| {
+                let factory = factory.clone();
+                let barrier = barrier.clone();
+                thread::spawn(move || {
+                    barrier.wait();
+                    factory.create_unpromoted(b"shared-key").unwrap()
+                })
+            })
+            .collect::<Vec<_>>();
+        let vms = callers.into_iter().map(|c| c.join().unwrap()).collect::<Vec<_>>();
+
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        let first = vms.first().unwrap();
+        assert!(vms.iter().all(|vm| Arc::ptr_eq(&vm.instance, &first.instance)));
+        assert_eq!(factory.get_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn create_joins_an_unpromoted_build() {
+        let factory = RandomXFactory::new(2);
+        let builds = Arc::new(AtomicUsize::new(0));
+        let builds_hook = builds.clone();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        set_hook(&factory, move |_key| {
+            // Only the first build blocks, so a second build would show up in the counter, not hang
+            if builds_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                entered_tx.send(()).unwrap();
+                release_rx.lock().unwrap().recv().unwrap();
+            }
+            Ok(())
+        });
+
+        let unpromoted = {
+            let factory = factory.clone();
+            thread::spawn(move || factory.create_unpromoted(b"key-k"))
+        };
+        entered_rx.recv().unwrap();
+        let unpromoted_cell = factory
+            .inner
+            .vms
+            .lock()
+            .unwrap()
+            .in_flight
+            .get(b"key-k".as_slice())
+            .and_then(Weak::upgrade)
+            .unwrap();
+        assert!(factory.inner.vms.lock().unwrap().lru.is_empty());
+
+        let promoted = {
+            let factory = factory.clone();
+            thread::spawn(move || factory.create(b"key-k", None, None))
+        };
+        // The plain caller puts the running build's cell into the LRU rather than starting another
+        loop {
+            let cell = factory
+                .inner
+                .vms
+                .lock()
+                .unwrap()
+                .lru
+                .get(b"key-k".as_slice())
+                .map(|(_, c)| c.clone());
+            if let Some(cell) = cell {
+                assert!(Arc::ptr_eq(&cell, &unpromoted_cell));
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(unpromoted_cell);
+
+        release_tx.send(()).unwrap();
+        let vm_1 = unpromoted.join().unwrap().unwrap();
+        let vm_2 = promoted.join().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&vm_1.instance, &vm_2.instance));
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert!(factory.has_vm(b"key-k"));
+        assert!(factory.inner.vms.lock().unwrap().in_flight.is_empty());
+    }
+
+    #[test]
+    fn unpromoted_and_cached_builds_share_the_cap() {
+        let factory = RandomXFactory::new(4);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        set_hook(&factory, move |_key| {
+            entered_tx.send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+            Err(injected_error())
+        });
+
+        let builders = (0..4)
+            .map(|i| {
+                let factory = factory.clone();
+                thread::spawn(move || {
+                    let key = format!("key-{i}");
+                    if i % 2 == 0 {
+                        factory.create_unpromoted(key.as_bytes())
+                    } else {
+                        factory.create(key.as_bytes(), None, None)
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for _ in 0..MAX_CONCURRENT_BUILDS {
+            entered_rx.recv().unwrap();
+        }
+        assert!(entered_rx.recv_timeout(Duration::from_millis(500)).is_err());
+
+        for _ in 0..4 {
+            release_tx.send(()).unwrap();
+        }
+        for builder in builders {
+            assert!(builder.join().unwrap().is_err());
+        }
+        assert_eq!(
+            factory.inner.test_hooks.max_builds_in_flight.load(Ordering::SeqCst),
+            MAX_CONCURRENT_BUILDS
+        );
+        assert_eq!(factory.get_count().unwrap(), 0);
         assert!(factory.inner.vms.lock().unwrap().in_flight.is_empty());
     }
 }

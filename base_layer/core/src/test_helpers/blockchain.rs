@@ -662,8 +662,8 @@ impl BlockchainBackend for TempDatabase {
             .delete_oldest_orphans(horizon_height, orphan_storage_capacity)
     }
 
-    fn fetch_monero_seed_first_seen_height(&self, seed: &[u8]) -> Result<u64, ChainStorageError> {
-        self.db.as_ref().unwrap().fetch_monero_seed_first_seen_height(seed)
+    fn fetch_monero_seed_height(&self, seed: &[u8]) -> Result<Option<u64>, ChainStorageError> {
+        self.db.as_ref().unwrap().fetch_monero_seed_height(seed)
     }
 
     fn fetch_horizon_data(&self) -> Result<Option<HorizonData>, ChainStorageError> {
