@@ -81,6 +81,9 @@ where TKeyManagerInterface: TransactionKeyManagerInterface
         TransactionBuilderError,
     > {
         validate_multisig_threshold(party_number, public_keys.len())?;
+        if recipient.public_view_key().is_none() {
+            return Err(TransactionBuilderError::InvalidAddressNoViewKey);
+        }
 
         let mut message = Box::new([0u8; 32]);
         rand::rng().fill_bytes(message.as_mut());
@@ -140,6 +143,9 @@ where TKeyManagerInterface: TransactionKeyManagerInterface
         // `CheckMultiSigVerify` consumes exactly `m` signatures; any extra would fail the spend with
         // NonUnitLengthStack.
         validate_multisig_spend_signature_count(output.script(), signatures.len())?;
+        if recipient.public_view_key().is_none() {
+            return Err(TransactionBuilderError::InvalidAddressNoViewKey);
+        }
 
         let mut input_stack = ExecutionStack::default();
         for sig in signatures {
@@ -184,7 +190,7 @@ where TKeyManagerInterface: TransactionKeyManagerInterface
         // match the fee it settled on.
         let payment_id = addressed_output_memo(MemoField::default(), recipient.clone(), fee, TxType::PaymentToOther)?;
 
-        if fee > amount {
+        if fee >= amount {
             return Err(TransactionError::BuilderError(format!(
                 "insufficient funds: fee: {}, amount: {}",
                 fee, amount
@@ -195,6 +201,12 @@ where TKeyManagerInterface: TransactionKeyManagerInterface
         let total_amount = amount
             .checked_sub(fee)
             .ok_or(TransactionError::BuilderError("Amount too small to cover fee".into()))?;
+        if fee > total_amount {
+            return Err(TransactionBuilderError::FeeGreaterThanAmount {
+                fee,
+                sent: total_amount,
+            });
+        }
 
         tx_builder.with_input(input_wallet_output)?;
         tx_builder.with_fee_per_gram(fee_per_gram);
@@ -396,5 +408,542 @@ mod test {
             spend_err.to_string().contains("expected exactly 1, got 2"),
             "expected excess signatures to be rejected, got {spend_err:?}"
         );
+    }
+
+    #[derive(Clone)]
+    struct CountingKeyManager {
+        inner: KeyManager,
+        script_offset_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::key_manager::SecretTransactionKeyManagerInterface for CountingKeyManager {
+        fn get_private_key(
+            &self,
+            key_id: &crate::key_manager::TariKeyId,
+        ) -> Result<tari_common_types::types::PrivateKey, crate::key_manager::error::KeyManagerError> {
+            self.inner.get_private_key(key_id)
+        }
+    }
+
+    impl TransactionKeyManagerInterface for CountingKeyManager {
+        fn get_random_key(
+            &self,
+            encryption_key: Option<crate::key_manager::TariKeyId>,
+            ledger_key: Option<minotari_ledger_wallet_common::common_types::LedgerKeyBranch>,
+        ) -> Result<crate::key_manager::TariKeyAndId, crate::key_manager::error::KeyManagerError> {
+            self.inner.get_random_key(encryption_key, ledger_key)
+        }
+
+        fn reserve_ephemeral_nonce(
+            &self,
+        ) -> Result<crate::key_manager::TariKeyAndId, crate::key_manager::error::KeyManagerError> {
+            self.inner.reserve_ephemeral_nonce()
+        }
+
+        fn get_public_key_at_key_id(
+            &self,
+            key_id: &crate::key_manager::TariKeyId,
+        ) -> Result<tari_common_types::types::CompressedPublicKey, crate::key_manager::error::KeyManagerError> {
+            self.inner.get_public_key_at_key_id(key_id)
+        }
+
+        fn create_encrypted_key(
+            &self,
+            private_key: tari_common_types::types::PrivateKey,
+            encryption_key: Option<crate::key_manager::TariKeyId>,
+        ) -> Result<crate::key_manager::TariKeyId, crate::key_manager::error::KeyManagerError> {
+            self.inner.create_encrypted_key(private_key, encryption_key)
+        }
+
+        fn get_commitment(
+            &self,
+            commitment_mask_key_id: &crate::key_manager::TariKeyId,
+            value: &tari_common_types::types::PrivateKey,
+        ) -> Result<tari_common_types::types::CompressedCommitment, crate::key_manager::error::KeyManagerError>
+        {
+            self.inner.get_commitment(commitment_mask_key_id, value)
+        }
+
+        fn verify_mask(
+            &self,
+            commitment: &tari_common_types::types::CompressedCommitment,
+            commitment_mask_key_id: &crate::key_manager::TariKeyId,
+            value: u64,
+        ) -> Result<(), crate::key_manager::error::KeyManagerError> {
+            self.inner.verify_mask(commitment, commitment_mask_key_id, value)
+        }
+
+        fn get_view_key(&self) -> crate::key_manager::TariKeyAndId {
+            self.inner.get_view_key()
+        }
+
+        fn get_payload_auth_key(&self) -> Option<u64> {
+            self.inner.get_payload_auth_key()
+        }
+
+        fn derive_payload_auth_public_key(
+            &self,
+            index: u64,
+        ) -> Result<tari_common_types::types::CompressedPublicKey, crate::key_manager::error::KeyManagerError> {
+            self.inner.derive_payload_auth_public_key(index)
+        }
+
+        fn is_ledger(&self) -> bool {
+            self.inner.is_ledger()
+        }
+
+        fn get_private_view_key(&self) -> tari_common_types::types::PrivateKey {
+            self.inner.get_private_view_key()
+        }
+
+        fn get_spend_key(&self) -> crate::key_manager::TariKeyAndId {
+            self.inner.get_spend_key()
+        }
+
+        fn get_next_commitment_mask_and_script_key(
+            &self,
+        ) -> Result<
+            (crate::key_manager::TariKeyAndId, crate::key_manager::TariKeyAndId),
+            crate::key_manager::error::KeyManagerError,
+        > {
+            self.inner.get_next_commitment_mask_and_script_key()
+        }
+
+        fn find_script_key_id_from_commitment_mask_key_id(
+            &self,
+            commitment_mask_key_id: &crate::key_manager::TariKeyId,
+            public_script_key: Option<&tari_common_types::types::CompressedPublicKey>,
+        ) -> Result<Option<crate::key_manager::TariKeyId>, crate::key_manager::error::KeyManagerError> {
+            self.inner
+                .find_script_key_id_from_commitment_mask_key_id(commitment_mask_key_id, public_script_key)
+        }
+
+        fn get_diffie_hellman_shared_secret(
+            &self,
+            secret_key_id: &crate::key_manager::TariKeyId,
+            public_key: &tari_common_types::types::CompressedPublicKey,
+        ) -> Result<tari_common_types::types::CompressedPublicKey, crate::key_manager::error::KeyManagerError> {
+            self.inner.get_diffie_hellman_shared_secret(secret_key_id, public_key)
+        }
+
+        fn construct_range_proof(
+            &self,
+            commitment_mask_key_id: &crate::key_manager::TariKeyId,
+            value: u64,
+            min_value: u64,
+        ) -> Result<tari_common_types::types::RangeProof, crate::key_manager::error::KeyManagerError> {
+            self.inner
+                .construct_range_proof(commitment_mask_key_id, value, min_value)
+        }
+
+        fn get_script_signature(
+            &self,
+            script_key_id: &crate::key_manager::TariKeyId,
+            commitment_mask_key_id: &crate::key_manager::TariKeyId,
+            value: &tari_common_types::types::PrivateKey,
+            txi_version: crate::transaction_components::TransactionInputVersion,
+            script_message: &[u8; 32],
+        ) -> Result<tari_common_types::types::ComAndPubSignature, crate::key_manager::error::KeyManagerError> {
+            self.inner.get_script_signature(
+                script_key_id,
+                commitment_mask_key_id,
+                value,
+                txi_version,
+                script_message,
+            )
+        }
+
+        fn get_partial_script_signature(
+            &self,
+            commitment_mask_id: &crate::key_manager::TariKeyId,
+            value: &tari_common_types::types::PrivateKey,
+            txi_version: crate::transaction_components::TransactionInputVersion,
+            ephemeral_pubkey: &tari_common_types::types::CompressedPublicKey,
+            script_public_key: &tari_common_types::types::CompressedPublicKey,
+            script_message: &[u8; 32],
+        ) -> Result<tari_common_types::types::ComAndPubSignature, crate::key_manager::error::KeyManagerError> {
+            self.inner.get_partial_script_signature(
+                commitment_mask_id,
+                value,
+                txi_version,
+                ephemeral_pubkey,
+                script_public_key,
+                script_message,
+            )
+        }
+
+        fn get_partial_txo_kernel_signature(
+            &self,
+            commitment_mask_key_id: &crate::key_manager::TariKeyId,
+            nonce_id: &crate::key_manager::TariKeyId,
+            total_nonce: &tari_common_types::types::CompressedPublicKey,
+            total_excess: &tari_common_types::types::CompressedPublicKey,
+            kernel_version: crate::transaction_components::TransactionKernelVersion,
+            kernel_message: &[u8; 32],
+            kernel_features: &crate::transaction_components::KernelFeatures,
+            txo_type: crate::key_manager::TxoStage,
+        ) -> Result<tari_common_types::types::CompressedSignature, crate::key_manager::error::KeyManagerError> {
+            self.inner.get_partial_txo_kernel_signature(
+                commitment_mask_key_id,
+                nonce_id,
+                total_nonce,
+                total_excess,
+                kernel_version,
+                kernel_message,
+                kernel_features,
+                txo_type,
+            )
+        }
+
+        fn get_txo_kernel_signature_excess_with_offset(
+            &self,
+            commitment_mask_key_id: &crate::key_manager::TariKeyId,
+            nonce: &crate::key_manager::TariKeyId,
+        ) -> Result<tari_common_types::types::CompressedPublicKey, crate::key_manager::error::KeyManagerError> {
+            self.inner
+                .get_txo_kernel_signature_excess_with_offset(commitment_mask_key_id, nonce)
+        }
+
+        fn get_txo_private_kernel_offset(
+            &self,
+            commitment_mask_key_id: &crate::key_manager::TariKeyId,
+            nonce_id: &crate::key_manager::TariKeyId,
+        ) -> Result<tari_common_types::types::PrivateKey, crate::key_manager::error::KeyManagerError> {
+            self.inner
+                .get_txo_private_kernel_offset(commitment_mask_key_id, nonce_id)
+        }
+
+        fn encrypt_data_for_recovery(
+            &self,
+            commitment_mask_key_id: &crate::key_manager::TariKeyId,
+            custom_recovery_key_id: Option<&crate::key_manager::TariKeyId>,
+            value: u64,
+            payment_id: MemoField,
+        ) -> Result<crate::transaction_components::EncryptedData, crate::key_manager::error::KeyManagerError> {
+            self.inner
+                .encrypt_data_for_recovery(commitment_mask_key_id, custom_recovery_key_id, value, payment_id)
+        }
+
+        fn try_output_key_recovery(
+            &self,
+            commitment: &tari_common_types::types::CompressedCommitment,
+            encrypted_data: &crate::transaction_components::EncryptedData,
+            sender_offset_public_key: &tari_common_types::types::CompressedPublicKey,
+        ) -> Result<
+            Option<(
+                crate::key_manager::TariKeyId,
+                MicroMinotari,
+                MemoField,
+                crate::key_manager::RecoveryProvenance,
+            )>,
+            crate::key_manager::error::KeyManagerError,
+        > {
+            self.inner
+                .try_output_key_recovery(commitment, encrypted_data, sender_offset_public_key)
+        }
+
+        fn is_this_output_ours(
+            &self,
+            commitment: &tari_common_types::types::CompressedCommitment,
+            encrypted_data: &crate::transaction_components::EncryptedData,
+            custom_recovery_key_id: Option<tari_common_types::types::PrivateKey>,
+        ) -> Result<bool, crate::key_manager::error::KeyManagerError> {
+            self.inner
+                .is_this_output_ours(commitment, encrypted_data, custom_recovery_key_id)
+        }
+
+        fn get_script_offset(
+            &self,
+            script_key_ids: &[crate::key_manager::TariKeyId],
+            sender_offset_key_count: usize,
+        ) -> Result<
+            (
+                tari_common_types::types::PrivateKey,
+                Vec<crate::key_manager::TariKeyAndId>,
+            ),
+            crate::key_manager::error::KeyManagerError,
+        > {
+            self.script_offset_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.get_script_offset(script_key_ids, sender_offset_key_count)
+        }
+
+        fn get_metadata_signature(
+            &self,
+            commitment_mask_key_id: &crate::key_manager::TariKeyId,
+            value_as_private_key: &tari_common_types::types::PrivateKey,
+            sender_offset_key_id: &crate::key_manager::TariKeyId,
+            txo_version: crate::transaction_components::TransactionOutputVersion,
+            metadata_signature_message: &[u8; 32],
+            range_proof_type: crate::transaction_components::RangeProofType,
+        ) -> Result<tari_common_types::types::ComAndPubSignature, crate::key_manager::error::KeyManagerError> {
+            self.inner.get_metadata_signature(
+                commitment_mask_key_id,
+                value_as_private_key,
+                sender_offset_key_id,
+                txo_version,
+                metadata_signature_message,
+                range_proof_type,
+            )
+        }
+
+        fn get_metadata_signature_user_verified(
+            &self,
+            commitment_mask_key_id: &crate::key_manager::TariKeyId,
+            value: MicroMinotari,
+            sender_offset_key_id: &crate::key_manager::TariKeyId,
+            txo_version: crate::transaction_components::TransactionOutputVersion,
+            features: &OutputFeatures,
+            covenant: &crate::transaction_components::covenants::Covenant,
+            encrypted_data: &crate::transaction_components::EncryptedData,
+            minimum_value_promise: MicroMinotari,
+            script: &TariScript,
+            receiver_address: &TariAddress,
+        ) -> Result<tari_common_types::types::ComAndPubSignature, crate::key_manager::error::KeyManagerError> {
+            self.inner.get_metadata_signature_user_verified(
+                commitment_mask_key_id,
+                value,
+                sender_offset_key_id,
+                txo_version,
+                features,
+                covenant,
+                encrypted_data,
+                minimum_value_promise,
+                script,
+                receiver_address,
+            )
+        }
+
+        fn sign_message_with_spend_key(
+            &self,
+            message: &[u8],
+            sender_offset_pub_key: Option<&tari_common_types::types::CompressedPublicKey>,
+        ) -> Result<tari_common_types::types::WalletMessageSchnorrSignature, crate::key_manager::error::KeyManagerError>
+        {
+            self.inner.sign_message_with_spend_key(message, sender_offset_pub_key)
+        }
+
+        fn sign_script_message(
+            &self,
+            private_key_id: &crate::key_manager::TariKeyId,
+            challenge: &[u8],
+        ) -> Result<CompressedCheckSigSchnorrSignature, crate::key_manager::error::KeyManagerError> {
+            self.inner.sign_script_message(private_key_id, challenge)
+        }
+
+        fn sign_script_message_with_spend_key_trusted(
+            &self,
+            message: &[u8],
+            sender_offset_pub_key: Option<&tari_common_types::types::CompressedPublicKey>,
+        ) -> Result<CompressedCheckSigSchnorrSignature, crate::key_manager::error::KeyManagerError> {
+            self.inner
+                .sign_script_message_with_spend_key_trusted(message, sender_offset_pub_key)
+        }
+
+        fn sign_with_nonce_and_challenge(
+            &self,
+            private_key_id: &crate::key_manager::TariKeyId,
+            nonce_key_id: &crate::key_manager::TariKeyId,
+            challenge: &[u8; 64],
+        ) -> Result<tari_common_types::types::CompressedSignature, crate::key_manager::error::KeyManagerError> {
+            self.inner
+                .sign_with_nonce_and_challenge(private_key_id, nonce_key_id, challenge)
+        }
+
+        fn get_receiver_partial_metadata_signature(
+            &self,
+            commitment_mask_key_id: &crate::key_manager::TariKeyId,
+            value: &tari_common_types::types::PrivateKey,
+            sender_offset_public_key: &tari_common_types::types::CompressedPublicKey,
+            ephemeral_pubkey: &tari_common_types::types::CompressedPublicKey,
+            txo_version: crate::transaction_components::TransactionOutputVersion,
+            metadata_signature_message: &[u8; 32],
+            range_proof_type: crate::transaction_components::RangeProofType,
+        ) -> Result<tari_common_types::types::ComAndPubSignature, crate::key_manager::error::KeyManagerError> {
+            self.inner.get_receiver_partial_metadata_signature(
+                commitment_mask_key_id,
+                value,
+                sender_offset_public_key,
+                ephemeral_pubkey,
+                txo_version,
+                metadata_signature_message,
+                range_proof_type,
+            )
+        }
+
+        fn get_sender_partial_metadata_signature(
+            &self,
+            ephemeral_private_nonce_id: &crate::key_manager::TariKeyAndId,
+            sender_offset_key_id: &crate::key_manager::TariKeyAndId,
+            commitment: &tari_common_types::types::CompressedCommitment,
+            ephemeral_commitment: &tari_common_types::types::CompressedCommitment,
+            txo_version: crate::transaction_components::TransactionOutputVersion,
+            metadata_signature_message: &[u8; 32],
+        ) -> Result<tari_common_types::types::ComAndPubSignature, crate::key_manager::error::KeyManagerError> {
+            self.inner.get_sender_partial_metadata_signature(
+                ephemeral_private_nonce_id,
+                sender_offset_key_id,
+                commitment,
+                ephemeral_commitment,
+                txo_version,
+                metadata_signature_message,
+            )
+        }
+
+        fn generate_burn_claim_signature(
+            &self,
+            commitment_mask_key_id: &crate::key_manager::TariKeyId,
+            amount: u64,
+            claim_public_key: &tari_common_types::types::CompressedPublicKey,
+            sidechain_id: Option<&tari_common_types::types::CompressedPublicKey>,
+        ) -> Result<tari_common_types::types::CompressedSignature, crate::key_manager::error::KeyManagerError> {
+            self.inner
+                .generate_burn_claim_signature(commitment_mask_key_id, amount, claim_public_key, sidechain_id)
+        }
+
+        fn derive_burn_sender_offset_key(
+            &self,
+            commitment_mask_key_id: &crate::key_manager::TariKeyId,
+        ) -> Result<crate::key_manager::TariKeyAndId, crate::key_manager::error::KeyManagerError> {
+            self.inner.derive_burn_sender_offset_key(commitment_mask_key_id)
+        }
+
+        fn compute_stealth_claim_public_key(
+            &self,
+            sender_offset_key_id: &crate::key_manager::TariKeyId,
+            account_public_key: &tari_common_types::types::CompressedPublicKey,
+        ) -> Result<tari_common_types::types::CompressedPublicKey, crate::key_manager::error::KeyManagerError> {
+            self.inner
+                .compute_stealth_claim_public_key(sender_offset_key_id, account_public_key)
+        }
+
+        fn stealth_address_script_spending_key(
+            &self,
+            commitment_mask_key_id: &crate::key_manager::TariKeyId,
+            spend_key: &tari_common_types::types::CompressedPublicKey,
+        ) -> Result<tari_common_types::types::CompressedPublicKey, crate::key_manager::error::KeyManagerError> {
+            self.inner
+                .stealth_address_script_spending_key(commitment_mask_key_id, spend_key)
+        }
+    }
+
+    fn make_multisig_input<KM: TransactionKeyManagerInterface>(
+        key_manager: &KM,
+        amount: MicroMinotari,
+    ) -> crate::transaction_components::WalletOutput {
+        let (commitment_mask, script_key) = key_manager.get_next_commitment_mask_and_script_key().unwrap();
+        let party_key = key_manager.get_random_key(None, None).unwrap();
+        let sender_offset = key_manager.get_random_key(None, None).unwrap();
+        let script = TariScript::new(vec![
+            Opcode::CheckMultiSigVerify(1, 1, vec![party_key.pub_key], Box::new([0u8; 32])),
+            Opcode::PushPubKey(Box::new(script_key.pub_key)),
+        ])
+        .unwrap();
+        WalletOutputBuilder::new(amount, commitment_mask.key_id)
+            .with_script(script)
+            .with_features(OutputFeatures::default())
+            .with_input_data(ExecutionStack::default())
+            .encrypt_data_for_recovery(key_manager, None, MemoField::default())
+            .unwrap()
+            .with_script_key(script_key.key_id)
+            .with_sender_offset_public_key(sender_offset.pub_key)
+            .sign_metadata_signature(key_manager, &sender_offset.key_id)
+            .unwrap()
+            .try_build(key_manager)
+            .unwrap()
+    }
+
+    #[test]
+    fn multisig_session_refuses_single_address_and_fee_dominated_spend_before_reserving_keys() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let rules = create_consensus_manager();
+        let consensus_constants = rules.consensus_constants(0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let key_manager = CountingKeyManager {
+            inner: KeyManager::new_random().unwrap(),
+            script_offset_calls: calls.clone(),
+        };
+        let recipient_km = KeyManager::new_random().unwrap();
+        let single_recipient = TariAddress::new_single_address(
+            recipient_km.get_spend_key().pub_key,
+            Network::LocalNet,
+            TariAddressFeatures::create_one_sided_only(),
+        )
+        .unwrap();
+        let dual_recipient = TariAddress::new_dual_address(
+            recipient_km.get_view_key().pub_key,
+            recipient_km.get_spend_key().pub_key,
+            Network::LocalNet,
+            TariAddressFeatures::create_one_sided_only(),
+            None,
+        )
+        .unwrap();
+
+        // 1. Single address recipient on spend_multisig_utxo must fail before reserving keys
+        let session = MultisigSession::new(key_manager.clone());
+        let err = session
+            .spend_multisig_utxo(
+                vec![CompressedCheckSigSchnorrSignature::default()],
+                single_recipient.clone(),
+                make_multisig_input(&key_manager, MicroMinotari(100_000)),
+                consensus_constants,
+            )
+            .unwrap_err();
+        assert!(matches!(err, crate::TransactionBuilderError::InvalidAddressNoViewKey));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // 2. Spend where amount == fee (0 recipient amount) or fee > recipient amount must fail before reserving keys
+        let (_, _, settled_amount) = session
+            .spend_multisig_utxo(
+                vec![CompressedCheckSigSchnorrSignature::default()],
+                dual_recipient.clone(),
+                make_multisig_input(&key_manager, MicroMinotari(100_000)),
+                consensus_constants,
+            )
+            .unwrap();
+        let exact_fee = MicroMinotari(100_000).saturating_sub(settled_amount);
+        calls.store(0, Ordering::SeqCst);
+        for too_small in [exact_fee, exact_fee.saturating_add(MicroMinotari(1))] {
+            assert!(
+                session
+                    .spend_multisig_utxo(
+                        vec![CompressedCheckSigSchnorrSignature::default()],
+                        dual_recipient.clone(),
+                        make_multisig_input(&key_manager, too_small),
+                        consensus_constants,
+                    )
+                    .is_err()
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+
+        // 3. Single address recipient on create_deposit_multisig_transaction must fail before reserving keys
+        let mut tx_builder =
+            TransactionBuilder::new(consensus_constants.clone(), key_manager.clone(), Network::LocalNet).unwrap();
+        tx_builder
+            .with_input(make_multisig_input(&key_manager, MicroMinotari(100_000)))
+            .unwrap();
+        tx_builder.with_fee_per_gram(MicroMinotari(1));
+        let mut deposit_session = MultisigSession::new(key_manager.clone());
+        let future = deposit_session.create_deposit_multisig_transaction(
+            MicroMinotari(1_000),
+            1,
+            vec![recipient_km.get_spend_key().pub_key],
+            single_recipient,
+            tx_builder,
+            Uuid::nil(),
+        );
+        let Poll::Ready(res) = pin!(future).poll(&mut Context::from_waker(Waker::noop())) else {
+            panic!("deposit to single address did not settle immediately");
+        };
+        assert!(matches!(
+            res.unwrap_err(),
+            crate::TransactionBuilderError::InvalidAddressNoViewKey
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 }
