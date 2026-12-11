@@ -28,7 +28,7 @@ use clap::Parser;
 use futures::TryFutureExt;
 use log::*;
 use minotari_app_grpc::{
-    authentication::ServerAuthenticationInterceptor,
+    authentication::GrpcAuthLayer,
     tari_rpc::{GetBalanceRequest, wallet_server::Wallet},
     tls::identity::read_identity,
 };
@@ -44,7 +44,6 @@ use tari_transaction_components::key_manager::TransactionKeyManagerInterface;
 use tokio::{runtime::Handle, sync::broadcast};
 use tonic::{
     Request,
-    codegen::InterceptedService,
     transport::{Identity, Server, ServerTlsConfig},
 };
 use tui::backend::CrosstermBackend;
@@ -500,13 +499,13 @@ async fn run_grpc(
 
     info!(target: LOG_TARGET, "Starting GRPC on {grpc_listener_addr}");
     let address = multiaddr_to_socketaddr(&grpc_listener_addr).map_err(|e| e.to_string())?;
-    let auth = ServerAuthenticationInterceptor::new(auth_config)
-        .ok_or("Unable to prepare server gRPC authentication".to_string())?;
+    let auth_layer = GrpcAuthLayer::new_without_health(auth_config)
+        .ok_or_else(|| "Unable to prepare server gRPC authentication".to_string())?;
 
     let sized_server = minotari_app_grpc::tari_rpc::wallet_server::WalletServer::new(grpc)
         .max_decoding_message_size(MAX_GRPC_MESSAGE_SIZE)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_SIZE);
-    let service = InterceptedService::new(sized_server, auth);
+    let service = auth_layer.wrap(sized_server);
 
     let mut server_builder = if let Some(identity) = tls_identity {
         Server::builder()
