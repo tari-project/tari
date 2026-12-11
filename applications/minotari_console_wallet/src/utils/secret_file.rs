@@ -25,7 +25,8 @@ use std::{fs, path::Path};
 /// Opens `path` for writing secret material: created or truncated, owner-only (0600) and never through a symlink on
 /// unix. `mode()` only applies when the file is created and is subject to the umask, so the open handle is also
 /// fchmod'ed to 0600, which tightens a pre-existing file before anything is written to it. On Windows the file
-/// inherits the directory's ACL.
+/// inherits the directory's ACL. Non-regular destinations (e.g. `/dev/null`, a tty) are not chmod'ed, so a shared
+/// device's permissions are never changed.
 pub fn create_owner_only(path: &Path) -> std::io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -38,7 +39,9 @@ pub fn create_owner_only(path: &Path) -> std::io::Result<fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        if file.metadata()?.is_file() {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
     }
     Ok(file)
 }
@@ -71,6 +74,14 @@ mod test {
         create_owner_only(&path).unwrap().write_all(b"new").unwrap();
         assert_eq!(mode(&path), 0o600);
         assert_eq!(fs::read(&path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn leaves_device_permissions_unchanged() {
+        let dev_null = Path::new("/dev/null");
+        let before = mode(dev_null);
+        create_owner_only(dev_null).unwrap();
+        assert_eq!(mode(dev_null), before);
     }
 
     #[test]
