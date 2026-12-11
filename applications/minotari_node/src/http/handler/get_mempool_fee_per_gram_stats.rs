@@ -59,7 +59,7 @@ pub async fn handle<B: BlockchainBackend + 'static>(
 ) -> Result<Response<AxumBody>, (StatusCode, Json<ErrorResponse>)> {
     debug!(target: LOG_TARGET, "Received get_mempool_fee_per_gram_stats request: count={}", params.count);
 
-    let count = usize::try_from(params.count).map_err(|_| {
+    let count = usize::try_from(params.count).ok().filter(|&c| c <= 20).ok_or_else(|| {
         (
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse::new("count must be less than or equal to 20".to_string())),
@@ -85,4 +85,41 @@ pub async fn handle<B: BlockchainBackend + 'static>(
 
     let body = Json(response);
     Ok(body.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use tari_common::configuration::Network;
+    use tari_core::{
+        base_node::{StateMachineHandle, state_machine_service::states::StatusInfo},
+        chain_storage::async_db::AsyncBlockchainDb,
+        mempool::test_utils::mock::create_mempool_service_mock,
+        test_helpers::blockchain::create_new_blockchain_with_network,
+    };
+    use tari_shutdown::Shutdown;
+    use tokio::sync::{broadcast, watch};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn handle_rejects_count_above_20_with_bad_request() {
+        let shutdown = Shutdown::new();
+        let (mempool, _mempool_state) = create_mempool_service_mock();
+        let db = AsyncBlockchainDb::from(create_new_blockchain_with_network(Network::LocalNet));
+        let (state_tx, _state_rx) = broadcast::channel(10);
+        let (_status_tx, status_rx) = watch::channel(StatusInfo::new());
+        let state_machine = StateMachineHandle::new(state_tx, status_rx, shutdown.to_signal());
+        let query_service = Arc::new(query_service::Service::new(db, state_machine, mempool));
+
+        let Err((status, Json(err))) = handle(
+            Extension(query_service),
+            Query(GetMempoolFeePerGramStatsQueryParams { count: 21 }),
+        )
+        .await
+        else {
+            panic!("expected error for count=21");
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.error, "count must be less than or equal to 20");
+    }
 }
