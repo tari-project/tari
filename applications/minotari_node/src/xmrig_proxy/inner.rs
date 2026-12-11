@@ -141,10 +141,7 @@ impl InnerService {
         let tip = self.get_chain_tip().await?;
         json_response(
             StatusCode::OK,
-            &json_rpc_success(
-                req["id"].get("id").map(|v| v.as_i64()).unwrap_or_default(),
-                json!({ "count": tip.height, "status": "OK" }),
-            ),
+            &json_rpc_success(req["id"].as_i64(), json!({ "count": tip.height, "status": "OK" })),
         )
     }
 
@@ -500,4 +497,85 @@ fn json_rpc_error(id: Option<i64>, code: i32, message: &str) -> Value {
             "message": message,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::indexing_slicing)]
+
+    use futures::StreamExt;
+    use http_body_util::BodyExt;
+    use tari_common::configuration::Network;
+    use tari_common_types::{chain_metadata::ChainMetadata, types::FixedHash};
+    use tari_core::{
+        base_node::{
+            comms_interface::{CommsInterfaceError, NodeCommsRequest, NodeCommsResponse},
+            state_machine_service::states::StatusInfo,
+        },
+        consensus::BaseNodeConsensusManager,
+    };
+    use tari_service_framework::reply_channel;
+    use tari_shutdown::Shutdown;
+    use tokio::sync::{broadcast, watch};
+
+    use super::*;
+
+    fn make_inner_service(height: u64) -> InnerService {
+        let (request_tx, mut request_rx) = reply_channel::unbounded();
+        let (block_tx, _block_rx) = reply_channel::unbounded();
+        let (block_event_tx, _block_event_rx) = broadcast::channel(1);
+        tokio::spawn(async move {
+            while let Some(request) = request_rx.next().await {
+                let (request, reply) = request.split();
+                let response = match request {
+                    NodeCommsRequest::GetChainMetadata => Ok(NodeCommsResponse::ChainMetadata(
+                        ChainMetadata::new(height, FixedHash::zero(), 0, 0, 1.into(), 0).unwrap(),
+                    )),
+                    _ => Err(CommsInterfaceError::UnexpectedApiResponse),
+                };
+                let _ignore = reply.send(response);
+            }
+        });
+
+        let shutdown = Shutdown::new();
+        let (state_tx, _state_rx) = broadcast::channel(1);
+        let (_status_tx, status_rx) = watch::channel(StatusInfo::new());
+        let state_machine = StateMachineHandle::new(state_tx, status_rx, shutdown.to_signal());
+        let consensus_rules = BaseNodeConsensusManager::builder(Network::LocalNet).build().unwrap();
+        let wallet_payment_address =
+            TariAddress::new_single_address_with_interactive_only(CompressedPublicKey::default(), Network::LocalNet)
+                .unwrap();
+
+        InnerService {
+            node_service: LocalNodeCommsInterface::new(request_tx, block_tx, block_event_tx),
+            consensus_rules,
+            state_machine,
+            block_templates: BlockTemplateStorage::new(),
+            wallet_payment_address,
+            coinbase_extra: Vec::new(),
+            range_proof_type: RangeProofType::RevealedValue,
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_get_height_echoes_request_id_or_defaults_to_minus_one() {
+        let inner = make_inner_service(123);
+
+        let resp = inner
+            .handle(Bytes::from_static(
+                br#"{"jsonrpc":"2.0","id":42,"method":"getblockcount"}"#,
+            ))
+            .await
+            .unwrap();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["id"], json!(42));
+        assert_eq!(json["result"]["count"], json!(123));
+
+        let resp = inner.handle_get_height(&json!({})).await.unwrap();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["id"], json!(-1));
+        assert_eq!(json["result"]["count"], json!(123));
+    }
 }
