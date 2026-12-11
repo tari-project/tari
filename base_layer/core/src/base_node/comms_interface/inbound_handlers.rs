@@ -1015,7 +1015,7 @@ where B: BlockchainBackend + 'static
             .await?;
         // Whether the proof of work is checked against the block's own chain
         let mut own_chain_checked = true;
-        // The VM of a RandomX key that is not a recent seed of our chain, cached only once the block's PoW passes
+        // The VM of a RandomX key that was not cached, cached only once the block's PoW passes
         let mut unpromoted_vm = None;
         let achieved = match new_block.header.pow_algo() {
             PowAlgorithm::RandomXM => {
@@ -1097,9 +1097,9 @@ where B: BlockchainBackend + 'static
         Ok(())
     }
 
-    /// The gossip gate's merge mined difficulty. A key that is not a recent seed of our chain is built only for a
-    /// block that passes `check_unknown_monero_key`, and outside the VM cache: its VM is returned with the difficulty,
-    /// for the caller to cache once the PoW passes.
+    /// The gossip gate's merge mined difficulty. A key that is neither cached nor a recent seed of our chain is built
+    /// only for a block that passes `check_unknown_monero_key`. Any key without a cached VM is built outside the VM
+    /// cache: its VM is returned with the difficulty, for the caller to cache once the PoW passes.
     async fn monero_randomx_difficulty(
         &self,
         header: &BlockHeader,
@@ -1114,7 +1114,8 @@ where B: BlockchainBackend + 'static
             .consensus_manager
             .consensus_constants(tip_height)
             .max_randomx_seed_height();
-        let known = self.randomx_factory.has_vm(&key) ||
+        let cached = self.randomx_factory.has_vm(&key);
+        let known = cached ||
             self.blockchain_db
                 .fetch_monero_seed_height(key.clone())
                 .await?
@@ -1131,7 +1132,7 @@ where B: BlockchainBackend + 'static
         // A RandomX VM build can take most of a second, so keep it off the tokio worker threads
         let randomx_factory = self.randomx_factory.clone();
         let (achieved, key, vm) = task::spawn_blocking(move || {
-            let vm = if known {
+            let vm = if cached {
                 randomx_factory.create(&key, None, None)?
             } else {
                 randomx_factory.create_unpromoted(&key)?
@@ -1141,7 +1142,7 @@ where B: BlockchainBackend + 'static
         })
         .await
         .map_err(|e| CommsInterfaceError::InternalError(format!("RandomX difficulty task failed: {e}")))??;
-        Ok((achieved, (!known).then_some((key, vm))))
+        Ok((achieved, (!cached).then_some((key, vm))))
     }
 
     async fn check_exists_and_not_bad_block(&self, block: FixedHash) -> Result<bool, CommsInterfaceError> {
@@ -2632,8 +2633,8 @@ mod test {
             assert_eq!(setup.factory.get_count().unwrap(), 1);
         }
 
-        /// A seed our chain used recently builds without a check, even with the block's ancestry unknown; one our chain
-        /// used too long ago is treated as unknown
+        /// A seed our chain used recently builds without a check, even with the block's ancestry unknown, and is
+        /// cached once a block under it passes; one our chain used too long ago is treated as unknown
         #[tokio::test]
         async fn only_a_recently_seen_seed_is_known() {
             let recent = [1u8; 32];
@@ -2644,10 +2645,18 @@ mod test {
             ]);
             let peer = NodeId::default();
 
-            for block in [setup.on_tip(recent), setup.of_unknown_ancestry(recent)] {
-                setup.handlers.check_min_block_difficulty(&block, &peer).await.unwrap();
-            }
+            // The first block's VM is cached once its PoW passes
+            setup
+                .handlers
+                .check_min_block_difficulty(&setup.on_tip(recent), &peer)
+                .await
+                .unwrap();
             assert!(setup.factory.has_vm(&recent));
+            setup
+                .handlers
+                .check_min_block_difficulty(&setup.of_unknown_ancestry(recent), &peer)
+                .await
+                .unwrap();
             assert_eq!(setup.checks_left(&peer), UNKNOWN_ANCESTRY_RANDOMX_CHECKS);
 
             let err = setup
@@ -2662,6 +2671,40 @@ mod test {
                 .await
                 .unwrap();
             assert_eq!(setup.checks_left(&peer), UNKNOWN_ANCESTRY_RANDOMX_CHECKS - 1);
+        }
+
+        /// A recent seed whose VM is not cached spends no check, but is still built outside the cache: a block under
+        /// it that fails its PoW is banned for it and evicts nothing
+        #[tokio::test]
+        async fn failed_pow_under_an_uncached_recent_seed_evicts_nothing() {
+            let recent = [1u8; 32];
+            let setup = setup(unreachable(), 2, &[(recent, TIP)]);
+            let cached = [[100u8; 32], [101u8; 32]];
+            for key in &cached {
+                setup.factory.create(key, None, None).unwrap();
+            }
+            let peer = NodeId::default();
+
+            let err = setup
+                .handlers
+                .check_min_block_difficulty(&setup.on_tip(recent), &peer)
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(
+                    err,
+                    CommsInterfaceError::InvalidBlockHeader(BlockHeaderValidationError::ProofOfWorkError(
+                        PowError::AchievedDifficultyBelowMin { .. }
+                    ))
+                ),
+                "{err:?}"
+            );
+            assert_eq!(err.get_ban_reason().unwrap().ban_duration, BanPeriod::Long);
+            assert!(!setup.factory.has_vm(&recent));
+            assert!(cached.iter().all(|key| setup.factory.has_vm(key)));
+            assert_eq!(setup.factory.get_count().unwrap(), 2);
+            assert_eq!(setup.checks_left(&peer), UNKNOWN_ANCESTRY_RANDOMX_CHECKS);
         }
 
         /// Merge mined blocks under unknown keys and Tari RandomX blocks of unknown ancestry draw on one budget per
