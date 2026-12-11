@@ -28,7 +28,7 @@
 mod test;
 
 mod admission;
-pub(crate) use admission::SharedSourceBudget;
+pub(crate) use admission::{SharedSourceBudget, SourceBudget};
 
 mod config;
 pub use config::NetworkDiscoveryConfig;

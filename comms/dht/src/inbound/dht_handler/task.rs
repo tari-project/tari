@@ -47,8 +47,8 @@ use crate::{
     dedup::SharedAcceptedJoins,
     discovery::DhtDiscoveryRequester,
     envelope::NodeDestination,
-    inbound::{error::DhtInboundError, message::DecryptedDhtMessage},
-    network_discovery::SharedSourceBudget,
+    inbound::{error::DhtInboundError, message::DecryptedDhtMessage, metrics},
+    network_discovery::{SharedSourceBudget, SourceBudget},
     outbound::{OutboundMessageRequester, SendMessageParams},
     peer_validator::PeerValidator,
     proto::{
@@ -208,7 +208,10 @@ where S: Service<DecryptedDhtMessage, Response = (), Error = PipelineError>
                 // Every copy of the Join would end the same way, so the dedup layer drops the rest. Not a capped Join,
                 // which a source with budget may still deliver, nor one that failed on this node's peer DB.
                 let is_capped = matches!(result, Ok(true));
-                let is_local_failure = matches!(result, Err(DhtInboundError::PeerManagerError(_)));
+                let is_local_failure = matches!(
+                    result,
+                    Err(DhtInboundError::PeerManagerError(_) | DhtInboundError::DhtOutboundError(_))
+                );
                 if !is_capped &&
                     !is_local_failure &&
                     let Ok(mut accepted) = self.accepted_joins.lock()
@@ -332,7 +335,9 @@ where S: Service<DecryptedDhtMessage, Response = (), Error = PipelineError>
             return Ok(false);
         };
         let validator = PeerValidator::new(&self.config);
+        metrics::mark_outcome_unknown();
         let maybe_existing = self.peer_manager.find_by_public_key(&authenticated_pk).await?;
+        metrics::clear_outcome_unknown();
         let is_new_peer = maybe_existing.is_none();
         // A direct neighbour holds the origin's handshake claim, which is the very claim its Join carries; counting it
         // would stop every Join at the first hop
@@ -366,25 +371,32 @@ where S: Service<DecryptedDhtMessage, Response = (), Error = PipelineError>
             return Ok(false);
         };
 
-        if is_new_peer &&
-            !self.source_budget.lock().is_ok_and(|mut budget| {
-                budget.try_charge(
-                    &source_peer.node_id,
-                    &valid_peer.node_id,
-                    Instant::now(),
-                    &self.config.network_discovery,
-                )
-            })
-        {
-            drop_capped_join(&source_peer.node_id, &authenticated_pk);
-            return Ok(true);
-        }
+        let budget_lease = if is_new_peer {
+            let Some(lease) = SourceBudget::try_reserve(
+                &self.source_budget,
+                &source_peer.node_id,
+                &valid_peer.node_id,
+                Instant::now(),
+                &self.config.network_discovery,
+            ) else {
+                drop_capped_join(&source_peer.node_id, &authenticated_pk);
+                return Ok(true);
+            };
+            Some(lease)
+        } else {
+            None
+        };
 
         let is_banned = valid_peer.is_banned();
         let valid_peer_node_id = valid_peer.node_id.clone();
         let valid_peer_public_key = valid_peer.public_key.clone();
         // Update peer details. If the peer is banned we preserve the ban but still allow them to update their claims.
+        metrics::mark_outcome_unknown();
         self.peer_manager.add_or_update_peer(valid_peer).await?;
+        metrics::clear_outcome_unknown();
+        if let Some(lease) = budget_lease {
+            lease.commit();
+        }
 
         // DO NOT propagate this peer if this node has banned them
         if is_banned {
@@ -696,20 +708,25 @@ where S: Service<DecryptedDhtMessage, Response = (), Error = PipelineError>
         else {
             return Ok(());
         };
-        if is_new_peer &&
-            !self.source_budget.lock().is_ok_and(|mut budget| {
-                budget.try_charge(
-                    &message.source_peer.node_id,
-                    &peer.node_id,
-                    Instant::now(),
-                    &self.config.network_discovery,
-                )
-            })
-        {
-            drop_capped_discovery(&message.source_peer.node_id, authenticated_pk);
-            return Ok(());
-        }
+        let budget_lease = if is_new_peer {
+            let Some(lease) = SourceBudget::try_reserve(
+                &self.source_budget,
+                &message.source_peer.node_id,
+                &peer.node_id,
+                Instant::now(),
+                &self.config.network_discovery,
+            ) else {
+                drop_capped_discovery(&message.source_peer.node_id, authenticated_pk);
+                return Ok(());
+            };
+            Some(lease)
+        } else {
+            None
+        };
         self.peer_manager.add_or_update_peer(peer).await?;
+        if let Some(lease) = budget_lease {
+            lease.commit();
+        }
         let origin_peer = self
             .peer_manager
             .find_by_node_id(&node_id)
@@ -1569,5 +1586,77 @@ mod test {
                 .outbound_sends,
             1
         );
+    }
+
+    /// A peer database failure while handling a peer's own Join is not the peer's fault: it counts in the peer's
+    /// forwarded series rather than its own series.
+    #[tokio::test]
+    async fn a_peer_database_failure_during_join_counts_as_forwarded() {
+        use diesel::connection::SimpleConnection;
+        use tari_common_sqlite::connection::DbConnection;
+        use tari_comms::{
+            Bytes,
+            message::InboundMessage,
+            peer_manager::database::{MIGRATIONS, PeerDatabaseSql},
+            types::TransportProtocol,
+        };
+        use tari_test_utils::async_assert;
+        use tower::{Layer, Service, service_fn};
+
+        use crate::{
+            connectivity::{FloodSeries, MetricsCollector},
+            inbound::{MetricsLayer, metrics},
+            test_utils::create_test_peer,
+        };
+
+        let db_connection = DbConnection::connect_temp_file_and_migrate(MIGRATIONS).unwrap();
+        let peers_db = PeerDatabaseSql::new(db_connection.clone(), &create_test_peer()).unwrap();
+        let peer_manager = Arc::new(PeerManager::new(peers_db, TransportProtocol::get_all()).unwrap());
+        db_connection
+            .get_pooled_connection()
+            .unwrap()
+            .batch_execute("DROP TABLE multi_addresses; DROP TABLE peers;")
+            .unwrap();
+
+        let mut handler = Handler::new(DhtConfig::default_local_test());
+        handler.peer_manager = peer_manager;
+        let handler = Arc::new(handler);
+
+        let signer = identity_with_addresses(&["/ip4/23.23.23.1/tcp/18189"]);
+        let join = join_from(&signer, &signer);
+        let mut collector = MetricsCollector::spawn(11, Duration::from_secs(60));
+        let mut service = MetricsLayer::new(collector.clone()).layer(service_fn(move |_: InboundMessage| {
+            let handler = handler.clone();
+            let join = join.clone();
+            async move {
+                metrics::set_flood_series(FloodSeries::Own);
+                handler.process(join).await.result
+            }
+        }));
+
+        let result = service
+            .call(InboundMessage::new(signer.node_id().clone(), Bytes::new()))
+            .await;
+        assert!(result.is_err());
+
+        async_assert!(
+            collector
+                .get_total_message_count_in_timespan(Duration::from_secs(60))
+                .await
+                .unwrap() ==
+                1,
+            max_attempts = 20,
+            interval = Duration::from_millis(10),
+        );
+        let own = collector
+            .get_messages_received_timeseries(signer.node_id().clone(), FloodSeries::Own)
+            .await
+            .unwrap();
+        assert_eq!(own.count(), 0);
+        let forwarded = collector
+            .get_messages_received_timeseries(signer.node_id().clone(), FloodSeries::Forwarded)
+            .await
+            .unwrap();
+        assert_eq!(forwarded.count(), 1);
     }
 }
