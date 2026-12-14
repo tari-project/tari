@@ -162,7 +162,7 @@ impl MerkleProof {
         // check we actually have a hash in the MMR at this pos
         mmr.get_node_hash(pos)?.ok_or(MerkleProofError::HashNotFound(pos))?;
         let mmr_size = mmr.len()?;
-        let family_branch = family_branch(pos, mmr_size);
+        let family_branch = family_branch(pos, mmr_size.saturating_sub(1));
 
         // Construct a vector of sibling hashes from the candidate node's position to the local peak
         let path = family_branch
@@ -233,7 +233,7 @@ impl MerkleProof {
         if !is_leaf(pos) {
             return Err(MerkleProofError::NonLeafNode);
         }
-        let expected = family_branch(pos, self.mmr_size).len();
+        let expected = family_branch(pos, self.mmr_size.saturating_sub(1)).len();
         if self.path.len() != expected {
             return Err(MerkleProofError::PathLengthMismatch {
                 pos,

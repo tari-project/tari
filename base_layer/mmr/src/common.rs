@@ -154,18 +154,31 @@ pub fn family_branch(pos: usize, last_pos: usize) -> Vec<(usize, usize)> {
     let mut peak: usize = 1 << height;
     let mut branch = vec![];
     let mut current = pos;
-    let mut sibling;
     while current < last_pos {
-        if (peak_map & peak) == 0 {
-            current = current.saturating_add(peak.saturating_mul(2));
-            sibling = current.saturating_sub(1);
+        let (next, sibling) = if (peak_map & peak) == 0 {
+            let Some(step) = peak.checked_mul(2) else {
+                break;
+            };
+            let Some(next) = current.checked_add(step) else {
+                break;
+            };
+            (next, next.saturating_sub(1))
         } else {
-            current = current.saturating_add(1);
-            sibling = current.saturating_sub(peak.saturating_mul(2));
+            let Some(next) = current.checked_add(1) else {
+                break;
+            };
+            let Some(step) = peak.checked_mul(2) else {
+                break;
+            };
+            let Some(sibling) = next.checked_sub(step) else {
+                break;
+            };
+            (next, sibling)
         };
-        if current > last_pos {
+        if next > last_pos {
             break;
         }
+        current = next;
         branch.push((current, sibling));
         peak <<= 1;
     }
@@ -437,6 +450,16 @@ mod test {
             (524_286, 524_285),
             (1_048_574, 1_048_573),
         ]);
+    }
+
+    #[test]
+    fn family_branch_does_not_overflow_at_usize_max() {
+        let max_root = usize::MAX - 1;
+        let expected = family_branch(0, max_root);
+        assert_eq!(expected.len(), 63);
+        assert_eq!(expected.last(), Some(&(max_root, max_root - 1)));
+        assert_eq!(family_branch(0, usize::MAX), expected);
+        assert!(family_branch(max_root, usize::MAX).is_empty());
     }
 
     #[test]
