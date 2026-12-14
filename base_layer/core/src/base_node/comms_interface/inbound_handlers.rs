@@ -59,14 +59,17 @@ use tokio::{
 #[cfg(feature = "metrics")]
 use crate::base_node::metrics;
 use crate::{
-    base_node::comms_interface::{
-        FetchMempoolTransactionsResponse,
-        NodeCommsRequest,
-        NodeCommsResponse,
-        OutboundNodeCommsInterface,
-        comms_response::ValidatorNodeChange,
-        error::CommsInterfaceError,
-        local_interface::BlockEventSender,
+    base_node::{
+        comms_interface::{
+            FetchMempoolTransactionsResponse,
+            NodeCommsRequest,
+            NodeCommsResponse,
+            OutboundNodeCommsInterface,
+            comms_response::ValidatorNodeChange,
+            error::CommsInterfaceError,
+            local_interface::BlockEventSender,
+        },
+        proto::MAX_EXCESS_SIGS_PER_REQUEST,
     },
     chain_storage::{
         AddBlockOutcome,
@@ -173,18 +176,71 @@ const DHT_ENVELOPE_ALLOWANCE: usize = 64 * 1024;
 /// kernel) is than its borsh encoding: field tags, length prefixes and wider varints, over a few dozen fields at most.
 const PROTO_OVERHEAD_PER_ITEM: usize = 1024;
 
+/// The room a requested excess signature takes in the `not_found` list of a mempool transactions response: 32 bytes
+/// plus its protobuf tag and length prefix
+const NOT_FOUND_SIG_BOUND: usize = 40;
+
+/// The byte budget of a mempool transactions response, before room is reserved for its `not_found` list
+const MEMPOOL_REPLY_BUDGET: usize = MAX_FRAME_LENGTH - DHT_ENVELOPE_ALLOWANCE;
+
+// With room reserved for the largest `not_found` list, a full response still has about 320 KiB more than the block body
+// byte limit
+const _: () = assert!(
+    MEMPOOL_REPLY_BUDGET - MAX_EXCESS_SIGS_PER_REQUEST * NOT_FOUND_SIG_BOUND > MAX_BLOCK_BODY_BYTES,
+    "the mempool reply budget must fit the largest not_found list and a full block body"
+);
+
+/// An upper bound on how much larger the protobuf encoding of `body`, plus `extra_items` other components, is than
+/// their borsh encoding
+fn proto_overhead_bound(body: &AggregateBody, extra_items: usize) -> usize {
+    body.inputs()
+        .len()
+        .saturating_add(body.outputs().len())
+        .saturating_add(body.kernels().len())
+        .saturating_add(extra_items)
+        .saturating_mul(PROTO_OVERHEAD_PER_ITEM)
+}
+
 /// An upper bound on the size of the base node service response that carries `block`, computed without encoding (or
 /// cloning) the block.
 fn block_response_size_bound(block: &Block) -> Option<usize> {
-    let items = block
-        .body
-        .inputs()
-        .len()
-        .saturating_add(block.body.outputs().len())
-        .saturating_add(block.body.kernels().len())
-        .saturating_add(1);
     let borsh_bytes = block.get_serialized_size().ok()?;
-    Some(borsh_bytes.saturating_add(items.saturating_mul(PROTO_OVERHEAD_PER_ITEM)))
+    Some(borsh_bytes.saturating_add(proto_overhead_bound(&block.body, 1)))
+}
+
+/// An upper bound on the room `tx` takes in a base node service response, computed without encoding (or cloning) it
+fn transaction_response_size_bound(tx: &Transaction) -> Option<usize> {
+    let borsh_bytes = tx.get_serialized_size().ok()?;
+    Some(borsh_bytes.saturating_add(proto_overhead_bound(&tx.body, 0)))
+}
+
+/// Keeps the leading `transactions` whose size bounds (by `size_bound`) add up to at most `budget`. The first one that
+/// would go over it, and every one after it, is left out, with its kernel excess signatures added to `not_found`: a
+/// requester that gets any back in `not_found` fetches the full block anyway, so a fuller partial reply gains nothing.
+fn fit_mempool_reply(
+    mut transactions: Vec<Arc<Transaction>>,
+    mut not_found: Vec<PrivateKey>,
+    budget: usize,
+    size_bound: impl Fn(&Transaction) -> Option<usize>,
+) -> (Vec<Arc<Transaction>>, Vec<PrivateKey>) {
+    let mut used = 0usize;
+    let fits = transactions
+        .iter()
+        .position(|tx| match size_bound(tx).and_then(|bytes| used.checked_add(bytes)) {
+            Some(total) if total <= budget => {
+                used = total;
+                false
+            },
+            _ => true,
+        })
+        .unwrap_or(transactions.len());
+    let trimmed = transactions.split_off(fits);
+    not_found.extend(
+        trimmed
+            .iter()
+            .flat_map(|tx| tx.body.kernels().iter().map(|k| k.excess_sig.get_signature().clone())),
+    );
+    (transactions, not_found)
 }
 
 /// The form in which to serve an orphan block. Orphans are stored with hydrated inputs, which lets a peer on another
@@ -701,7 +757,21 @@ where B: BlockchainBackend + 'static
                 Ok(NodeCommsResponse::TransactionKernels(kernels))
             },
             NodeCommsRequest::FetchMempoolTransactionsByExcessSigs { excess_sigs } => {
-                let (transactions, not_found) = self.mempool.retrieve_by_excess_sigs(excess_sigs).await?;
+                // Room is kept for every requested signature to come back in `not_found`
+                let budget = MEMPOOL_REPLY_BUDGET.saturating_sub(excess_sigs.len().saturating_mul(NOT_FOUND_SIG_BOUND));
+                let (matched, not_found) = self.mempool.retrieve_by_excess_sigs(excess_sigs).await?;
+                let num_matched = matched.len();
+                let (transactions, not_found) =
+                    fit_mempool_reply(matched, not_found, budget, transaction_response_size_bound);
+                if transactions.len() < num_matched {
+                    debug!(
+                        target: LOG_TARGET,
+                        "Mempool transactions response over the messaging frame budget: {num_matched} matched, {} \
+                         kept, {} left out",
+                        transactions.len(),
+                        num_matched.saturating_sub(transactions.len())
+                    );
+                }
                 Ok(NodeCommsResponse::FetchMempoolTransactionsByExcessSigsResponse(
                     FetchMempoolTransactionsResponse {
                         transactions,
@@ -3232,6 +3302,251 @@ mod test {
         let served = orphan_block_to_serve(block.clone(), frame - 1);
         assert!(served.body.inputs().iter().all(|input| input.is_compact()));
         assert_eq!(served, block.to_compact());
+    }
+
+    /// A transaction with the kernels of `txs`, and no inputs or outputs
+    fn with_kernels_of(txs: &[&Arc<Transaction>]) -> Arc<Transaction> {
+        Arc::new(Transaction::new(
+            vec![],
+            vec![],
+            txs.iter().flat_map(|tx| tx.body.kernels().clone()).collect(),
+            Default::default(),
+            Default::default(),
+        ))
+    }
+
+    /// 100 bytes per kernel
+    fn per_kernel_bound(tx: &Transaction) -> Option<usize> {
+        Some(tx.body.kernels().len().saturating_mul(100))
+    }
+
+    #[test]
+    fn a_mempool_reply_within_its_budget_is_kept_whole() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let txs = (0..3).map(|_| create_tx(&key_manager)).collect::<Vec<_>>();
+        let missing = excess_sig(&create_tx(&key_manager));
+        for budget in [1000, 300] {
+            let (kept, not_found) = fit_mempool_reply(txs.clone(), vec![missing.clone()], budget, per_kernel_bound);
+            assert_eq!(kept, txs);
+            assert_eq!(not_found, vec![missing.clone()]);
+        }
+    }
+
+    #[test]
+    fn a_mempool_reply_over_its_budget_stops_at_the_first_transaction_that_does_not_fit() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let (t1, t2, a, b, t4) = (
+            create_tx(&key_manager),
+            create_tx(&key_manager),
+            create_tx(&key_manager),
+            create_tx(&key_manager),
+            create_tx(&key_manager),
+        );
+        let t3 = with_kernels_of(&[&a, &b]);
+        let missing = excess_sig(&create_tx(&key_manager));
+        // t3 (200) takes the total over 350; t4 (100) would fit after t1 and t2, but is left out too
+        let (kept, not_found) = fit_mempool_reply(
+            vec![t1.clone(), t2.clone(), t3, t4.clone()],
+            vec![missing.clone()],
+            350,
+            per_kernel_bound,
+        );
+        assert_eq!(kept, vec![t1, t2]);
+        assert_eq!(not_found, vec![
+            missing,
+            excess_sig(&a),
+            excess_sig(&b),
+            excess_sig(&t4)
+        ]);
+    }
+
+    #[test]
+    fn a_single_transaction_larger_than_the_mempool_reply_budget_is_left_out() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let (a, b) = (create_tx(&key_manager), create_tx(&key_manager));
+        let (kept, not_found) = fit_mempool_reply(vec![with_kernels_of(&[&a, &b])], vec![], 150, per_kernel_bound);
+        assert!(kept.is_empty());
+        assert_eq!(not_found, vec![excess_sig(&a), excess_sig(&b)]);
+    }
+
+    #[test]
+    fn a_transaction_whose_size_is_unknown_does_not_fit_the_mempool_reply() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let txs = (0..3).map(|_| create_tx(&key_manager)).collect::<Vec<_>>();
+        let unknown = excess_sig(&txs[1]);
+        let (kept, not_found) = fit_mempool_reply(txs.clone(), vec![], usize::MAX, |tx| {
+            (excess_sig(tx) != unknown).then_some(1)
+        });
+        assert_eq!(kept, vec![txs[0].clone()]);
+        assert_eq!(not_found, vec![excess_sig(&txs[1]), excess_sig(&txs[2])]);
+    }
+
+    #[test]
+    fn the_transaction_size_bound_covers_its_protobuf_encoding() {
+        use prost::Message;
+
+        let key_manager = KeyManager::new_random().unwrap();
+        let simple = create_tx(&key_manager);
+        let many_inputs = Arc::new(
+            tx!(MicroMinotari(1_000_000), fee: MicroMinotari(5), inputs: 12, outputs: 1, &key_manager)
+                .unwrap()
+                .0,
+        );
+        let parts = (0..3)
+            .map(|_| {
+                tx!(MicroMinotari(100_000), fee: MicroMinotari(5), inputs: 2, outputs: 3, &key_manager)
+                    .unwrap()
+                    .0
+            })
+            .collect::<Vec<_>>();
+        let aggregate = Arc::new(Transaction::new(
+            parts.iter().flat_map(|tx| tx.body.inputs().clone()).collect(),
+            parts.iter().flat_map(|tx| tx.body.outputs().clone()).collect(),
+            parts.iter().flat_map(|tx| tx.body.kernels().clone()).collect(),
+            Default::default(),
+            Default::default(),
+        ));
+        assert!(aggregate.body.kernels().len() > 1);
+        for tx in [simple, many_inputs, aggregate] {
+            // The inputs are hydrated, as in the mempool
+            assert!(tx.body.inputs().iter().all(|input| !input.is_compact()));
+            let bound = transaction_response_size_bound(&tx).unwrap();
+            let encoded = crate::proto::types::Transaction::try_from(tx).unwrap().encoded_len();
+            assert!(encoded <= bound, "{encoded} > {bound}");
+        }
+    }
+
+    /// The encoded size of the base node service response carrying `response`
+    fn encoded_response_len(response: FetchMempoolTransactionsResponse) -> usize {
+        use prost::Message;
+
+        crate::proto::base_node::BaseNodeServiceResponse {
+            request_key: u64::MAX,
+            response: Some(
+                NodeCommsResponse::FetchMempoolTransactionsByExcessSigsResponse(response)
+                    .try_into()
+                    .unwrap(),
+            ),
+            is_synced: true,
+        }
+        .encoded_len()
+    }
+
+    #[test]
+    fn a_full_mempool_reply_with_the_largest_not_found_list_fits_the_messaging_frame() {
+        use tari_crypto::keys::SecretKey;
+
+        let key_manager = KeyManager::new_random().unwrap();
+        let tx = create_tx(&key_manager);
+        let count = MEMPOOL_REPLY_BUDGET / transaction_response_size_bound(&tx).unwrap() + 1;
+        let (transactions, _) = fit_mempool_reply(
+            vec![tx; count],
+            vec![],
+            MEMPOOL_REPLY_BUDGET - MAX_EXCESS_SIGS_PER_REQUEST * NOT_FOUND_SIG_BOUND,
+            transaction_response_size_bound,
+        );
+        assert!(transactions.len() < count);
+        let not_found = (0..MAX_EXCESS_SIGS_PER_REQUEST)
+            .map(|_| PrivateKey::random(&mut rand::rng()))
+            .collect();
+        let bytes = encoded_response_len(FetchMempoolTransactionsResponse {
+            transactions,
+            not_found,
+        });
+        assert!(
+            bytes + DHT_ENVELOPE_ALLOWANCE <= MAX_FRAME_LENGTH,
+            "{bytes} + {DHT_ENVELOPE_ALLOWANCE} > {MAX_FRAME_LENGTH}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_mempool_transactions_reply_is_trimmed_to_the_messaging_frame() {
+        use tari_common_types::types::{CompressedCommitment, CompressedSignature};
+        use tari_comms::test_utils::mocks::create_connectivity_mock;
+        use tari_crypto::keys::SecretKey;
+        use tari_service_framework::reply_channel;
+        use tokio::sync::{broadcast, mpsc};
+
+        use crate::{
+            mempool::{MempoolConfig, TxStorageResponse},
+            test_helpers::{blockchain::create_new_blockchain, create_consensus_rules, new_public_key},
+            validation::mocks::MockValidator,
+        };
+
+        let rules = create_consensus_rules();
+        let mempool = Mempool::new(
+            MempoolConfig::default(),
+            rules.clone(),
+            Box::new(MockValidator::new(true)),
+        );
+        // Three transactions, each padded with cheap kernels to over a third of the budget
+        let key_manager = KeyManager::new_random().unwrap();
+        let mut transactions = vec![];
+        for _ in 0..3 {
+            let base = create_tx(&key_manager);
+            let template = base.body.kernels()[0].clone();
+            let mut kernels = vec![template.clone()];
+            kernels.extend((0..2500).map(|_| {
+                let mut kernel = template.clone();
+                kernel.excess = CompressedCommitment::from_compressed_key(new_public_key());
+                kernel.excess_sig = CompressedSignature::new(
+                    kernel.excess_sig.get_compressed_public_nonce().clone(),
+                    PrivateKey::random(&mut rand::rng()),
+                );
+                kernel
+            }));
+            let tx = Arc::new(Transaction::new(
+                base.body.inputs().clone(),
+                base.body.outputs().clone(),
+                kernels,
+                base.offset.clone(),
+                base.script_offset.clone(),
+            ));
+            assert_eq!(
+                mempool.insert(tx.clone()).await.unwrap(),
+                TxStorageResponse::UnconfirmedPool
+            );
+            transactions.push(tx);
+        }
+        let excess_sigs = transactions
+            .iter()
+            .flat_map(|tx| tx.body.kernels().iter().map(|k| k.excess_sig.get_signature().clone()))
+            .collect::<Vec<_>>();
+        let budget = MEMPOOL_REPLY_BUDGET - excess_sigs.len() * NOT_FOUND_SIG_BOUND;
+        let total = transactions
+            .iter()
+            .map(|tx| transaction_response_size_bound(tx).unwrap())
+            .sum::<usize>();
+        assert!(total > budget);
+
+        let (block_event_sender, _) = broadcast::channel(50);
+        let (request_sender, _) = reply_channel::unbounded();
+        let (block_sender, _) = mpsc::unbounded_channel();
+        let (connectivity, _) = create_connectivity_mock();
+        let handlers = InboundNodeCommsHandlers::new(
+            block_event_sender,
+            create_new_blockchain().into(),
+            mempool,
+            rules,
+            OutboundNodeCommsInterface::new(request_sender, block_sender),
+            connectivity,
+            RandomXFactory::new(1),
+        );
+        let response = handlers
+            .handle_request(NodeCommsRequest::FetchMempoolTransactionsByExcessSigs { excess_sigs })
+            .await
+            .unwrap();
+        let NodeCommsResponse::FetchMempoolTransactionsByExcessSigsResponse(response) = response else {
+            panic!("unexpected response {response}");
+        };
+        assert!(!response.transactions.is_empty());
+        assert!(response.transactions.len() < transactions.len());
+        assert!(!response.not_found.is_empty());
+        let bytes = encoded_response_len(response);
+        assert!(
+            bytes + DHT_ENVELOPE_ALLOWANCE <= MAX_FRAME_LENGTH,
+            "{bytes} + {DHT_ENVELOPE_ALLOWANCE} > {MAX_FRAME_LENGTH}"
+        );
     }
 
     #[test]
