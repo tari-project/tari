@@ -4179,12 +4179,34 @@ fn non_checkpointed_chain_rewind_height<T: BlockchainBackend>(
     let end = header_tip.min(rules.derived_monero_coinbase_activation_height().saturating_sub(1));
     for height in last_checkpoint_height.saturating_add(1)..=end {
         let header = db.fetch_chain_header_by_height(height)?;
-        let algo = header.header().pow_algo();
-        if header.accumulated_data().target_difficulty > rules.consensus_constants(height).max_pow_difficulty(algo) {
+        if !meets_pre_fork_rules(rules, header.header(), header.accumulated_data()) {
             return Ok(Some(last_checkpoint_height));
         }
     }
     Ok(None)
+}
+
+/// Whether a block has the checkpoint hash at its height, if there is one, and a target within the pre-fork cap if it
+/// is below the derived Monero coinbase activation height (see `consensus::checkpoints`). `HeaderFullValidator`
+/// enforces both on new headers; this is for blocks already held, which an older release may have accepted without
+/// them. A network without checkpoints has no caps either, so nothing is checked there.
+fn meets_pre_fork_rules(
+    rules: &BaseNodeConsensusManager,
+    header: &BlockHeader,
+    accumulated_data: &BlockHeaderAccumulatedData,
+) -> bool {
+    if rules.checkpoints().is_empty() {
+        return true;
+    }
+    let height = header.height;
+    if rules
+        .checkpoint_at(height)
+        .is_some_and(|checkpoint| checkpoint.hash != accumulated_data.hash)
+    {
+        return false;
+    }
+    height >= rules.derived_monero_coinbase_activation_height() ||
+        accumulated_data.target_difficulty <= rules.consensus_constants(height).max_pow_difficulty(header.pow_algo())
 }
 
 /// Removes blocks from the db from current tip to specified height.
@@ -5094,6 +5116,31 @@ fn swap_to_strongest_orphan_tip<T: BlockchainBackend>(
     // been reset to the genesis block. The header sync path does not come through here and is
     // anchored separately, in `HeaderSynchronizer::determine_sync_status`.
     if refuse_reorg_below_ghsa_activation(db, consensus_manager, &tip_header, &best_fork_header, &reorg_chain)? {
+        remove_non_canonical_headers(db)?;
+        return Ok(SwapAttempt::Refused);
+    }
+
+    // Orphans are held across restarts and a startup rewind moves the blocks it removes into the orphan pool, so a
+    // fork can contain blocks accepted before the pre-fork checkpoints and caps existed. `reorganize_chain` only
+    // checks bodies, so they are checked here, and the fork is dropped from the first block that fails.
+    if let Some(block) = reorg_chain
+        .iter()
+        .find(|block| !meets_pre_fork_rules(consensus_manager, block.header(), block.accumulated_data()))
+    {
+        warn!(
+            target: LOG_TARGET,
+            "Refusing fork tip #{} ({}): block #{} ({}) does not match this release's checkpoints or pre-fork target \
+             caps. Dropping it.",
+            best_fork_header.height(),
+            best_fork_header.hash(),
+            block.height(),
+            block.hash(),
+        );
+        let mut txn = DbTransaction::new();
+        for hash in orphan_subtree_hashes(db, *block.hash())?.iter().rev() {
+            txn.delete_orphan(*hash);
+        }
+        db.write(txn)?;
         remove_non_canonical_headers(db)?;
         return Ok(SwapAttempt::Refused);
     }
@@ -7448,7 +7495,7 @@ mod test {
         use super::*;
         use crate::{
             consensus::{BaseNodeConsensusManager, checkpoints::Checkpoint},
-            test_helpers::blockchain::create_custom_blockchain,
+            test_helpers::blockchain::create_custom_blockchain_at_path,
         };
 
         /// LocalNet rules with the derived Monero coinbase activation at height 100, so that the chains here are
@@ -7553,17 +7600,37 @@ mod test {
             assert_eq!(rewind_height(&db, vec![checkpoint(4, hash(4))]), None);
         }
 
-        /// The database rewinds at startup, headers and blocks alike
+        /// A chain stored by a release without the checkpoints is rewound when the database is reopened with them,
+        /// headers and blocks alike, and the blocks removed cannot come back through the orphan pool, which this
+        /// store keeps across restarts (`cleanup_orphans_at_startup` is off)
         #[test]
-        fn the_database_rewinds_at_startup() {
-            let db = create_custom_blockchain(rules(vec![checkpoint(3, WRONG)]));
-            create_main_chain(&db, block_specs!(["A->GB"], ["B->A"], ["C->B"], ["D->C"], ["E->D"]));
-            assert_eq!(db.fetch_last_header().unwrap().height, 5);
+        fn a_stored_chain_is_rewound_at_startup_and_stays_rewound() {
+            let path = tari_test_utils::paths::create_temporary_data_path();
+            let (hashes, next_block) = {
+                let db = create_custom_blockchain_at_path(&path, rules(vec![]), false);
+                let (_, chain) =
+                    create_main_chain(&db, block_specs!(["A->GB"], ["B->A"], ["C->B"], ["D->C"], ["E->D"]));
+                let (_, next) = create_chained_blocks(&db, block_specs!(["F->GB"]), chain["E"].clone());
+                let hashes: Vec<_> = (0..=5).map(|h| db.fetch_header(h).unwrap().unwrap().hash()).collect();
+                (hashes, next["F"].clone())
+            };
 
-            db.start().unwrap();
+            let db = create_custom_blockchain_at_path(
+                &path,
+                rules(vec![checkpoint(2, hashes[2]), checkpoint(4, WRONG)]),
+                true,
+            );
+            assert_eq!(db.fetch_last_header().unwrap().height, 2);
+            assert_eq!(db.get_height().unwrap(), 2);
 
-            assert_eq!(db.fetch_last_header().unwrap().height, 0);
-            assert_eq!(db.get_height().unwrap(), 0);
+            // F extends the removed blocks C, D and E, which are held as orphans. The fork is cut at D, the first block
+            // that misses a checkpoint, and dropped from there; C breaks no rule and is taken.
+            db.add_block(next_block.to_arc_block()).unwrap();
+            assert_eq!(db.get_height().unwrap(), 3);
+            assert_eq!(db.fetch_tip_header().unwrap().hash(), &hashes[3]);
+            for hash in [hashes[4], hashes[5], next_block.hash().to_owned()] {
+                assert!(!db.chain_block_or_orphan_block_exists(hash).unwrap());
+            }
         }
     }
 

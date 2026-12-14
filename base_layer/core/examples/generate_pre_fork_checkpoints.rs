@@ -27,9 +27,10 @@
 //! cargo run --release -p tari_core --example generate_pre_fork_checkpoints -- <mainnet|esmeralda> <db-path> > table.txt
 //! ```
 //!
-//! `<db-path>` is the directory holding `data.mdb`, e.g. `~/.tari/mainnet/data/base_node/db`. The database is
-//! opened read-only, and without `MDB_NOLOCK`, so this reader is registered with LMDB and it is safe to run against a
-//! node that is running. Reads are done in short transactions.
+//! `<db-path>` is the directory holding `data.mdb`, e.g. `~/.tari/mainnet/data/base_node/db`. **Stop the node first,
+//! or point this at a copy of the database made while the node was stopped.** The node opens LMDB with `MDB_NOLOCK`
+//! and does its own locking inside its process, so it does not see readers in other processes and can reuse pages
+//! this tool is reading. The database is opened read-only, so this tool never writes to it.
 //!
 //! The table is written to stdout. The tool exits non-zero if the recomputed caps differ from the consensus
 //! constants, or the table differs from the one compiled into `tari_core`, so running it against an independently
@@ -134,8 +135,9 @@ fn run() -> Result<(), String> {
     let mut builder = EnvBuilder::new().map_err(|e| e.to_string())?;
     builder.set_maxdbs(64).map_err(|e| e.to_string())?;
     builder.set_mapsize(1 << 40).map_err(|e| e.to_string())?;
-    // SAFETY: the environment is opened read-only and registers its readers, so a running node cannot recycle pages
-    // under it
+    // SAFETY: the environment is opened read-only, and the usage above requires that no node has it open for writing.
+    // A node writing concurrently could reuse pages under this reader (it opens with `MDB_NOLOCK`), which would give
+    // wrong reads, not corrupt the database.
     let env = unsafe { builder.open(db_path, open::RDONLY | open::NOTLS, 0o600) }.map_err(|e| e.to_string())?;
     let open_db =
         |name: &str| Database::open(&env, Some(name), &DatabaseOptions::defaults()).map_err(|e| format!("{name}: {e}"));
