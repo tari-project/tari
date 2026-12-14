@@ -650,7 +650,7 @@ async fn start_comms(
     shutdown_signal: tari_shutdown::ShutdownSignal,
 ) -> Result<(CommsNode, BootstrapWaiter), ExitError> {
     let mut p2p_config = config.base_node.p2p.clone();
-    if cli.use_node_identity {
+    if cli.use_node_identity && p2p_config.transport.transport_type.uses_tor_hidden_service() {
         p2p_config.transport.tor.identity = load_tor_identity(&config.base_node.tor_identity_file)?;
     }
 

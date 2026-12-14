@@ -120,7 +120,7 @@ where
             e @ (IdentityError::Symlink |
             IdentityError::HardLinked(_) |
             IdentityError::WrongOwner { .. } |
-            IdentityError::InsecureDirectory(_)),
+            IdentityError::InsecureDirectory { .. }),
         ) => {
             let msg = format!(
                 "Node identity file '{}' cannot be trusted: {e}",
@@ -783,10 +783,22 @@ fn check_identity_dir(path: &Path) -> Result<(), IdentityError> {
             );
         }
     }
-    if (metadata.uid() == euid || metadata.uid() == 0) && metadata.mode() & 0o022 == 0 {
+    if dir_acceptable(metadata.uid(), metadata.mode(), euid) {
         return Ok(());
     }
-    Err(IdentityError::InsecureDirectory(dir.to_path_buf()))
+    Err(IdentityError::InsecureDirectory {
+        dir: dir.to_path_buf(),
+        owner: metadata.uid(),
+        mode: metadata.mode() & 0o7777,
+        euid,
+    })
+}
+
+/// Whether an identity directory left with this owner and mode (after any tightening) is safe: owned by this user or
+/// root, and not writable by group or others.
+#[cfg(target_family = "unix")]
+fn dir_acceptable(owner: u32, mode: u32, euid: u32) -> bool {
+    (owner == euid || owner == 0) && mode & 0o022 == 0
 }
 
 #[cfg(target_family = "windows")]
@@ -814,11 +826,16 @@ pub enum IdentityError {
     #[error("Identity file is owned by uid {owner}, not by the current user (uid {euid})")]
     WrongOwner { owner: u32, euid: u32 },
     #[error(
-        "Identity directory '{dir}' must be owned by the current user and accessible only by them; run `chmod 700 \
-         {dir}`",
-        dir = .0.display()
+        "Identity directory '{}' (owner uid {owner}, mode {mode:04o}) must be owned by the current user (uid {euid}) \
+         and not writable by group or others; run `chown {euid} {} && chmod 700 {}` as its owner or root",
+        dir.display(), dir.display(), dir.display()
     )]
-    InsecureDirectory(PathBuf),
+    InsecureDirectory {
+        dir: PathBuf,
+        owner: u32,
+        mode: u32,
+        euid: u32,
+    },
     #[error("Malformed identity file at line {line}, column {column}")]
     Malformed { line: usize, column: usize },
     #[error("Public key does not match secret key")]
@@ -1867,6 +1884,41 @@ mod test {
     }
 
     #[test]
+    fn identity_directory_acceptance() {
+        let euid = 1000;
+        for (owner, mode, acceptable) in [
+            (euid, 0o700, true),
+            // Left like this when tightening failed: listable but not writable by others
+            (euid, 0o755, true),
+            (euid, 0o775, false),
+            (euid, 0o777, false),
+            (0, 0o755, true),
+            (0, 0o777, false),
+            (0, 0o1777, false),
+            (1001, 0o700, false),
+        ] {
+            assert_eq!(
+                dir_acceptable(owner, mode, euid),
+                acceptable,
+                "owner {owner}, mode {mode:o}"
+            );
+        }
+
+        let err = IdentityError::InsecureDirectory {
+            dir: PathBuf::from("/data/config"),
+            owner: 0,
+            mode: 0o777,
+            euid,
+        };
+        assert_eq!(
+            err.to_string(),
+            "Identity directory '/data/config' (owner uid 0, mode 0777) must be owned by the current user (uid 1000) \
+             and not writable by group or others; run `chown 1000 /data/config && chmod 700 /data/config` as its \
+             owner or root"
+        );
+    }
+
+    #[test]
     fn identity_directory_owned_by_another_user_is_rejected() {
         // SAFETY: geteuid has no preconditions and cannot fail.
         if unsafe { libc::geteuid() } != 0 {
@@ -1878,7 +1930,7 @@ mod test {
 
         let err = load_node_identity(&path, TransportType::Tcp, true).unwrap_err();
         assert!(
-            matches!(&err, IdentityError::InsecureDirectory(d) if d == dir.path()),
+            matches!(&err, IdentityError::InsecureDirectory { dir: d, owner: 1, .. } if d == dir.path()),
             "got {err:?}"
         );
     }
