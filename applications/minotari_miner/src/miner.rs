@@ -238,7 +238,7 @@ pub fn mining_task(
                 "Miner {} found nonce {} with matching difficulty {} on {}",
                 miner, hasher.header.nonce, difficulty, mining_algorithm
             );
-            match sender.try_send(MiningReport {
+            let report = MiningReport {
                 miner,
                 difficulty,
                 hashes: hasher.hashes,
@@ -246,27 +246,33 @@ pub fn mining_task(
                 height: hasher.height(),
                 header: Some(hasher.create_header()),
                 target_difficulty,
-            }) {
-                Ok(()) => {},
-                Err(TrySendError::Disconnected(_)) => {
-                    info!(target: LOG_TARGET, "Mining thread {miner} on {mining_algorithm} disconnected");
-                    return;
-                },
-                // In share mode a full channel only means the last share has not been collected yet; in solo mode it
-                // loses a found block.
-                Err(err) => {
-                    if share_mode {
-                        trace!(target: LOG_TARGET, "Miner {miner} on {mining_algorithm} failed to send report: {err}");
-                    } else {
-                        error!(target: LOG_TARGET, "Miner {miner} on {mining_algorithm} failed to send report: {err}");
-                    }
-                },
-            }
-            // If we are mining in share mode, this share might not be a block, so we need to keep mining till we get a
-            // new job
+            };
             if share_mode {
+                match sender.try_send(report) {
+                    Ok(()) => {},
+                    Err(TrySendError::Disconnected(_)) => {
+                        info!(target: LOG_TARGET, "Mining thread {miner} on {mining_algorithm} disconnected");
+                        return;
+                    },
+                    // In share mode a full channel only means the last share has not been collected yet
+                    Err(err) => {
+                        trace!(target: LOG_TARGET, "Miner {miner} on {mining_algorithm} failed to send report: {err}");
+                    },
+                }
+                // If we are mining in share mode, this share might not be a block, so we need to keep mining till we
+                // get a new job
                 waker.wake_by_ref();
             } else {
+                // Wake the consumer first so any uncollected progress report occupying the bounded channel is drained
+                // instead of dropping a found solo block.
+                waker.wake_by_ref();
+                if let Err(err) = sender.send(report) {
+                    info!(
+                        target: LOG_TARGET,
+                        "Mining thread {miner} on {mining_algorithm} disconnected while delivering block: {err}"
+                    );
+                    return;
+                }
                 waker.wake();
                 trace!(target: LOG_TARGET, "Mining thread {miner} on {mining_algorithm} stopped");
                 return;
@@ -298,5 +304,48 @@ pub fn mining_task(
             }
         }
         hasher.inc_nonce();
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use std::time::Duration;
+
+    use futures::task::noop_waker;
+
+    use super::*;
+    use crate::difficulty::test::get_header;
+
+    #[test]
+    fn solo_mode_delivers_found_block_when_channel_has_pending_progress_report() {
+        let (header, _) = get_header();
+        let (tx, rx) = bounded(1);
+        // Simulate an uncollected progress report occupying the single channel slot
+        tx.send(MiningReport {
+            miner: 0,
+            target_difficulty: 1,
+            difficulty: 0,
+            hashes: 1,
+            elapsed: Duration::ZERO,
+            header: None,
+            height: 0,
+        })
+        .unwrap();
+
+        let handle = thread::spawn(move || {
+            mining_task(header, 1, tx, noop_waker(), 0, false, FixedHash::zero(), None);
+        });
+
+        thread::sleep(Duration::from_millis(50));
+
+        let progress = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(progress.header.is_none());
+
+        let found = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("found solo block was dropped instead of delivered");
+        assert!(found.header.is_some());
+
+        handle.join().unwrap();
     }
 }
