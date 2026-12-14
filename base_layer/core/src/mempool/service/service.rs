@@ -35,7 +35,7 @@ use tari_service_framework::{reply_channel, reply_channel::RequestContext};
 use tari_transaction_components::transaction_components::Transaction;
 use tari_utilities::hex::Hex;
 use tokio::{
-    sync::{Semaphore, mpsc, oneshot},
+    sync::{Semaphore, broadcast, mpsc, oneshot},
     task,
 };
 
@@ -73,6 +73,11 @@ const MAX_CONCURRENT_HANDLE_SUBMISSIONS: usize = 2;
 const MAX_CONCURRENT_LOCAL_SUBMISSIONS: usize = MAX_CONCURRENT_HANDLE_SUBMISSIONS;
 
 type MempoolReply = oneshot::Sender<Result<MempoolResponse, MempoolServiceError>>;
+
+enum BlockEventWork {
+    Event(Arc<BlockEvent>),
+    Lagged(u64),
+}
 
 /// A convenience struct to hold all the Mempool service streams
 pub struct MempoolStreams<STxIn, SLocalReq> {
@@ -125,6 +130,9 @@ impl MempoolService {
         pin_mut!(local_request_stream);
         let mut block_event_stream = streams.block_event_stream;
         let mut request_receiver = streams.request_receiver;
+        let (block_event_work_tx, block_event_work_rx) = mpsc::unbounded_channel();
+        let block_event_worker = Self::spawn_block_event_worker(self.inbound_handlers.clone(), block_event_work_rx);
+        let mut block_events_closed = false;
 
         loop {
             tokio::select! {
@@ -154,19 +162,38 @@ impl MempoolService {
                     self.spawn_handle_local_request(local_request_context);
                 },
 
-                // Block events from local Base Node.
-                block_event = block_event_stream.recv() => {
-                    if let Ok(block_event) = block_event {
-                        self.spawn_handle_block_event(block_event);
+                // Block events from local Base Node, processed sequentially off the select loop.
+                block_event = block_event_stream.recv(), if !block_events_closed => {
+                    match block_event {
+                        Ok(block_event) => {
+                            if block_event_work_tx.send(BlockEventWork::Event(block_event)).is_err() {
+                                error!(target: LOG_TARGET, "Mempool block event worker stopped unexpectedly");
+                                block_events_closed = true;
+                            }
+                        },
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            if block_event_work_tx.send(BlockEventWork::Lagged(skipped)).is_err() {
+                                error!(target: LOG_TARGET, "Mempool block event worker stopped unexpectedly");
+                                block_events_closed = true;
+                            }
+                        },
+                        Err(broadcast::error::RecvError::Closed) => {
+                            debug!(target: LOG_TARGET, "Block event stream closed");
+                            block_events_closed = true;
+                        },
                     }
                 },
-
 
                 else => {
                     info!(target: LOG_TARGET, "Mempool service shutting down");
                     break;
                 }
             }
+        }
+
+        drop(block_event_work_tx);
+        if let Err(e) = block_event_worker.await {
+            error!(target: LOG_TARGET, "Mempool block event worker task failed: {e}");
         }
 
         Ok(())
@@ -205,14 +232,21 @@ impl MempoolService {
         });
     }
 
-    fn spawn_handle_block_event(&self, block_event: Arc<BlockEvent>) {
-        let mut inbound_handlers = self.inbound_handlers.clone();
+    fn spawn_block_event_worker(
+        mut inbound_handlers: MempoolInboundHandlers,
+        mut block_event_rx: mpsc::UnboundedReceiver<BlockEventWork>,
+    ) -> task::JoinHandle<()> {
         task::spawn(async move {
-            let result = inbound_handlers.handle_block_event(&block_event).await;
-            if let Err(e) = result {
-                error!(target: LOG_TARGET, "Failed to handle base node block event: {e}");
+            while let Some(work) = block_event_rx.recv().await {
+                let result = match work {
+                    BlockEventWork::Event(block_event) => inbound_handlers.handle_block_event(&block_event).await,
+                    BlockEventWork::Lagged(skipped) => inbound_handlers.handle_block_events_lagged(skipped).await,
+                };
+                if let Err(e) = result {
+                    error!(target: LOG_TARGET, "Failed to handle base node block event: {e}");
+                }
             }
-        });
+        })
     }
 
     /// Handle a raw inbound transaction message. Decoding and validation are both done in a spawned task, under a
@@ -806,5 +840,87 @@ mod test {
         assert_eq!(*propagated_tx, tx);
         assert_eq!(excluded, vec![peer]);
         service.task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closed_block_event_stream_allows_clean_shutdown() {
+        use futures::stream;
+
+        let validator = Arc::new(CountingValidator::default());
+        let mempool = Mempool::new(MempoolConfig::default(), create_consensus_rules(), Box::new(validator));
+        let (tx_sender, _propagated) = mpsc::unbounded_channel();
+        let inbound_handlers = MempoolInboundHandlers::new(mempool, OutboundMempoolServiceInterface::new(tx_sender));
+        let (outbound_sender, _outbound_receiver) = mpsc::unbounded_channel();
+        let service = MempoolService::new(OutboundMessageRequester::new(outbound_sender), inbound_handlers);
+
+        let (outbound_tx_sender, outbound_tx_stream) = mpsc::unbounded_channel();
+        let (block_event_sender, block_event_stream) = tokio::sync::broadcast::channel(1);
+        let (request_sender, request_receiver) = reply_channel::unbounded();
+        let (local_sender, local_request_stream) = reply_channel::unbounded();
+        drop(outbound_tx_sender);
+        drop(block_event_sender);
+        drop(request_sender);
+        drop(local_sender);
+
+        let streams = MempoolStreams {
+            outbound_tx_stream,
+            inbound_transaction_stream: stream::empty::<Arc<PeerMessage>>(),
+            local_request_stream,
+            block_event_stream,
+            request_receiver,
+        };
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), service.start(streams))
+            .await
+            .expect("service did not shut down after block event stream closed");
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lagged_block_events_trigger_mempool_sync() {
+        use std::sync::atomic::Ordering;
+
+        use futures::stream;
+
+        let validator = Arc::new(CountingValidator::default());
+        let mut config = MempoolConfig::default();
+        config.unconfirmed_pool.min_fee = 0;
+        let mempool = Mempool::new(config, create_consensus_rules(), Box::new(validator.clone()));
+        let key_manager = KeyManager::new_random().unwrap();
+        mempool.insert(Arc::new(new_tx(&key_manager))).await.unwrap();
+        assert_eq!(validator.calls.load(Ordering::SeqCst), 1);
+
+        let (tx_sender, _propagated) = mpsc::unbounded_channel();
+        let inbound_handlers = MempoolInboundHandlers::new(mempool, OutboundMempoolServiceInterface::new(tx_sender));
+        let (outbound_sender, _outbound_receiver) = mpsc::unbounded_channel();
+        let service = MempoolService::new(OutboundMessageRequester::new(outbound_sender), inbound_handlers);
+
+        let (_outbound_tx_sender, outbound_tx_stream) = mpsc::unbounded_channel();
+        let (block_event_sender, block_event_stream) = tokio::sync::broadcast::channel(1);
+        let (_request_sender, request_receiver) = reply_channel::unbounded();
+        let (_local_sender, local_request_stream) = reply_channel::unbounded();
+
+        // Overflow the capacity-1 broadcast channel before starting so recv() yields RecvError::Lagged(1)
+        let _ = block_event_sender.send(Arc::new(BlockEvent::BlockSyncRewind(vec![])));
+        let _ = block_event_sender.send(Arc::new(BlockEvent::BlockSyncRewind(vec![])));
+
+        let streams = MempoolStreams {
+            outbound_tx_stream,
+            inbound_transaction_stream: stream::pending::<Arc<PeerMessage>>(),
+            local_request_stream,
+            block_event_stream,
+            request_receiver,
+        };
+        let service_task = tokio::spawn(service.start(streams));
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while validator.calls.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("lagged block event did not trigger mempool resync");
+
+        service_task.abort();
     }
 }
