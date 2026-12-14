@@ -336,32 +336,41 @@ impl ReorgPool {
     }
 
     fn cleanup_expired(&mut self, height: u64) {
-        let height = match height.checked_sub(self.config.expiry_height) {
+        let expiry_height = match height.checked_sub(self.config.expiry_height) {
             Some(h) => h,
             None => return,
         };
 
-        if let Some(tx_ids) = self.txs_by_height.remove(&height) {
-            debug!(
-                target: LOG_TARGET,
-                "Clearing {} transactions from mempool for height {}",
-                tx_ids.len(),
-                height
-            );
-            for tx_id in tx_ids {
-                let tx = self.tx_by_key.remove(&tx_id).expect("reorg mempool out of sync");
-                self.remove_from_kernel_set_index(tx_id, &tx);
+        let expired_heights: Vec<u64> = self
+            .txs_by_height
+            .keys()
+            .copied()
+            .filter(|&h| h <= expiry_height)
+            .collect();
 
-                for kernel in tx.body.kernels() {
-                    let sig = kernel.excess_sig.get_signature();
-                    if let Some(keys) = self.txs_by_signature.get_mut(sig) {
-                        let pos = keys
-                            .iter()
-                            .position(|k| *k == tx_id)
-                            .expect("reorg mempool out of sync");
-                        keys.remove(pos);
-                        if keys.is_empty() {
-                            self.txs_by_signature.remove(sig);
+        for expired_height in expired_heights {
+            if let Some(tx_ids) = self.txs_by_height.remove(&expired_height) {
+                debug!(
+                    target: LOG_TARGET,
+                    "Clearing {} transactions from mempool for height {}",
+                    tx_ids.len(),
+                    expired_height
+                );
+                for tx_id in tx_ids {
+                    let tx = self.tx_by_key.remove(&tx_id).expect("reorg mempool out of sync");
+                    self.remove_from_kernel_set_index(tx_id, &tx);
+
+                    for kernel in tx.body.kernels() {
+                        let sig = kernel.excess_sig.get_signature();
+                        if let Some(keys) = self.txs_by_signature.get_mut(sig) {
+                            let pos = keys
+                                .iter()
+                                .position(|k| *k == tx_id)
+                                .expect("reorg mempool out of sync");
+                            keys.remove(pos);
+                            if keys.is_empty() {
+                                self.txs_by_signature.remove(sig);
+                            }
                         }
                     }
                 }
@@ -455,6 +464,38 @@ mod test {
         assert!(!reorg_pool.has_tx_with_excess_sig(&tx4.body.kernels()[0].excess_sig));
         assert!(reorg_pool.has_tx_with_excess_sig(&tx5.body.kernels()[0].excess_sig));
         assert!(reorg_pool.has_tx_with_excess_sig(&tx6.body.kernels()[0].excess_sig));
+    }
+
+    #[tokio::test]
+    async fn test_expire_skipped_heights() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let tx1 = Arc::new(
+            tx!(MicroMinotari(100_000), fee: MicroMinotari(100), lock: 4000, inputs: 2, outputs: 1, &key_manager)
+                .expect("Failed to get tx")
+                .0,
+        );
+        let tx2 = Arc::new(
+            tx!(MicroMinotari(100_000), fee: MicroMinotari(60), lock: 3000, inputs: 2, outputs: 1, &key_manager)
+                .expect("Failed to get tx")
+                .0,
+        );
+        let tx3 = Arc::new(
+            tx!(MicroMinotari(100_000), fee: MicroMinotari(20), lock: 2500, inputs: 2, outputs: 1, &key_manager)
+                .expect("Failed to get tx")
+                .0,
+        );
+
+        let mut reorg_pool = ReorgPool::new(ReorgPoolConfig { expiry_height: 2 });
+        reorg_pool.insert(1, tx1.clone());
+        reorg_pool.insert(2, tx2.clone());
+        // Jump ahead across heights with no published transactions (e.g., empty blocks or reorg)
+        reorg_pool.insert(6, tx3.clone());
+
+        assert_eq!(reorg_pool.len(), 1);
+        assert_eq!(reorg_pool.txs_by_height.len(), 1);
+        assert!(!reorg_pool.has_tx_with_excess_sig(&tx1.body.kernels()[0].excess_sig));
+        assert!(!reorg_pool.has_tx_with_excess_sig(&tx2.body.kernels()[0].excess_sig));
+        assert!(reorg_pool.has_tx_with_excess_sig(&tx3.body.kernels()[0].excess_sig));
     }
 
     #[tokio::test]
