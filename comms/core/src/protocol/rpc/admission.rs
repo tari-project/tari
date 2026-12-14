@@ -28,7 +28,8 @@ use crate::peer_manager::NodeId;
 /// before prost allocates anything for it (see [RpcServerBuilder::with_admission](super::RpcServerBuilder)).
 pub trait RpcAdmission: Send + Sync {
     /// Returns false to refuse the request with `RpcStatusCode::Busy`. `items` is the number of embedded message
-    /// instances the decode budget counted.
+    /// instances the decode budget counted. A refusal should still cost the peer something, since checking the budget
+    /// scanned `wire_len` bytes.
     fn admit(&self, peer: &NodeId, method: u32, wire_len: usize, items: usize) -> bool;
 }
 
@@ -38,7 +39,8 @@ pub trait RpcAdmission: Send + Sync {
 pub const DECODE_ITEM_COST_BYTES: usize = 256;
 
 /// A per-peer token bucket of decode bytes. Each request costs its wire length plus [DECODE_ITEM_COST_BYTES] per
-/// counted item; a peer whose bucket cannot cover the cost is refused until it refills.
+/// counted item; a peer whose bucket cannot cover the cost is refused until it refills. A refused request is still
+/// charged its wire length, which the decode budget check scanned.
 pub struct PeerDecodeTokenBucket {
     capacity: f64,
     refill_per_sec: f64,
@@ -59,7 +61,8 @@ impl PeerDecodeTokenBucket {
         (tokens + now.saturating_duration_since(last).as_secs_f64() * self.refill_per_sec).min(self.capacity)
     }
 
-    fn admit_at(&self, peer: &NodeId, cost: f64, now: Instant) -> bool {
+    fn admit_at(&self, peer: &NodeId, wire_len: usize, items: usize, now: Instant) -> bool {
+        let cost = wire_len.saturating_add(items.saturating_mul(DECODE_ITEM_COST_BYTES)) as f64;
         let mut buckets = acquire_lock!(self.buckets);
         if !buckets.contains_key(peer) {
             // A full bucket is the same as no bucket, so this only keeps peers that spent recently
@@ -68,17 +71,16 @@ impl PeerDecodeTokenBucket {
         let bucket = buckets.entry(peer.clone()).or_insert((self.capacity, now));
         let level = self.level(*bucket, now);
         // A request costing more than the whole bucket is admitted once it is full, leaving the peer in debt, so that
-        // no valid request is refused forever
+        // no valid request is refused forever. Debt only grows while the peer keeps sending, and refills once it stops.
         let admitted = level >= cost.min(self.capacity);
-        *bucket = (if admitted { level - cost } else { level }, now);
+        *bucket = (level - if admitted { cost } else { wire_len as f64 }, now);
         admitted
     }
 }
 
 impl RpcAdmission for PeerDecodeTokenBucket {
     fn admit(&self, peer: &NodeId, _method: u32, wire_len: usize, items: usize) -> bool {
-        let cost = wire_len.saturating_add(items.saturating_mul(DECODE_ITEM_COST_BYTES));
-        self.admit_at(peer, cost as f64, Instant::now())
+        self.admit_at(peer, wire_len, items, Instant::now())
     }
 }
 
@@ -92,38 +94,58 @@ mod test {
         NodeId::try_from(&[n; 13][..]).unwrap()
     }
 
+    fn secs(now: Instant, secs: u64) -> Instant {
+        now.checked_add(Duration::from_secs(secs)).unwrap()
+    }
+
     #[test]
     fn refuses_until_the_bucket_refills() {
         let bucket = PeerDecodeTokenBucket::new(1000, 100);
         let now = Instant::now();
-        assert!(bucket.admit_at(&peer(1), 600.0, now));
-        assert!(!bucket.admit_at(&peer(1), 600.0, now));
+        assert!(bucket.admit_at(&peer(1), 600, 0, now));
         // Other peers have their own bucket
-        assert!(bucket.admit_at(&peer(2), 600.0, now));
-        // 400 left + 2s * 100/s
-        assert!(bucket.admit_at(&peer(1), 600.0, now + Duration::from_secs(2)));
-        assert!(!bucket.admit_at(&peer(1), 1.0, now + Duration::from_secs(2)));
+        assert!(bucket.admit_at(&peer(2), 600, 0, now));
+        // 400 left + 1s * 100/s
+        assert!(!bucket.admit_at(&peer(1), 800, 0, secs(now, 1)));
+        // Refused at 500, charged 800: -300 + 10s * 100/s
+        assert!(bucket.admit_at(&peer(1), 700, 0, secs(now, 11)));
+        assert!(!bucket.admit_at(&peer(1), 1, 0, secs(now, 11)));
+    }
+
+    #[test]
+    fn a_refused_request_is_charged_its_wire_length_and_the_peer_recovers() {
+        let bucket = PeerDecodeTokenBucket::new(1000, 100);
+        let now = Instant::now();
+        assert!(bucket.admit_at(&peer(1), 900, 0, now));
+        // 100 left: refused for its items, charged only its 50 wire bytes
+        assert!(!bucket.admit_at(&peer(1), 50, 1, now));
+        assert!(bucket.admit_at(&peer(1), 50, 0, now));
+        assert!(!bucket.admit_at(&peer(1), 1, 0, now));
+        // Refusals drive the level below zero...
+        assert!(!bucket.admit_at(&peer(1), 499, 0, now));
+        // ...and it refills once the peer stops: -500 + 10s * 100/s
+        assert!(bucket.admit_at(&peer(1), 500, 0, secs(now, 10)));
     }
 
     #[test]
     fn a_request_larger_than_the_bucket_is_admitted_when_full_and_leaves_a_debt() {
         let bucket = PeerDecodeTokenBucket::new(1000, 100);
         let now = Instant::now();
-        assert!(bucket.admit_at(&peer(1), 1500.0, now));
-        // -500 + 10s * 100/s = 500
-        assert!(!bucket.admit_at(&peer(1), 600.0, now + Duration::from_secs(10)));
-        assert!(bucket.admit_at(&peer(1), 500.0, now + Duration::from_secs(10)));
+        assert!(bucket.admit_at(&peer(1), 1500, 0, now));
+        // -500 + 10s * 100/s
+        assert!(bucket.admit_at(&peer(1), 500, 0, secs(now, 10)));
+        assert!(!bucket.admit_at(&peer(1), 1, 0, secs(now, 10)));
     }
 
     #[test]
     fn full_buckets_are_dropped() {
         let bucket = PeerDecodeTokenBucket::new(1000, 100);
         let now = Instant::now();
-        assert!(bucket.admit_at(&peer(1), 500.0, now));
-        assert!(bucket.admit_at(&peer(2), 500.0, now + Duration::from_secs(1)));
+        assert!(bucket.admit_at(&peer(1), 500, 0, now));
+        assert!(bucket.admit_at(&peer(2), 500, 0, secs(now, 1)));
         assert_eq!(acquire_lock!(bucket.buckets).len(), 2);
         // peer 1 is full again by now, peer 2 is not
-        assert!(bucket.admit_at(&peer(3), 1.0, now + Duration::from_secs(5)));
+        assert!(bucket.admit_at(&peer(3), 1, 0, secs(now, 5)));
         let buckets = acquire_lock!(bucket.buckets);
         assert!(!buckets.contains_key(&peer(1)));
         assert!(buckets.contains_key(&peer(2)));

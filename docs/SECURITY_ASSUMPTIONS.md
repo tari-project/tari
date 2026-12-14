@@ -235,7 +235,9 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   request before decoding it. The base node's admission hook is a decode-bytes token bucket keyed by the requesting
   peer's node id.
 - **What that means:** A sync or discovery peer can decline any request with `Busy` and is only dropped for that round,
-  without a ban. A peer with many node ids gets one bucket per id; there is no global limit across peers.
+  without a ban. Header, block and horizon sync then try that peer, and one that refused the RPC handshake as
+  unavailable, after the others while that outcome is recent (30 minutes); it never counts towards a ban. A peer with
+  many node ids gets one bucket per id; there is no global limit across peers.
 - **Not covered:** A `Busy` status after the server has sent any response data for the request: the client turns it
   into a protocol error, which is banned as before. Decode memory per request, which the decode budget and session
   limits still bound. Peers running older releases decode `Busy` as an unknown status and may short-ban a node that

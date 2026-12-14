@@ -75,6 +75,8 @@ pub(crate) struct MockSyncPeer {
     pub(crate) sync_blocks_stall: Duration,
     /// Ends the `sync_blocks` stream with NotFound after the stall
     pub(crate) sync_blocks_not_found: bool,
+    /// Refuses `sync_blocks` with Busy, as an admission hook does
+    pub(crate) sync_blocks_busy: bool,
 }
 
 impl MockSyncPeer {
@@ -88,6 +90,7 @@ impl MockSyncPeer {
             blocks_to_serve: vec![],
             sync_blocks_stall: Duration::ZERO,
             sync_blocks_not_found: false,
+            sync_blocks_busy: false,
         }
     }
 }
@@ -98,6 +101,9 @@ impl BaseNodeSyncService for MockSyncPeer {
         &self,
         _: Request<SyncBlocksRequest>,
     ) -> Result<Streaming<proto::base_node::BlockBodyResponse>, RpcStatus> {
+        if self.sync_blocks_busy {
+            return Err(RpcStatus::busy("later"));
+        }
         for block in &self.blocks_to_add {
             self.local_db.add_block(block.to_arc_block()).unwrap();
         }

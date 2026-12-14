@@ -85,8 +85,9 @@ use crate::{
 const LOG_TARGET: &str = "c::bn::initialization";
 /// The minimum buffer size for the base node pubsub_connector channel
 const BASE_NODE_BUFFER_MIN_SIZE: usize = 30;
-/// Per-peer RPC decode budget: room for two of the largest requests (a full 6 MiB body request at its item budget
-/// is charged about 70 MiB) back to back, then about one every four seconds
+/// Per-peer RPC decode budget: room for two of the largest requests back to back, then about one every four seconds.
+/// The largest is a body request at the 6 MiB `RPC_MAX_REQUEST_SIZE` cap (the 8 MiB frame size applies only to
+/// responses) carrying its 262,144-item budget, charged 6 MiB + 262,144 x 256 bytes, about 70 MiB.
 const RPC_PEER_DECODE_BURST_BYTES: u64 = 160 * 1024 * 1024;
 const RPC_PEER_DECODE_BYTES_PER_SEC: u64 = 16 * 1024 * 1024;
 

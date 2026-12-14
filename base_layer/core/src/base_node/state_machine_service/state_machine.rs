@@ -109,6 +109,9 @@ pub struct BaseNodeStateMachine<B: BlockchainBackend> {
     pub(super) header_sync_chain_changes: HashMap<NodeId, Vec<Instant>>,
     /// When block sync attempts with each peer ended without a block or a ban, kept across sync rounds
     pub(super) block_sync_attempts_without_block: HashMap<NodeId, Vec<Instant>>,
+    /// When each sync peer recently could not take a session or answered Busy, kept across sync rounds so that header,
+    /// block and horizon sync try it last. Never counts towards a ban.
+    pub(super) sync_peers_unavailable: HashMap<NodeId, Vec<Instant>>,
     is_bootstrapped: bool,
     pub(super) is_primary_bootstrap_complete: bool,
     event_publisher: broadcast::Sender<Arc<StateEvent>>,
@@ -148,6 +151,7 @@ impl<B: BlockchainBackend + 'static> BaseNodeStateMachine<B> {
             randomx_factory,
             header_sync_chain_changes: HashMap::new(),
             block_sync_attempts_without_block: HashMap::new(),
+            sync_peers_unavailable: HashMap::new(),
             is_bootstrapped: false,
             is_primary_bootstrap_complete: false,
             consensus_rules,

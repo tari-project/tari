@@ -82,6 +82,8 @@ pub struct BlockSynchronizer<'a, B> {
     received_valid_block: bool,
     /// When block sync attempts with each peer ended without a block or a ban, kept across sync rounds
     attempts_without_block: &'a mut HashMap<NodeId, Vec<Instant>>,
+    /// When each peer recently could not take a session or answered Busy, kept across sync rounds. Only orders peers.
+    unavailable_peers: &'a mut HashMap<NodeId, Vec<Instant>>,
 }
 
 impl<'a, B: BlockchainBackend + 'static> BlockSynchronizer<'a, B> {
@@ -92,6 +94,7 @@ impl<'a, B: BlockchainBackend + 'static> BlockSynchronizer<'a, B> {
         sync_peers: &'a mut Vec<SyncPeer>,
         block_validator: Arc<dyn BlockBodyValidator<B>>,
         attempts_without_block: &'a mut HashMap<NodeId, Vec<Instant>>,
+        unavailable_peers: &'a mut HashMap<NodeId, Vec<Instant>>,
     ) -> Self {
         let peer_ban_manager = PeerBanManager::new(config.clone(), connectivity.clone());
         Self {
@@ -106,6 +109,7 @@ impl<'a, B: BlockchainBackend + 'static> BlockSynchronizer<'a, B> {
             attempt_network_time: Duration::ZERO,
             received_valid_block: false,
             attempts_without_block,
+            unavailable_peers,
         }
     }
 
@@ -236,9 +240,12 @@ impl<'a, B: BlockchainBackend + 'static> BlockSynchronizer<'a, B> {
     #[allow(clippy::too_many_lines)]
     async fn attempt_block_sync(&mut self, max_latency: Duration) -> Result<(), BlockSyncError> {
         let mut sync_peer_node_ids = self.sync_peers.iter().map(|p| p.node_id()).cloned().collect::<Vec<_>>();
-        // Peers whose recent attempts ended without a block go last
+        // Peers whose recent attempts ended without a block, or that were recently unavailable, go last
         prune_recent_outcomes(self.attempts_without_block);
-        sync_peer_node_ids.sort_by_key(|node_id| self.attempts_without_block.contains_key(node_id));
+        prune_recent_outcomes(self.unavailable_peers);
+        sync_peer_node_ids.sort_by_key(|node_id| {
+            self.attempts_without_block.contains_key(node_id) || self.unavailable_peers.contains_key(node_id)
+        });
         info!(
             target: LOG_TARGET,
             "Attempting to sync blocks({} sync peers)",
@@ -325,6 +332,9 @@ impl<'a, B: BlockchainBackend + 'static> BlockSynchronizer<'a, B> {
                     if rpc_setup_failure_is_peer_caused(&e) {
                         self.end_attempt_without_block(&node_id).await;
                     }
+                    if e.is_handshake_unavailable() {
+                        record_recent_outcome(self.unavailable_peers, &node_id);
+                    }
                     self.remove_sync_peer(&node_id);
                     continue;
                 },
@@ -360,10 +370,14 @@ impl<'a, B: BlockchainBackend + 'static> BlockSynchronizer<'a, B> {
             match self.synchronize_blocks(sync_peer, client, max_latency).await {
                 Ok(_) => {
                     self.attempts_without_block.remove(&node_id);
+                    self.unavailable_peers.remove(&node_id);
                     return Ok(());
                 },
                 Err(err) => {
                     self.ban_sync_peer(&node_id, &err).await;
+                    if err.is_peer_busy() {
+                        record_recent_outcome(self.unavailable_peers, &node_id);
+                    }
                     if self.received_valid_block {
                         self.attempts_without_block.remove(&node_id);
                     } else if self.sync_failure_is_peer_caused(&err, claimed_difficulty).await? {

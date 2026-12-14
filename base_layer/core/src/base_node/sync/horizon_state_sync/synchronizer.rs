@@ -22,7 +22,7 @@
 
 use std::{
     cmp,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     convert::{TryFrom, TryInto},
     sync::Arc,
     time::{Duration, Instant},
@@ -60,7 +60,7 @@ use crate::{
     base_node::sync::{
         BlockchainSyncConfig,
         SyncPeer,
-        ban::PeerBanManager,
+        ban::{PeerBanManager, prune_recent_outcomes, record_recent_outcome},
         hooks::Hooks,
         horizon_state_sync::{HorizonSyncInfo, HorizonSyncStatus},
         rpc,
@@ -161,6 +161,8 @@ pub struct HorizonStateSynchronization<'a, B> {
     /// Set until the first request of an attempt succeeds, if the peer may still hold an earlier session
     session_may_be_busy: bool,
     attempted_peers: Vec<NodeId>,
+    /// When each peer recently could not take a session or answered Busy, kept across sync rounds. Only orders peers.
+    unavailable_peers: &'a mut HashMap<NodeId, Vec<Instant>>,
 }
 
 impl<'a, B: BlockchainBackend + 'static> HorizonStateSynchronization<'a, B> {
@@ -174,6 +176,7 @@ impl<'a, B: BlockchainBackend + 'static> HorizonStateSynchronization<'a, B> {
         horizon_sync_height: u64,
         prover: Arc<RangeProofService>,
         final_state_validator: Arc<dyn FinalHorizonStateValidation<B>>,
+        unavailable_peers: &'a mut HashMap<NodeId, Vec<Instant>>,
     ) -> Self {
         let peer_ban_manager = PeerBanManager::new(config.clone(), connectivity.clone());
         let max_items_per_block = max_streamed_items_per_block(&rules);
@@ -200,6 +203,7 @@ impl<'a, B: BlockchainBackend + 'static> HorizonStateSynchronization<'a, B> {
             carried_wait: Duration::ZERO,
             session_may_be_busy: false,
             attempted_peers: Vec::new(),
+            unavailable_peers,
         }
     }
 
@@ -298,7 +302,10 @@ impl<'a, B: BlockchainBackend + 'static> HorizonStateSynchronization<'a, B> {
     }
 
     async fn sync(&mut self, to_header: &BlockHeader) -> Result<(), HorizonSyncError> {
-        let sync_peer_node_ids = self.sync_peers.iter().map(|p| p.node_id()).cloned().collect::<Vec<_>>();
+        let mut sync_peer_node_ids = self.sync_peers.iter().map(|p| p.node_id()).cloned().collect::<Vec<_>>();
+        // Peers that were recently unavailable go last
+        prune_recent_outcomes(self.unavailable_peers);
+        sync_peer_node_ids.sort_by_key(|node_id| self.unavailable_peers.contains_key(node_id));
         info!(
             target: LOG_TARGET,
             "Attempting to sync horizon state ({} sync peers)",
@@ -310,12 +317,18 @@ impl<'a, B: BlockchainBackend + 'static> HorizonStateSynchronization<'a, B> {
         let mut last_err = None;
         for node_id in sync_peer_node_ids {
             match self.connect_and_attempt_sync(&node_id, to_header).await {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    self.unavailable_peers.remove(&node_id);
+                    return Ok(());
+                },
                 // Try another peer
                 Err(err) => {
                     // A fault in the local database fails every peer the same way
                     if err.is_local_failure() {
                         return Err(err);
+                    }
+                    if err.is_peer_unavailable() {
+                        record_recent_outcome(self.unavailable_peers, &node_id);
                     }
                     let ban_reason = HorizonSyncError::get_ban_reason(&err);
 
@@ -1901,6 +1914,8 @@ mod tests {
             horizon_sync_height,
             prover,
             validator,
+            // Kept for the length of the test
+            Box::leak(Box::default()),
         )
     }
 
@@ -4570,6 +4585,7 @@ mod tests {
             RandomXFactory::default(),
             db.get_chain_metadata().unwrap(),
             &mut chain_changes,
+            Box::leak(Box::default()),
         );
         header_sync.synchronize().await.map(|_| ())
     }
@@ -4603,6 +4619,7 @@ mod tests {
             fork[0].height(),
             CryptoFactories::default().range_proof,
             balance_validator,
+            Box::leak(Box::default()),
         );
         let err = horizon_sync.synchronize().await.unwrap_err();
         assert!(

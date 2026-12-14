@@ -92,6 +92,7 @@ where
         RandomXFactory::default(),
         local_metadata,
         chain_changes,
+        Box::leak(Box::default()),
     );
     synchronizer.on_starting(on_starting);
     synchronizer.synchronize().await

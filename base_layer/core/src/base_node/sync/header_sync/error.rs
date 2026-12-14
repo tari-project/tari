@@ -139,6 +139,16 @@ impl BlockHeaderSyncError {
         }
     }
 
+    /// Whether the peer could not take a session or answered Busy. Neither is misbehaviour.
+    pub fn is_peer_unavailable(&self) -> bool {
+        match self {
+            BlockHeaderSyncError::SyncPeerUnavailable(_) => true,
+            BlockHeaderSyncError::RpcError(RpcError::RequestFailed(status)) |
+            BlockHeaderSyncError::RpcRequestError(status) => status.is_busy(),
+            _ => false,
+        }
+    }
+
     pub fn get_ban_reason(&self) -> Option<BanReason> {
         match self {
             // no ban
@@ -154,13 +164,7 @@ impl BlockHeaderSyncError {
             BlockHeaderSyncError::SyncPeerUnavailable(_) |
             BlockHeaderSyncError::TargetDifficultiesError(_) |
             BlockHeaderSyncError::PeerNotFound => None,
-            // The peer is rate limiting us: not misbehaviour
-            BlockHeaderSyncError::RpcError(RpcError::RequestFailed(status)) |
-            BlockHeaderSyncError::RpcRequestError(status)
-                if status.is_busy() =>
-            {
-                None
-            },
+            _ if self.is_peer_unavailable() => None,
             // Not counted as a chain change either: the peer has not been asked for anything yet
             BlockHeaderSyncError::PeerClaimNoLongerAhead { .. } => None,
             BlockHeaderSyncError::ChainStorageError(e) => e.get_ban_reason(),

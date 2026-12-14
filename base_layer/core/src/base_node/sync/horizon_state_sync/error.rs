@@ -167,6 +167,17 @@ impl HorizonSyncError {
         }
     }
 
+    /// Whether the peer could not take a session or answered Busy. Neither is misbehaviour.
+    pub fn is_peer_unavailable(&self) -> bool {
+        match self {
+            HorizonSyncError::SyncPeerUnavailable(_) => true,
+            HorizonSyncError::RpcError(RpcError::RequestFailed(status)) | HorizonSyncError::RpcStatus(status) => {
+                status.is_busy()
+            },
+            _ => false,
+        }
+    }
+
     pub fn get_ban_reason(&self) -> Option<BanReason> {
         match self {
             // no ban
@@ -188,12 +199,7 @@ impl HorizonSyncError {
             HorizonSyncError::FinalOutputCountMismatch { .. } |
             HorizonSyncError::JoinError(_) |
             HorizonSyncError::MrHashError(_) => None,
-            // The peer is rate limiting us: not misbehaviour
-            HorizonSyncError::RpcError(RpcError::RequestFailed(status)) | HorizonSyncError::RpcStatus(status)
-                if status.is_busy() =>
-            {
-                None
-            },
+            _ if self.is_peer_unavailable() => None,
 
             // short ban
             err @ HorizonSyncError::MaxLatencyExceeded { .. } |
