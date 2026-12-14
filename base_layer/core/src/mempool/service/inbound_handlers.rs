@@ -386,6 +386,17 @@ impl MempoolInboundHandlers {
 
         Ok(())
     }
+
+    /// Resync the mempool after missing one or more block events from the base node broadcast channel.
+    pub async fn handle_block_events_lagged(&mut self, skipped: u64) -> Result<(), MempoolServiceError> {
+        warn!(
+            target: LOG_TARGET,
+            "Resyncing mempool after lagging behind block events by {skipped} event(s)"
+        );
+        self.mempool.process_sync().await?;
+        self.update_pool_size_metrics().await;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
