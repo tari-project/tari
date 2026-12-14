@@ -44,7 +44,13 @@ use crate::{
         BlockSynchronizer,
         BlockchainSyncConfig,
         SyncPeer,
-        mock_sync_peer::{MockSyncPeer, banned_peers, connect_mock_peer, connect_mock_peer_as},
+        mock_sync_peer::{
+            MockSyncPeer,
+            banned_peers,
+            connect_mock_peer,
+            connect_mock_peer_as,
+            connect_refusing_mock_peer,
+        },
     },
     blocks::UpdateBlockAccumulatedData,
     chain_storage::{BlockchainDatabase, DbTransaction, HorizonStateTreeUpdate, HorizonSyncOutputCheckpoint},
@@ -287,7 +293,7 @@ async fn a_busy_peer_is_recorded_as_unavailable_without_a_ban() {
     let (connectivity, connectivity_mock) = create_connectivity_mock();
     let connectivity_mock = connectivity_mock.spawn();
     let mut busy = MockSyncPeer::new(&db, None);
-    busy.sync_blocks_busy = true;
+    busy.busy = true;
     let (busy_peer, _busy_server) = connect_mock_peer(&connectivity_mock, busy, claim_for(block)).await;
     let busy_node_id = busy_peer.node_id().clone();
     let mut serving = MockSyncPeer::new(&db, None);
@@ -309,6 +315,38 @@ async fn a_busy_peer_is_recorded_as_unavailable_without_a_ban() {
 
     assert_eq!(db.get_height().unwrap(), 1);
     assert!(unavailable_peers.contains_key(&busy_node_id), "{unavailable_peers:?}");
+    assert!(attempts_without_block.is_empty(), "{attempts_without_block:?}");
+    assert!(banned_peers(connectivity, &connectivity_mock).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_peer_that_refuses_the_session_is_recorded_as_unavailable_without_a_ban() {
+    let (db, chain) = headers_ahead_of_blocks(block_specs!(["A->GB"]), "A");
+    let block = chain.get("A").unwrap();
+    let (connectivity, connectivity_mock) = create_connectivity_mock();
+    let connectivity_mock = connectivity_mock.spawn();
+    let (refusing_peer, _refusing_server) =
+        connect_refusing_mock_peer(&connectivity_mock, MockSyncPeer::new(&db, None), claim_for(block)).await;
+    let refusing_node_id = refusing_peer.node_id().clone();
+    let mut serving = MockSyncPeer::new(&db, None);
+    serving.blocks_to_serve = vec![block.block().clone()];
+    let (serving_peer, _serving_server) = connect_mock_peer(&connectivity_mock, serving, claim_for(block)).await;
+    let mut attempts_without_block = HashMap::new();
+    let mut unavailable_peers = HashMap::new();
+
+    sync_blocks_with_history(
+        &db,
+        connectivity.clone(),
+        BlockchainSyncConfig::default(),
+        vec![refusing_peer, serving_peer],
+        &mut attempts_without_block,
+        &mut unavailable_peers,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(db.get_height().unwrap(), 1);
+    assert_eq!(unavailable_peers.keys().collect::<Vec<_>>(), vec![&refusing_node_id]);
     assert!(attempts_without_block.is_empty(), "{attempts_without_block:?}");
     assert!(banned_peers(connectivity, &connectivity_mock).await.is_empty());
 }

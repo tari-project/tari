@@ -332,7 +332,7 @@ impl<'a, B: BlockchainBackend + 'static> BlockSynchronizer<'a, B> {
                     if rpc_setup_failure_is_peer_caused(&e) {
                         self.end_attempt_without_block(&node_id).await;
                     }
-                    if e.is_handshake_unavailable() {
+                    if e.is_session_refused() {
                         record_recent_outcome(self.unavailable_peers, &node_id);
                     }
                     self.remove_sync_peer(&node_id);

@@ -167,15 +167,18 @@ impl HorizonSyncError {
         }
     }
 
-    /// Whether the peer could not take a session or answered Busy. Neither is misbehaviour.
+    /// Whether the peer answered Busy: it is rate limiting us, which is not misbehaviour
+    fn is_peer_busy(&self) -> bool {
+        matches!(
+            self,
+            HorizonSyncError::RpcError(RpcError::RequestFailed(status)) | HorizonSyncError::RpcStatus(status)
+                if status.is_busy()
+        )
+    }
+
+    /// Whether the peer itself refused us: it answered Busy or rejected the RPC session in the handshake
     pub fn is_peer_unavailable(&self) -> bool {
-        match self {
-            HorizonSyncError::SyncPeerUnavailable(_) => true,
-            HorizonSyncError::RpcError(RpcError::RequestFailed(status)) | HorizonSyncError::RpcStatus(status) => {
-                status.is_busy()
-            },
-            _ => false,
-        }
+        self.is_peer_busy() || matches!(self, HorizonSyncError::SyncPeerUnavailable(err) if err.is_session_refused())
     }
 
     pub fn get_ban_reason(&self) -> Option<BanReason> {
@@ -199,7 +202,7 @@ impl HorizonSyncError {
             HorizonSyncError::FinalOutputCountMismatch { .. } |
             HorizonSyncError::JoinError(_) |
             HorizonSyncError::MrHashError(_) => None,
-            _ if self.is_peer_unavailable() => None,
+            _ if self.is_peer_busy() => None,
 
             // short ban
             err @ HorizonSyncError::MaxLatencyExceeded { .. } |
@@ -344,6 +347,29 @@ mod connect_error_test {
             RpcStatus::general("general"),
         ] {
             assert!(!HorizonSyncError::RpcStatus(status).keeps_synced_outputs());
+        }
+    }
+
+    /// Only the peer itself refusing is recorded as unavailable; failures that may be ours are not
+    #[test]
+    fn only_a_refusal_by_the_peer_is_unavailable() {
+        let refused = HorizonSyncError::from_connect_error(RpcError::HandshakeError(RpcHandshakeError::Rejected(
+            HandshakeRejectReason::NoServerSessionsAvailable("full"),
+        )));
+        assert!(refused.is_peer_unavailable());
+        assert!(HorizonSyncError::RpcStatus(RpcStatus::busy("later")).is_peer_unavailable());
+        for err in [
+            HorizonSyncError::from_connect_error(RpcError::PeerConnectionError(
+                PeerConnectionError::YamuxControlError(YamuxControlError::TooManyStreams),
+            )),
+            HorizonSyncError::SyncPeerUnavailable(RpcError::ClientClosed),
+            // The give-up after a peer kept refusing because it still held our earlier session
+            HorizonSyncError::SyncPeerUnavailable(RpcError::RequestFailed(RpcStatus::forbidden(
+                "Existing sync session",
+            ))),
+        ] {
+            assert!(!err.is_peer_unavailable(), "{err}");
+            assert!(err.get_ban_reason().is_none(), "{err}");
         }
     }
 

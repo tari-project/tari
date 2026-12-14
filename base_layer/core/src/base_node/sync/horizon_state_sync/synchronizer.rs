@@ -4762,4 +4762,66 @@ mod tests {
         );
         assert!(kept_two_tranches(&chain, &db));
     }
+
+    /// A peer that answers Busy is recorded as unavailable without a ban, and a recorded peer is tried after the others
+    #[tokio::test]
+    async fn a_busy_peer_is_recorded_without_a_ban_and_a_recorded_peer_is_tried_last() {
+        use crate::{
+            base_node::sync::mock_sync_peer::{MockSyncPeer, banned_peers, connect_mock_peer},
+            test_helpers::blockchain::create_chained_blocks,
+        };
+
+        // Header "A" is ahead of our blocks, so its kernels are requested from the peer
+        let db = create_new_blockchain();
+        let genesis = Arc::new(db.fetch_block(0, true).unwrap().try_into_chain_block().unwrap());
+        let (_, chain) = create_chained_blocks(&db, block_specs!(["A->GB"]), genesis);
+        let block = chain.get("A").unwrap();
+        db.insert_valid_headers(vec![block.to_chain_header()]).unwrap();
+        let claim = ChainMetadata::new(
+            1,
+            *block.hash(),
+            0,
+            0,
+            block.accumulated_data().total_accumulated_difficulty,
+            0,
+        )
+        .unwrap();
+        let (connectivity, connectivity_mock) = create_connectivity_mock();
+        let connectivity_mock = connectivity_mock.spawn();
+        let busy = || {
+            let mut service = MockSyncPeer::new(&db, None);
+            service.busy = true;
+            service
+        };
+        let (recorded_peer, _recorded_server) = connect_mock_peer(&connectivity_mock, busy(), claim.clone()).await;
+        let (other_peer, _other_server) = connect_mock_peer(&connectivity_mock, busy(), claim).await;
+        let other_node_id = other_peer.node_id().clone();
+        let mut unavailable_peers = HashMap::new();
+        unavailable_peers.insert(recorded_peer.node_id().clone(), vec![Instant::now()]);
+        let mut sync_peers = vec![recorded_peer, other_peer];
+        let first_tried = Arc::new(std::sync::Mutex::new(None));
+        let hook_first_tried = first_tried.clone();
+
+        let mut horizon_sync = HorizonStateSynchronization::new(
+            BlockchainSyncConfig::default(),
+            db.clone().into(),
+            connectivity.clone(),
+            create_consensus_rules(),
+            &mut sync_peers,
+            1,
+            CryptoFactories::default().range_proof,
+            Arc::new(MockValidator::new(true)),
+            &mut unavailable_peers,
+        );
+        horizon_sync.on_starting(move |peer| {
+            *hook_first_tried.lock().unwrap() = Some(peer.node_id().clone());
+        });
+        let err = horizon_sync.synchronize().await.unwrap_err();
+        drop(horizon_sync);
+
+        assert!(matches!(err, HorizonSyncError::NoMoreSyncPeers(_)), "{err}");
+        assert_eq!(first_tried.lock().unwrap().as_ref(), Some(&other_node_id));
+        assert!(unavailable_peers.contains_key(&other_node_id), "{unavailable_peers:?}");
+        assert!(banned_peers(connectivity, &connectivity_mock).await.is_empty());
+    }
 }
