@@ -6295,14 +6295,21 @@ mod test {
 
             let vn_secret_key = PrivateKey::random(&mut rand::rng());
             let claim = CompressedPublicKey::from_secret_key(&vn_secret_key);
-            let signature =
-                ValidatorNodeSignature::sign_for_registration(&vn_secret_key, NETWORK, None, &claim, VnEpoch(10));
+            let signature = ValidatorNodeSignature::sign_for_registration(
+                &vn_secret_key,
+                NETWORK,
+                None,
+                &claim,
+                VnEpoch(0),
+                VnEpoch(10),
+            );
             let registration = TransactionOutput {
                 features: OutputFeatures::for_validator_node_registration(
                     signature,
                     claim.clone(),
                     None,
                     NETWORK,
+                    VnEpoch(0),
                     VnEpoch(10),
                 ),
                 ..Default::default()
@@ -6333,10 +6340,22 @@ mod test {
 
         fn vn_registration_tx(vn_secret_key: &PrivateKey, key_manager: &KeyManager) -> Arc<Transaction> {
             let claim = CompressedPublicKey::from_secret_key(vn_secret_key);
-            let signature =
-                ValidatorNodeSignature::sign_for_registration(vn_secret_key, NETWORK, None, &claim, VnEpoch(10));
-            let features =
-                OutputFeatures::for_validator_node_registration(signature, claim, None, NETWORK, VnEpoch(10));
+            let signature = ValidatorNodeSignature::sign_for_registration(
+                vn_secret_key,
+                NETWORK,
+                None,
+                &claim,
+                VnEpoch(0),
+                VnEpoch(10),
+            );
+            let features = OutputFeatures::for_validator_node_registration(
+                signature,
+                claim,
+                None,
+                NETWORK,
+                VnEpoch(0),
+                VnEpoch(10),
+            );
             Arc::new(
                 tx!(MicroMinotari(5_000), fee: MicroMinotari(5), inputs: 1, outputs: 1, features: features, key_manager)
                     .expect("Failed to get tx")

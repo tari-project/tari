@@ -19,6 +19,7 @@
 // SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
 // WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 // USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+use tari_common_types::epoch::VnEpoch;
 use tari_utilities::ByteArrayError;
 use thiserror::Error;
 
@@ -109,6 +110,8 @@ pub enum AggregatedBodyValidationError {
     ValidatorNodeRegistrationMinDepositAmount { min: MicroMinotari, actual: MicroMinotari },
     #[error("Validator registration has invalid maturity {actual}, must be at least {min}")]
     ValidatorNodeRegistrationMinLockHeight { min: u64, actual: u64 },
+    #[error("Validator registration min epoch {min_epoch} is after its max epoch {max_epoch}")]
+    ValidatorNodeRegistrationEpochRange { min_epoch: VnEpoch, max_epoch: VnEpoch },
     #[error("Author signature not valid for template registration")]
     TemplateAuthorSignatureNotValid,
     #[error("Validator node registration signature failed verification")]

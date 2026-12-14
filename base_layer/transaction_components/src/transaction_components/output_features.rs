@@ -159,9 +159,10 @@ impl OutputFeatures {
         claim_public_key: CompressedPublicKey,
         sidechain_deployment_key: Option<&PrivateKey>,
         network: u8,
-        vn_epoch: VnEpoch,
+        min_epoch: VnEpoch,
+        max_epoch: VnEpoch,
     ) -> OutputFeatures {
-        let vn_reg = ValidatorNodeRegistration::new(signature, claim_public_key, vn_epoch);
+        let vn_reg = ValidatorNodeRegistration::new(signature, claim_public_key, min_epoch, max_epoch);
         let data = SideChainFeatureData::ValidatorNodeRegistration(Box::new(vn_reg));
         let sidechain_id = sidechain_deployment_key.map(|k| SideChainId::sign(k, network, &data));
         OutputFeatures {

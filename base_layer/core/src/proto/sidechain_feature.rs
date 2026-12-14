@@ -124,6 +124,7 @@ impl TryFrom<proto::types::ValidatorNodeRegistration> for ValidatorNodeRegistrat
                     .ok_or("signature not provided")??,
             ),
             claim_public_key,
+            value.min_epoch.into(),
             value.max_epoch.into(),
         ))
     }
@@ -136,6 +137,7 @@ impl From<ValidatorNodeRegistration> for proto::types::ValidatorNodeRegistration
             signature: Some(value.signature().into()),
             claim_public_key: value.claim_public_key().to_vec(),
             max_epoch: value.max_epoch().as_u64(),
+            min_epoch: value.min_epoch().as_u64(),
         }
     }
 }
@@ -322,5 +324,23 @@ impl From<&SideChainId> for proto::types::SidechainId {
             public_key: value.public_key().to_vec(),
             knowledge_proof: Some(value.knowledge_proof().into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use tari_common_types::{epoch::VnEpoch, types::PrivateKey};
+    use tari_crypto::keys::SecretKey;
+
+    use super::*;
+
+    #[test]
+    fn a_validator_node_registration_round_trips() {
+        let sk = PrivateKey::random(&mut rand::rng());
+        let claim = CompressedPublicKey::from_secret_key(&sk);
+        let registration = ValidatorNodeRegistration::signed(&sk, 0x10, None, claim, VnEpoch(3), VnEpoch(9));
+        let encoded = proto::types::ValidatorNodeRegistration::from(registration.clone());
+        assert_eq!(encoded.min_epoch, 3);
+        assert_eq!(ValidatorNodeRegistration::try_from(encoded).unwrap(), registration);
     }
 }

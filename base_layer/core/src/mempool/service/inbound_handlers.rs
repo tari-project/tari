@@ -1406,9 +1406,15 @@ mod test {
 
         fn registration_features_until(vn_secret_key: &PrivateKey, max_epoch: VnEpoch) -> OutputFeatures {
             let claim = CompressedPublicKey::from_secret_key(vn_secret_key);
-            let signature =
-                ValidatorNodeSignature::sign_for_registration(vn_secret_key, NETWORK, None, &claim, max_epoch);
-            OutputFeatures::for_validator_node_registration(signature, claim, None, NETWORK, max_epoch)
+            let signature = ValidatorNodeSignature::sign_for_registration(
+                vn_secret_key,
+                NETWORK,
+                None,
+                &claim,
+                VnEpoch(0),
+                max_epoch,
+            );
+            OutputFeatures::for_validator_node_registration(signature, claim, None, NETWORK, VnEpoch(0), max_epoch)
         }
 
         #[tokio::test]

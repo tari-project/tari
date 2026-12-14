@@ -221,7 +221,8 @@ mod tests {
     fn features_of_every_type() -> [SideChainFeatureData; 4] {
         let vn_key = PrivateKey::random(&mut rand::rng());
         let vn_public_key = CompressedPublicKey::from_secret_key(&vn_key);
-        let registration = ValidatorNodeRegistration::signed(&vn_key, IGOR, None, vn_public_key.clone(), VnEpoch(5));
+        let registration =
+            ValidatorNodeRegistration::signed(&vn_key, IGOR, None, vn_public_key.clone(), VnEpoch(0), VnEpoch(5));
         let exit = ValidatorNodeExit::new(
             ValidatorNodeSignature::sign_for_exit(&vn_key, IGOR, None, VnEpoch(0), VnEpoch(5)),
             VnEpoch(0),
@@ -285,6 +286,7 @@ mod tests {
         let registration = ValidatorNodeRegistration::new(
             ValidatorNodeSignature::new(vn_public_key.clone(), CompressedSignature::default()),
             key(4),
+            VnEpoch(0),
             VnEpoch(5),
         );
         let exit = ValidatorNodeExit::new(
@@ -380,6 +382,7 @@ mod tests {
                 SideChainFeatureData::ValidatorNodeRegistration(Box::new(ValidatorNodeRegistration::new(
                     Default::default(),
                     CompressedPublicKey::default(),
+                    VnEpoch(0),
                     VnEpoch(1),
                 ))),
                 0u8,

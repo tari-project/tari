@@ -90,6 +90,7 @@ impl fmt::Debug for grpc::RegisterValidatorNodeRequest {
             .field("validator_node_signature", &self.validator_node_signature)
             .field("validator_node_claim_public_key", &self.validator_node_claim_public_key)
             .field("max_epoch", &self.max_epoch)
+            .field("min_epoch", &self.min_epoch)
             .field("fee_per_gram", &self.fee_per_gram)
             .field("payment_id", &self.payment_id)
             .field("sidechain_deployment_key", &"<redacted>")
@@ -409,6 +410,7 @@ mod test {
             fee_per_gram: 5,
             payment_id: Vec::new(),
             sidechain_deployment_key: vec![0xFF; 32],
+            min_epoch: 1,
         };
         let reg_debug = format!("{reg_req:?}");
         assert!(reg_debug.contains("sidechain_deployment_key: \"<redacted>\""));

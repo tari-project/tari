@@ -644,6 +644,12 @@ fn check_validator_node_registration_utxo(
             actual: utxo.features.maturity,
         });
     }
+    if reg.min_epoch() > reg.max_epoch() {
+        return Err(AggregatedBodyValidationError::ValidatorNodeRegistrationEpochRange {
+            min_epoch: reg.min_epoch(),
+            max_epoch: reg.max_epoch(),
+        });
+    }
 
     if !reg.is_valid_signature_for(
         network.as_byte(),
@@ -1347,6 +1353,7 @@ mod test {
                 network,
                 Some(&sidechain_pk),
                 &claim,
+                VnEpoch(0),
                 VnEpoch(10),
             );
             let exit =
@@ -1359,6 +1366,7 @@ mod test {
                     claim,
                     Some(sidechain_key),
                     network,
+                    VnEpoch(0),
                     VnEpoch(10),
                 ),
                 OutputFeatures::for_validator_node_exit(exit, Some(sidechain_key), network, VnEpoch(0), VnEpoch(10)),
@@ -1423,6 +1431,43 @@ mod test {
                     features.output_type
                 );
             }
+        }
+
+        #[test]
+        fn a_registration_with_its_min_epoch_after_its_max_epoch_is_rejected() {
+            let key_manager = KeyManager::new_random().unwrap();
+            let vn_key = PrivateKey::random(&mut rand::rng());
+            let claim = CompressedPublicKey::from_secret_key(&vn_key);
+            let registration = |min_epoch| {
+                let signature = ValidatorNodeSignature::sign_for_registration(
+                    &vn_key,
+                    NETWORK.as_byte(),
+                    None,
+                    &claim,
+                    min_epoch,
+                    VnEpoch(10),
+                );
+                OutputFeatures::for_validator_node_registration(
+                    signature,
+                    claim.clone(),
+                    None,
+                    NETWORK.as_byte(),
+                    min_epoch,
+                    VnEpoch(10),
+                )
+            };
+            validate(&registration(VnEpoch(10)), NETWORK, &key_manager).unwrap();
+            let err = validate(&registration(VnEpoch(11)), NETWORK, &key_manager).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    AggregatedBodyValidationError::ValidatorNodeRegistrationEpochRange {
+                        min_epoch: VnEpoch(11),
+                        max_epoch: VnEpoch(10)
+                    }
+                ),
+                "{err}"
+            );
         }
 
         #[test]

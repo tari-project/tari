@@ -1191,7 +1191,7 @@ fn internal_failure_ban_reason(error: &ValidationError) -> Option<BanReason> {
 /// Returns true if a validation error may be due to the chain tip the transaction was validated against, i.e. the
 /// transaction may be valid at a different tip:
 /// - inputs that are not (or no longer) in the chain,
-/// - input maturity and kernel lock heights,
+/// - input maturity and kernel lock heights, and a validator node registration whose min epoch is not reached yet,
 /// - an input script failure (running the script, its script signature or the key it returns), but only if the input
 ///   that failed reads the height of the next block. Any output in the chain can be spent with made-up input data to
 ///   produce a failing script, so other script failures are final. A script offset mismatch is final too: it is only
@@ -1206,7 +1206,10 @@ fn internal_failure_ban_reason(error: &ValidationError) -> Option<BanReason> {
 /// rare, and the mempool revalidates its transactions after a reorg anyway.
 fn is_tip_dependent(error: &ValidationError) -> bool {
     match error {
-        ValidationError::UnknownInputs(_) | ValidationError::UnknownInput | ValidationError::MaturityError => true,
+        ValidationError::UnknownInputs(_) |
+        ValidationError::UnknownInput |
+        ValidationError::MaturityError |
+        ValidationError::ValidatorNodeRegistrationMinEpoch { .. } => true,
         ValidationError::TransactionError(e) |
         ValidationError::AggregatedBodyValidationError(AggregatedBodyValidationError::TransactionError(e)) => {
             is_tip_dependent_transaction_error(e)
@@ -2101,6 +2104,25 @@ mod test {
         ] {
             assert!(internal_failure_ban_reason(&error).is_none(), "{error}");
         }
+    }
+
+    #[test]
+    fn a_registration_before_its_min_epoch_is_retried_and_not_banned() {
+        use tari_common_types::epoch::VnEpoch;
+
+        let key_manager = KeyManager::new_random().unwrap();
+        let min_epoch = || ValidationError::ValidatorNodeRegistrationMinEpoch {
+            public_key: "vn".to_string(),
+            current_epoch: VnEpoch(1),
+            min_epoch: VnEpoch(2),
+        };
+        assert!(is_tip_dependent(&min_epoch()));
+        let validator = ScriptedValidator::new(vec![Err(min_epoch())], vec![FixedHash::from([1u8; 32])]);
+        let storage = create_storage(&validator);
+        let (response, ban) =
+            MempoolStorage::insert_unlocked_with_ban_reason(&storage, create_tx(&key_manager)).unwrap();
+        assert!(matches!(response, TxStorageResponse::NotStored(_)), "{response:?}");
+        assert!(ban.is_none());
     }
 
     #[test]

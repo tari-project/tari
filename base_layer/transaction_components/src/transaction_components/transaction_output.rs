@@ -721,10 +721,18 @@ mod metadata_preimage_test {
     fn vn_registration(sidechain_key: Option<&PrivateKey>) -> (OutputFeatures, CompressedPublicKey) {
         let vn_key = PrivateKey::random(&mut rand::rng());
         let claim = key();
-        let signature = ValidatorNodeSignature::sign_for_registration(&vn_key, 0x26, None, &claim, VnEpoch(9));
+        let signature =
+            ValidatorNodeSignature::sign_for_registration(&vn_key, 0x26, None, &claim, VnEpoch(0), VnEpoch(9));
         let vn_public_key = signature.public_key().clone();
         (
-            OutputFeatures::for_validator_node_registration(signature, claim, sidechain_key, 0x26, VnEpoch(9)),
+            OutputFeatures::for_validator_node_registration(
+                signature,
+                claim,
+                sidechain_key,
+                0x26,
+                VnEpoch(0),
+                VnEpoch(9),
+            ),
             vn_public_key,
         )
     }
