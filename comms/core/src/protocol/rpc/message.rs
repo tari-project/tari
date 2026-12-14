@@ -57,12 +57,16 @@ impl Request<Bytes> {
     }
 
     /// Decodes the request message, first checking that it carries at most `max_items` embedded message instances
-    /// (see [crate::decode_budget]). A request over the budget is rejected before prost allocates anything for it.
+    /// (see [crate::decode_budget]) and that the server's [rpc::RpcAdmission] admits it. A request over the budget or
+    /// refused is rejected before prost allocates anything for it.
     pub fn decode_with_max_items<T: prost::Message + Default + DecodeBudget>(
         mut self,
         max_items: usize,
     ) -> Result<Request<T>, RpcError> {
-        check_decode_budget::<T>(&self.inner.message, max_items)?;
+        let items = check_decode_budget::<T>(&self.inner.message, max_items)?;
+        if let Some(context) = &self.context {
+            context.admit(self.inner.method.id(), self.inner.message.len(), items)?;
+        }
         let message = T::decode(&mut self.inner.message)?;
         Ok(Request {
             context: self.context,

@@ -597,6 +597,8 @@ pub(super) fn offence_severity(err: &NetworkDiscoveryError) -> Option<OffenceSev
         NetworkDiscoveryError::TooManyInvalidPeersReceived => Some(OffenceSeverity::High),
         NetworkDiscoveryError::RpcError(rpc_err) if rpc_err.is_caused_by_server() => Some(OffenceSeverity::High),
         NetworkDiscoveryError::RpcStatus(status) if is_protocol_violation_status(status) => Some(OffenceSeverity::High),
+        // The peer is rate limiting us: not misbehaviour
+        NetworkDiscoveryError::RpcStatus(status) if status.is_busy() => None,
         NetworkDiscoveryError::RpcStatus(status) if !status.is_ok() => Some(OffenceSeverity::Low),
         // Other errors - no banning needed
         NetworkDiscoveryError::RpcStatus(_) |
@@ -690,6 +692,10 @@ mod test {
         assert!(matches!(status, NetworkDiscoveryError::RpcStatus(_)));
         assert!(matches!(offence_severity(&status), Some(OffenceSeverity::Low)));
         assert!(!is_bad_data_offence(&status));
+
+        let busy = NetworkDiscoveryError::from_stream_error(RpcError::RequestFailed(RpcStatus::busy("later")));
+        assert!(offence_severity(&busy).is_none());
+        assert!(!is_bad_data_offence(&busy));
 
         // Only client-local `ProtocolError` is a high-severity protocol violation; `MalformedResponse` and unknown
         // future status codes (`InvalidRpcStatusCode`) stay low-severity and non-banning on existing connections.

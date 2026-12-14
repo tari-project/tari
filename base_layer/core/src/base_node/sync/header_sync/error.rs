@@ -154,6 +154,13 @@ impl BlockHeaderSyncError {
             BlockHeaderSyncError::SyncPeerUnavailable(_) |
             BlockHeaderSyncError::TargetDifficultiesError(_) |
             BlockHeaderSyncError::PeerNotFound => None,
+            // The peer is rate limiting us: not misbehaviour
+            BlockHeaderSyncError::RpcError(RpcError::RequestFailed(status)) |
+            BlockHeaderSyncError::RpcRequestError(status)
+                if status.is_busy() =>
+            {
+                None
+            },
             // Not counted as a chain change either: the peer has not been asked for anything yet
             BlockHeaderSyncError::PeerClaimNoLongerAhead { .. } => None,
             BlockHeaderSyncError::ChainStorageError(e) => e.get_ban_reason(),
@@ -199,6 +206,25 @@ mod connect_error_test {
     };
 
     use super::*;
+
+    #[test]
+    fn a_busy_status_is_not_banned() {
+        assert!(
+            BlockHeaderSyncError::RpcRequestError(RpcStatus::busy("later"))
+                .get_ban_reason()
+                .is_none()
+        );
+        assert!(
+            BlockHeaderSyncError::RpcError(RpcError::RequestFailed(RpcStatus::busy("later")))
+                .get_ban_reason()
+                .is_none()
+        );
+        assert!(
+            BlockHeaderSyncError::RpcRequestError(RpcStatus::general("x"))
+                .get_ban_reason()
+                .is_some()
+        );
+    }
 
     /// Our own connection refusing to open the RPC substream, because too many are open on it, is not the peer's fault
     #[test]

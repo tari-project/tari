@@ -24,7 +24,7 @@ use std::{fmt, sync::Arc};
 
 use async_trait::async_trait;
 
-use super::RpcError;
+use super::{RpcAdmission, RpcError, RpcStatus};
 use crate::{
     PeerConnection,
     PeerManager,
@@ -94,14 +94,31 @@ pub struct RequestContext {
     #[allow(dead_code)]
     backend: Box<dyn RpcCommsProvider>,
     node_id: NodeId,
+    admission: Option<Arc<dyn RpcAdmission>>,
 }
 
 impl RequestContext {
-    pub(super) fn new(request_id: u32, node_id: NodeId, backend: Box<dyn RpcCommsProvider>) -> Self {
+    pub(super) fn new(
+        request_id: u32,
+        node_id: NodeId,
+        backend: Box<dyn RpcCommsProvider>,
+        admission: Option<Arc<dyn RpcAdmission>>,
+    ) -> Self {
         Self {
             request_id,
             backend,
             node_id,
+            admission,
+        }
+    }
+
+    /// Asks the server's [RpcAdmission], if it has one, whether to decode this peer's request
+    pub(super) fn admit(&self, method: u32, wire_len: usize, items: usize) -> Result<(), RpcStatus> {
+        match &self.admission {
+            Some(admission) if !admission.admit(&self.node_id, method, wire_len, items) => {
+                Err(RpcStatus::busy("Too many requests, retry later"))
+            },
+            _ => Ok(()),
         }
     }
 

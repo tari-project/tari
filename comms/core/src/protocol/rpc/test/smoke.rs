@@ -544,6 +544,51 @@ async fn rejected_no_sessions_available() {
     ));
 }
 
+/// Admits only the peer's second request, recording what it was asked
+#[derive(Default)]
+struct SecondRequestAdmission(std::sync::Mutex<Vec<(NodeId, u32, usize, usize)>>);
+
+impl rpc::RpcAdmission for SecondRequestAdmission {
+    fn admit(&self, peer: &NodeId, method: u32, wire_len: usize, items: usize) -> bool {
+        let mut calls = self.0.lock().unwrap();
+        calls.push((peer.clone(), method, wire_len, items));
+        calls.len() == 2
+    }
+}
+
+#[tokio::test]
+async fn a_refused_request_is_answered_busy_before_the_service_is_called() {
+    let admission = Arc::new(SecondRequestAdmission::default());
+    let builder = RpcServer::builder()
+        .with_minimum_client_deadline(Duration::from_secs(0))
+        .with_admission(admission.clone());
+    let service_impl = GreetingService::default();
+    let (_inbound, outbound, _, node_identity, _shutdown) = setup_with_builder(service_impl.clone(), builder).await;
+    let socket = outbound.get_yamux_control().open_stream().await.unwrap();
+    let framed = framing::canonical(socket, 1024);
+    let mut client = GreetingClient::builder().connect(framed).await.unwrap();
+
+    let request = || SayHelloRequest {
+        name: "Kim".to_string(),
+        language: 1,
+    };
+    let err = client.say_hello(request()).await.unwrap_err();
+    unpack_enum!(RpcError::RequestFailed(status) = err);
+    assert_eq!(status.as_status_code(), RpcStatusCode::Busy);
+    assert!(!RpcError::RequestFailed(status).is_caused_by_server());
+    assert_eq!(service_impl.call_count(), 0);
+
+    // The session survives and the next, admitted, request is served
+    let resp = client.say_hello(request()).await.unwrap();
+    assert_eq!(resp.greeting, "Jambo Kim");
+    assert_eq!(service_impl.call_count(), 1);
+
+    let calls = admission.0.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    let wire_len = prost::Message::encoded_len(&request());
+    assert_eq!(calls[0], (node_identity.node_id().clone(), 1, wire_len, 0));
+}
+
 #[tokio::test]
 async fn stream_still_works_after_cancel() {
     let service_impl = GreetingService::default();
