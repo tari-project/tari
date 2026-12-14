@@ -54,8 +54,9 @@ use crate::{
 const LOG_TARGET: &str = "comms::tor::hidden_service_controller";
 const DEFAULT_RECONNECT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_RECONNECT_RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
-/// The only cookie file name `Authentication::Auto` will read when the server names one in PROTOCOLINFO.
-const TOR_COOKIE_FILE_NAME: &str = "control_auth_cookie";
+/// The only cookie file names `Authentication::Auto` will read when the server names one in PROTOCOLINFO: Tor's default
+/// and the one used by Debian/Ubuntu packaged Tor.
+const TOR_COOKIE_FILE_NAMES: [&str; 2] = ["control_auth_cookie", "control.authcookie"];
 
 #[derive(Debug, Error)]
 pub enum HiddenServiceControllerError {
@@ -85,8 +86,8 @@ pub enum HiddenServiceControllerError {
     )]
     ServiceIdMismatch { expected: String, actual: String },
     #[error(
-        "Tor named the cookie file '{}', which is not a '{TOR_COOKIE_FILE_NAME}' file; configure 'cookie=@<path>' \
-         explicitly if this is intended",
+        "Tor named the cookie file '{}', which is not named 'control_auth_cookie' or 'control.authcookie'; configure \
+         'cookie=@<path>' explicitly if this is intended",
         .0.display()
     )]
     UntrustedCookieFile(PathBuf),
@@ -329,16 +330,12 @@ impl HiddenServiceController {
     /// Authenticate, subscribe to events and re-create the hidden service on a freshly reconnected control port.
     async fn reinitialize_after_reconnect(&mut self) -> Result<(), HiddenServiceControllerError> {
         if let Err(err) = self.authenticate().await {
-            if !self.auth_rejection_warned &&
-                matches!(
-                    err,
-                    HiddenServiceControllerError::TorClientError(TorClientError::TorCommandFailed(_))
-                )
-            {
+            if !self.auth_rejection_warned {
                 self.auth_rejection_warned = true;
                 warn!(
                     target: LOG_TARGET,
-                    "Tor control port rejected the pinned authentication ({}); if Tor was reconfigured, restart the node",
+                    "Tor control port rejected the pinned authentication ({}): {err}; if Tor was reconfigured, restart \
+                     the node",
                     self.control_server_auth
                 );
             }
@@ -402,7 +399,10 @@ impl HiddenServiceController {
         })?);
         // Anyone who can listen on the control port can name any file here; limiting the name keeps a squatter from
         // using the node to read arbitrary files.
-        if cookie_path.file_name().is_none_or(|name| name != TOR_COOKIE_FILE_NAME) {
+        if cookie_path
+            .file_name()
+            .is_none_or(|name| TOR_COOKIE_FILE_NAMES.iter().all(|allowed| name != *allowed))
+        {
             return Err(HiddenServiceControllerError::UntrustedCookieFile(cookie_path));
         }
         Ok(Authentication::CookieFile(cookie_path))
@@ -417,7 +417,9 @@ impl HiddenServiceController {
         };
         let wire_auth = match &auth {
             Authentication::CookieFile(path) => Authentication::CookieBytes(
-                read_cookie_file(path).map_err(HiddenServiceControllerError::FailedToLoadCookieFile)?,
+                read_cookie_file(path)
+                    .await
+                    .map_err(HiddenServiceControllerError::FailedToLoadCookieFile)?,
             ),
             other => other.clone(),
         };
@@ -1065,7 +1067,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn auto_refuses_cookie_file_not_named_control_auth_cookie() {
+    async fn auto_refuses_unrecognised_cookie_file_name() {
         let temp_dir = tempfile::tempdir().unwrap();
         let cookie_path = temp_dir.path().join("id_ed25519");
         let cookie = [0x66u8; 32];
@@ -1083,6 +1085,59 @@ mod test {
         );
         let commands = server.recorded_commands().await;
         assert!(commands.iter().all(|cmd| !cmd.starts_with("AUTH")));
+    }
+
+    #[tokio::test]
+    async fn auto_accepts_debian_cookie_file_name() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cookie_path = temp_dir.path().join("control.authcookie");
+        let cookie = [0x77u8; 32];
+        fs::write(&cookie_path, cookie).unwrap();
+
+        let (server, _add_onion_rx) = MockControlServer::spawn(cookie, cookie_path.clone()).await;
+
+        let shutdown = Shutdown::new();
+        let ctl = build_reconnect_test_controller(server.addr.clone(), Authentication::Auto, shutdown.to_signal());
+        assert_eq!(ctl.create_hidden_service().await.unwrap().service_id(), TEST_SERVICE_ID);
+        shutdown.trigger();
+    }
+
+    #[tokio::test]
+    async fn reconnect_auth_failure_warns_once() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cookie_path = temp_dir.path().join("control_auth_cookie");
+        fs::write(&cookie_path, [0x88u8; 32]).unwrap();
+        // The server holds a different cookie, as after a Tor restart that the node's cookie file has not caught up
+        // with.
+        let (server, _add_onion_rx) = MockControlServer::spawn([0x99u8; 32], cookie_path.clone()).await;
+
+        let shutdown = Shutdown::new();
+        let mut ctl = build_reconnect_test_controller(
+            server.addr.clone(),
+            Authentication::CookieFile(cookie_path.clone()),
+            shutdown.to_signal(),
+        );
+        ctl.connect().await.unwrap();
+        let err = ctl.reinitialize_after_reconnect().await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                HiddenServiceControllerError::TorClientError(TorClientError::SafeCookieServerHashMismatch)
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert!(ctl.auth_rejection_warned);
+
+        // A cookie file that disappeared is reported the same way.
+        let mut ctl = build_reconnect_test_controller(
+            server.addr.clone(),
+            Authentication::CookieFile(temp_dir.path().join("missing")),
+            shutdown.to_signal(),
+        );
+        ctl.connect().await.unwrap();
+        let err = ctl.reinitialize_after_reconnect().await.unwrap_err();
+        assert!(matches!(err, HiddenServiceControllerError::FailedToLoadCookieFile(_)));
+        assert!(ctl.auth_rejection_warned);
     }
 
     #[test]

@@ -405,8 +405,9 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   against a Tor that offers `NULL`) any local process that can bind the port before Tor does is trusted.
 - **Not covered:** Cookie bytes must never be sent over the control connection: cookie authentication is SAFECOOKIE
   only, and a server whose `SERVERHASH` does not prove it knows the cookie is refused before `AUTHENTICATE`. `Auto`
-  must not read any file the server names other than one called `control_auth_cookie` of exactly 32 bytes, and must
-  not fall back to plain `COOKIE` or `HASHEDPASSWORD`. After the first successful authentication the detected method
+  must not read any file the server names other than a regular file called `control_auth_cookie` or
+  `control.authcookie` (Debian/Ubuntu packaged Tor) of exactly 32 bytes, and must not fall back to plain `COOKIE` or
+  `HASHEDPASSWORD`. After the first successful authentication the detected method
   is pinned, so a process that takes over the port after a Tor restart cannot make the node re-detect or read a new
   path. A non-loopback `control_address` is refused unless explicitly allowed. A control password containing CR or LF
   is rejected, so it cannot inject control commands.

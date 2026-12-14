@@ -112,7 +112,8 @@ impl TorControlPortClient {
                 self.send_safecookie_authenticate(cookie).await?;
             },
             Authentication::CookieFile(path) => {
-                self.send_safecookie_authenticate(&read_cookie_file(path)?).await?;
+                self.send_safecookie_authenticate(&read_cookie_file(path).await?)
+                    .await?;
             },
         }
 
@@ -327,10 +328,25 @@ fn quoted_string(value: &str) -> Result<String, TorClientError> {
     Ok(format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")))
 }
 
-/// Reads a Tor control auth cookie, which must be exactly 32 bytes.
-pub(in crate::tor) fn read_cookie_file(path: &Path) -> Result<[u8; 32], io::Error> {
+/// Reads a Tor control auth cookie, which must be a regular file of exactly 32 bytes.
+pub(in crate::tor) async fn read_cookie_file(path: &Path) -> Result<[u8; 32], io::Error> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || read_cookie_file_blocking(&path))
+        .await
+        .map_err(io::Error::other)?
+}
+
+fn read_cookie_file_blocking(path: &Path) -> Result<[u8; 32], io::Error> {
+    // Opening a FIFO blocks until a writer appears, so anything but a regular file is refused before it is opened.
+    // shortcut: the path can be swapped between this check and the open; open with O_NONBLOCK if comms gains libc.
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("tor control auth cookie '{}' is not a regular file", path.display()),
+        ));
+    }
     let mut data = Vec::with_capacity(33);
-    // Read at most one byte more than a cookie so an oversized file (or a device) is rejected without reading it all.
+    // Read at most one byte more than a cookie so an oversized file is rejected without reading it all.
     File::open(path)?.take(33).read_to_end(&mut data)?;
     data.try_into().map_err(|_| {
         io::Error::new(
@@ -547,6 +563,30 @@ mod test {
             assert_eq!(io_err.kind(), io::ErrorKind::InvalidData);
         }
         assert!(mock_state.take_requests().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cookie_must_be_a_regular_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir_path = temp_dir.path().join("control_auth_cookie");
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let mut non_regular = vec![dir_path];
+        #[cfg(unix)]
+        {
+            let fifo_path = temp_dir.path().join("fifo").join("control_auth_cookie");
+            std::fs::create_dir_all(fifo_path.parent().unwrap()).unwrap();
+            let status = std::process::Command::new("mkfifo").arg(&fifo_path).status().unwrap();
+            assert!(status.success());
+            non_regular.push(fifo_path);
+        }
+
+        for path in non_regular {
+            let err = tokio::time::timeout(std::time::Duration::from_secs(5), read_cookie_file(&path))
+                .await
+                .expect("reading a non-regular cookie file must not block")
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{}", path.display());
+        }
     }
 
     #[test]

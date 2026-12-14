@@ -126,6 +126,8 @@ pub enum CommsInitializationError {
         "tor.control_address `{0}` is not loopback; set `tor.allow_non_loopback_control_address = true` to allow it"
     )]
     NonLoopbackTorControlAddress(Multiaddr),
+    #[error("Invalid tor.control_auth: {0}")]
+    InvalidTorControlAuth(std::io::Error),
 }
 
 impl CommsInitializationError {
@@ -136,15 +138,16 @@ impl CommsInitializationError {
             CommsInitializationError::HiddenServiceControllerError(TorControlPortOffline) => {
                 ExitError::new(ExitCode::TorOffline, self)
             },
-            CommsInitializationError::HiddenServiceControllerError(HashedPasswordAuthAutoNotSupported) => {
-                ExitError::new(ExitCode::TorAuthConfiguration, self)
-            },
+            CommsInitializationError::HiddenServiceControllerError(
+                HashedPasswordAuthAutoNotSupported | UntrustedCookieFile(_),
+            ) => ExitError::new(ExitCode::TorAuthConfiguration, self),
             CommsInitializationError::HiddenServiceControllerError(FailedToLoadCookieFile(_)) => {
                 ExitError::new(ExitCode::TorAuthUnreadableCookie, self)
             },
             CommsInitializationError::InvalidListenerConfig(_) |
             CommsInitializationError::InvalidPerIpExemptCidrs(_) |
-            CommsInitializationError::NonLoopbackTorControlAddress(_) => ExitError::new(ExitCode::ConfigError, self),
+            CommsInitializationError::NonLoopbackTorControlAddress(_) |
+            CommsInitializationError::InvalidTorControlAuth(_) => ExitError::new(ExitCode::ConfigError, self),
 
             _ => ExitError::new(ExitCode::NetworkError, self),
         }
@@ -259,7 +262,10 @@ pub async fn spawn_comms_using_transport<F: Fn(TorIdentity) + Send + Sync + Unpi
             let tor_config = transport_config.tor;
             debug!(target: LOG_TARGET, "Building {transport_type:?} comms stack ({tor_config:?})");
             let listener_address_override = tor_config.listener_address_override.clone();
-            let hidden_service_ctl = initialize_hidden_service(tor_config, comms.shutdown_signal())?;
+            let mut hidden_service_ctl = initialize_hidden_service(tor_config, comms.shutdown_signal())?;
+            // Connect and authenticate here so Tor control errors keep their type (and exit code); the transport
+            // only reports them as strings.
+            hidden_service_ctl.connect_and_auth().await?;
             // Set the listener address to be the address (usually local) to which tor will forward all traffic
             let instant = Instant::now();
             let transport = HiddenServiceTransport::new(hidden_service_ctl, after_comms)
@@ -820,6 +826,47 @@ mod test {
             ..config
         };
         initialize_hidden_service(config, shutdown.to_signal()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn unusable_cookie_file_exits_with_unreadable_cookie_code() {
+        // Accepts the control connection; cookie files are read before anything is sent, so no replies are needed.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut sockets = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                sockets.push(socket);
+            }
+        });
+        let temp_dir = tempfile::tempdir().unwrap();
+        let short_cookie = temp_dir.path().join("control_auth_cookie");
+        fs::write(&short_cookie, [0xab; 31]).unwrap();
+        let shutdown = tari_shutdown::Shutdown::new();
+
+        for path in [temp_dir.path().join("missing"), short_cookie] {
+            let config = TorTransportConfig {
+                control_address: format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap(),
+                control_auth: format!("cookie=@{}", path.display()).parse().unwrap(),
+                ..Default::default()
+            };
+            let mut ctl = initialize_hidden_service(config, shutdown.to_signal()).unwrap();
+            let err = CommsInitializationError::from(ctl.connect_and_auth().await.unwrap_err());
+            assert!(
+                matches!(err.to_exit_error().exit_code, ExitCode::TorAuthUnreadableCookie),
+                "unexpected error: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_cookie_hex_is_a_config_error() {
+        let config = TorTransportConfig {
+            control_auth: crate::TorControlAuthentication::hex("8b6f".to_string()),
+            ..Default::default()
+        };
+        let err = config.to_control_auth().unwrap_err();
+        assert!(matches!(err.to_exit_error().exit_code, ExitCode::ConfigError));
     }
 
     #[test]

@@ -247,7 +247,7 @@ impl TorTransportConfig {
         self.control_auth
             .clone()
             .make_tor_auth()
-            .map_err(|err| tor::HiddenServiceControllerError::FailedToLoadCookieFile(err).into())
+            .map_err(CommsInitializationError::InvalidTorControlAuth)
     }
 
     pub fn to_socks_auth(&self) -> socks::Authentication {
