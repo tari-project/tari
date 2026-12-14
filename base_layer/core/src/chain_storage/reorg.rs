@@ -40,15 +40,53 @@ pub struct Reorg {
 
 impl Reorg {
     pub fn from_reorged_blocks(added: &VecDeque<Arc<ChainBlock>>, removed: &[Arc<ChainBlock>]) -> Self {
-        // Expects blocks to be ordered sequentially highest height to lowest (as in rewind_to_height)
+        // `added` is ordered lowest height to highest (new tip last), while `removed` is ordered highest height to
+        // lowest (previous tip first, as in `rewind_to_height`).
         Self {
-            new_height: added.front().map(|b| b.header().height).unwrap_or_default(),
-            new_hash: added.front().map(|b| *b.hash()).unwrap_or_default(),
+            new_height: added.back().map(|b| b.header().height).unwrap_or_default(),
+            new_hash: added.back().map(|b| *b.hash()).unwrap_or_default(),
             prev_height: removed.first().map(|b| b.header().height).unwrap_or_default(),
             prev_hash: removed.first().map(|b| *b.hash()).unwrap_or_default(),
             num_blocks_added: added.len() as u64,
             num_blocks_removed: removed.len() as u64,
             local_time: Utc::now(),
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use tari_common_types::types::PrivateKey;
+    use tari_node_components::blocks::{Block, BlockHeader, BlockHeaderAccumulatedData};
+    use tari_transaction_components::aggregated_body::AggregateBody;
+
+    use super::*;
+
+    fn make_chain_block(height: u64, nonce: u64) -> Arc<ChainBlock> {
+        let mut header = BlockHeader::new(0);
+        header.height = height;
+        header.nonce = nonce;
+        let block = Block::new(header, AggregateBody::empty());
+        let accumulated_data = BlockHeaderAccumulatedData::genesis(block.hash(), PrivateKey::default());
+        Arc::new(ChainBlock::try_construct(Arc::new(block), accumulated_data).unwrap())
+    }
+
+    #[test]
+    fn from_reorged_blocks_records_new_tip_from_last_added_block() {
+        let added_low = make_chain_block(10, 1);
+        let added_tip = make_chain_block(11, 2);
+        let removed_tip = make_chain_block(10, 3);
+        let removed_low = make_chain_block(9, 4);
+
+        let added = VecDeque::from([added_low, added_tip.clone()]);
+        let removed = vec![removed_tip.clone(), removed_low];
+
+        let reorg = Reorg::from_reorged_blocks(&added, &removed);
+        assert_eq!(reorg.new_height, 11);
+        assert_eq!(reorg.new_hash, *added_tip.hash());
+        assert_eq!(reorg.prev_height, 10);
+        assert_eq!(reorg.prev_hash, *removed_tip.hash());
+        assert_eq!(reorg.num_blocks_added, 2);
+        assert_eq!(reorg.num_blocks_removed, 2);
     }
 }
