@@ -140,7 +140,7 @@ impl OutputFeatures {
         sidechain_deployment_key: Option<&PrivateKey>,
     ) -> OutputFeatures {
         let output_data = ConfidentialOutputData { claim_public_key };
-        let sidechain_id = sidechain_deployment_key.map(|k| SideChainId::sign(k, output_data.sidechain_id_message()));
+        let sidechain_id = sidechain_deployment_key.map(|k| SideChainId::sign_legacy_burn(k, &output_data));
 
         OutputFeatures {
             output_type: OutputType::Burn,
@@ -152,39 +152,40 @@ impl OutputFeatures {
         }
     }
 
+    /// The sidechain id, if `sidechain_deployment_key` is given, is bound to `network` (the network byte,
+    /// `Network::as_byte`)
     pub fn for_validator_node_registration(
         signature: ValidatorNodeSignature,
         claim_public_key: CompressedPublicKey,
         sidechain_deployment_key: Option<&PrivateKey>,
+        network: u8,
         vn_epoch: VnEpoch,
     ) -> OutputFeatures {
         let vn_reg = ValidatorNodeRegistration::new(signature, claim_public_key, vn_epoch);
-        let sidechain_id = sidechain_deployment_key.map(|k| SideChainId::sign(k, vn_reg.sidechain_id_message()));
+        let data = SideChainFeatureData::ValidatorNodeRegistration(Box::new(vn_reg));
+        let sidechain_id = sidechain_deployment_key.map(|k| SideChainId::sign(k, network, &data));
         OutputFeatures {
             output_type: OutputType::ValidatorNodeRegistration,
-            sidechain_feature: Some(SideChainFeature {
-                data: SideChainFeatureData::ValidatorNodeRegistration(Box::new(vn_reg)),
-                sidechain_id,
-            }),
+            sidechain_feature: Some(SideChainFeature { data, sidechain_id }),
             ..Default::default()
         }
     }
 
+    /// The sidechain id, if `sidechain_deployment_key` is given, is bound to `network` (the network byte,
+    /// `Network::as_byte`)
     pub fn for_validator_node_exit(
         signature: ValidatorNodeSignature,
         sidechain_deployment_key: Option<&PrivateKey>,
+        network: u8,
         activation_epoch: VnEpoch,
         max_epoch: VnEpoch,
     ) -> OutputFeatures {
-        let exit = ValidatorNodeExit::new(signature, activation_epoch, max_epoch);
-        let sidechain_id = sidechain_deployment_key.map(|k| SideChainId::sign(k, exit.sidechain_id_message()));
-
+        let data =
+            SideChainFeatureData::ValidatorNodeExit(ValidatorNodeExit::new(signature, activation_epoch, max_epoch));
+        let sidechain_id = sidechain_deployment_key.map(|k| SideChainId::sign(k, network, &data));
         OutputFeatures {
             output_type: OutputType::ValidatorNodeExit,
-            sidechain_feature: Some(SideChainFeature {
-                data: SideChainFeatureData::ValidatorNodeExit(exit),
-                sidechain_id,
-            }),
+            sidechain_feature: Some(SideChainFeature { data, sidechain_id }),
             ..Default::default()
         }
     }

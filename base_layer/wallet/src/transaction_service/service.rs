@@ -3773,6 +3773,7 @@ where
             signature,
             validator_node_claim_public_key,
             sidechain_deployment_key.as_ref(),
+            self.resources.network.as_byte(),
             max_epoch,
         );
 
@@ -3862,6 +3863,7 @@ where
         let output_features = OutputFeatures::for_validator_node_exit(
             signature,
             sidechain_deployment_key.as_ref(),
+            self.resources.network.as_byte(),
             activation_epoch,
             max_epoch,
         );

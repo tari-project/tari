@@ -724,7 +724,7 @@ mod metadata_preimage_test {
         let signature = ValidatorNodeSignature::sign_for_registration(&vn_key, 0x26, None, &claim, VnEpoch(9));
         let vn_public_key = signature.public_key().clone();
         (
-            OutputFeatures::for_validator_node_registration(signature, claim, sidechain_key, VnEpoch(9)),
+            OutputFeatures::for_validator_node_registration(signature, claim, sidechain_key, 0x26, VnEpoch(9)),
             vn_public_key,
         )
     }
@@ -794,7 +794,7 @@ mod metadata_preimage_test {
         let (vn_registration_with_id, vn_key_with_id) = vn_registration(Some(&PrivateKey::random(&mut rand::rng())));
         let vn_exit_signature = ValidatorNodeSignature::new(key(), signature());
         let vn_exit_key = vn_exit_signature.public_key().clone();
-        let vn_exit = OutputFeatures::for_validator_node_exit(vn_exit_signature, None, VnEpoch(3), VnEpoch(4));
+        let vn_exit = OutputFeatures::for_validator_node_exit(vn_exit_signature, None, 0x26, VnEpoch(3), VnEpoch(4));
         let confidential = OutputFeatures::new_current_version(
             OutputType::Standard,
             0,

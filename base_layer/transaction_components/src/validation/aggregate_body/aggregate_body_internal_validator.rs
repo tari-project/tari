@@ -46,6 +46,7 @@ use crate::{
     transaction_components::{
         KernelSum,
         SideChainFeature,
+        SideChainFeatureData,
         TransactionError,
         TransactionInput,
         TransactionKernel,
@@ -597,7 +598,7 @@ fn check_sidechain_features(
     let Some(sidechain_feature) = output.features.sidechain_feature.as_ref() else {
         return Ok(());
     };
-    check_sidechain_id_proof_of_knowledge(sidechain_feature)?;
+    check_sidechain_id_proof_of_knowledge(sidechain_feature, network)?;
     check_validator_node_registration_utxo(constants, output, sidechain_feature, network)?;
     check_template_registration_utxo(sidechain_feature)?;
     check_validator_node_exit_utxo(sidechain_feature, network)?;
@@ -606,8 +607,13 @@ fn check_sidechain_features(
 }
 fn check_sidechain_id_proof_of_knowledge(
     sidechain_feature: &SideChainFeature,
+    network: Network,
 ) -> Result<(), AggregatedBodyValidationError> {
-    if !sidechain_feature.is_sidechain_id_valid() {
+    if !sidechain_feature.is_sidechain_id_valid(network.as_byte()) {
+        // Burns keep the legacy proof, which every version accepts, so the mempool bans for a burn's failed proof
+        if matches!(sidechain_feature.data, SideChainFeatureData::ConfidentialOutput(_)) {
+            return Err(AggregatedBodyValidationError::BurnInvalidSidechainIdKnowledgeProof);
+        }
         return Err(AggregatedBodyValidationError::ValidatorNodeInvalidSidechainIdKnowledgeProof);
     }
 
@@ -1287,6 +1293,195 @@ mod test {
                  in {elapsed:?}",
                 new_inputs * outputs * COVENANT_FIELD_BYTES / 1_000_000
             );
+        }
+    }
+
+    mod sidechain_id {
+        use tari_common_types::{
+            epoch::VnEpoch,
+            types::{CompressedSignature, UncompressedSignature},
+        };
+
+        use super::*;
+        use crate::transaction_components::{
+            BuildInfo,
+            CodeTemplateRegistration,
+            OutputType,
+            SideChainId,
+            TemplateType,
+            ValidatorNodeSignature,
+        };
+
+        const NETWORK: Network = Network::LocalNet;
+
+        fn template_registration() -> CodeTemplateRegistration {
+            let (author_key, author_public_key) = CompressedPublicKey::random_keypair(&mut rand::rng());
+            let (nonce, public_nonce) = CompressedPublicKey::random_keypair(&mut rand::rng());
+            let mut registration = CodeTemplateRegistration {
+                author_public_key,
+                author_signature: CompressedSignature::default(),
+                template_name: "t".try_into().unwrap(),
+                template_version: 0,
+                template_type: TemplateType::Wasm { abi_version: 0 },
+                build_info: BuildInfo {
+                    repo_url: "u".try_into().unwrap(),
+                    commit_hash: Default::default(),
+                },
+                binary_sha: Default::default(),
+                binary_url: "u".try_into().unwrap(),
+            };
+            let message = registration.create_signature_message(&public_nonce);
+            let signature = UncompressedSignature::sign_raw_uniform(&author_key, nonce, &message).unwrap();
+            registration.author_signature = CompressedSignature::new_from_schnorr(signature);
+            registration
+        }
+
+        /// Features from each of the four sidechain id signing sites, with a sidechain id for `sidechain_key`
+        fn features_from_every_signing_site(sidechain_key: &PrivateKey) -> Vec<OutputFeatures> {
+            let network = NETWORK.as_byte();
+            let sidechain_pk = CompressedPublicKey::from_secret_key(sidechain_key);
+            let vn_key = PrivateKey::random(&mut rand::rng());
+            let claim = CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng()));
+            let registration = ValidatorNodeSignature::sign_for_registration(
+                &vn_key,
+                network,
+                Some(&sidechain_pk),
+                &claim,
+                VnEpoch(10),
+            );
+            let exit =
+                ValidatorNodeSignature::sign_for_exit(&vn_key, network, Some(&sidechain_pk), VnEpoch(0), VnEpoch(10));
+            let template = SideChainFeatureData::CodeTemplateRegistration(template_registration());
+            vec![
+                OutputFeatures::create_burn_confidential_output(claim.clone(), Some(sidechain_key)),
+                OutputFeatures::for_validator_node_registration(
+                    registration,
+                    claim,
+                    Some(sidechain_key),
+                    network,
+                    VnEpoch(10),
+                ),
+                OutputFeatures::for_validator_node_exit(exit, Some(sidechain_key), network, VnEpoch(0), VnEpoch(10)),
+                OutputFeatures {
+                    output_type: OutputType::CodeTemplateRegistration,
+                    sidechain_feature: Some(SideChainFeature {
+                        sidechain_id: Some(SideChainId::sign(sidechain_key, network, &template)),
+                        data: template,
+                    }),
+                    ..Default::default()
+                },
+            ]
+        }
+
+        fn output(features: &OutputFeatures, key_manager: &KeyManager) -> TransactionOutput {
+            let promise = MicroMinotari(1000);
+            test_helpers::create_utxo(
+                promise,
+                key_manager,
+                features,
+                &script!(Nop).unwrap(),
+                &Covenant::default(),
+                promise,
+            )
+            .0
+        }
+
+        fn validate(
+            features: &OutputFeatures,
+            network: Network,
+            key_manager: &KeyManager,
+        ) -> Result<(), AggregatedBodyValidationError> {
+            let constants = test_helpers::create_consensus_constants(0);
+            let output = output(features, key_manager);
+            // No network permits code template registration outputs, so only their sidechain features can be checked
+            if features.output_type == OutputType::CodeTemplateRegistration {
+                check_sidechain_features(&constants, &output, network)
+            } else {
+                validate_individual_output(&output, &constants, network)
+            }
+        }
+
+        #[test]
+        fn every_signing_site_produces_a_valid_sidechain_id() {
+            let key_manager = KeyManager::new_random().unwrap();
+            let sidechain_key = PrivateKey::random(&mut rand::rng());
+            for features in features_from_every_signing_site(&sidechain_key) {
+                validate(&features, NETWORK, &key_manager)
+                    .unwrap_or_else(|e| panic!("{:?}: {e}", features.output_type));
+                // Burns are created with the legacy proof, which is not bound to a network
+                if features.output_type == OutputType::Burn {
+                    validate(&features, Network::Igor, &key_manager).unwrap();
+                    continue;
+                }
+                let err = validate(&features, Network::Igor, &key_manager).unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        AggregatedBodyValidationError::ValidatorNodeInvalidSidechainIdKnowledgeProof
+                    ),
+                    "{:?}: {err}",
+                    features.output_type
+                );
+            }
+        }
+
+        #[test]
+        fn a_bound_burn_proof_is_rejected() {
+            let key_manager = KeyManager::new_random().unwrap();
+            let (sidechain_key, sidechain_public_key) = CompressedPublicKey::random_keypair(&mut rand::rng());
+            let claim = CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng()));
+            let mut features = OutputFeatures::create_burn_confidential_output(claim, None);
+            let sidechain_feature = features.sidechain_feature.as_mut().unwrap();
+            let (nonce, public_nonce) = CompressedPublicKey::random_keypair(&mut rand::rng());
+            let challenge =
+                sidechain_feature
+                    .data
+                    .sidechain_id_challenge(NETWORK.as_byte(), &sidechain_public_key, &public_nonce);
+            let proof = UncompressedSignature::sign_raw_uniform(&sidechain_key, nonce, &challenge).unwrap();
+            sidechain_feature.sidechain_id = Some(SideChainId::new(
+                sidechain_public_key,
+                CompressedSignature::new_from_schnorr(proof),
+            ));
+            let err = validate(&features, NETWORK, &key_manager).unwrap_err();
+            assert!(
+                matches!(err, AggregatedBodyValidationError::BurnInvalidSidechainIdKnowledgeProof),
+                "{err}"
+            );
+        }
+
+        /// Burns keep the old proof
+        #[test]
+        fn an_old_format_sidechain_id_proof_is_rejected_except_for_burns() {
+            let key_manager = KeyManager::new_random().unwrap();
+            let sidechain_key = PrivateKey::random(&mut rand::rng());
+            for mut features in features_from_every_signing_site(&sidechain_key) {
+                let sidechain_feature = features.sidechain_feature.as_mut().unwrap();
+                // The old proof was a plain Schnorr signature over the feature message
+                let message = match &sidechain_feature.data {
+                    SideChainFeatureData::ValidatorNodeRegistration(reg) => reg.sidechain_id_message().to_vec(),
+                    SideChainFeatureData::CodeTemplateRegistration(reg) => reg.sidechain_id_message().to_vec(),
+                    SideChainFeatureData::ConfidentialOutput(output) => output.sidechain_id_message().to_vec(),
+                    SideChainFeatureData::ValidatorNodeExit(exit) => exit.sidechain_id_message().to_vec(),
+                };
+                let proof = UncompressedSignature::sign(&sidechain_key, &message, &mut rand::rng()).unwrap();
+                sidechain_feature.sidechain_id = Some(SideChainId::new(
+                    CompressedPublicKey::from_secret_key(&sidechain_key),
+                    CompressedSignature::new_from_schnorr(proof),
+                ));
+                if features.output_type == OutputType::Burn {
+                    validate(&features, NETWORK, &key_manager).unwrap();
+                    continue;
+                }
+                let err = validate(&features, NETWORK, &key_manager).unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        AggregatedBodyValidationError::ValidatorNodeInvalidSidechainIdKnowledgeProof
+                    ),
+                    "{:?}: {err}",
+                    features.output_type
+                );
+            }
         }
     }
 

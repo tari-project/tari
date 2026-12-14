@@ -1167,13 +1167,18 @@ fn spend_cap_refusal(tx: &Transaction) -> TxStorageResponse {
 /// height (see `is_tip_dependent`), and exceeding the covenant work limit is not banned either. An input script failure
 /// (see `is_tip_dependent`) is only excluded if the input that failed reads the block height. Such a failure cannot be
 /// told apart from the height having moved on, so it is never banned, even if the script could never have succeeded;
-/// reaching it means passing every earlier check first.
+/// reaching it means passing every earlier check first. An invalid sidechain id knowledge proof on a registration, exit
+/// or template, or an invalid validator node signature, is not banned: a peer on an older version may relay one in a
+/// format that version accepts. A burn's invalid sidechain id proof is banned, since burns keep the format every
+/// version accepts.
 fn internal_failure_ban_reason(error: &ValidationError) -> Option<BanReason> {
     match error {
         ValidationError::AggregatedBodyValidationError(
             AggregatedBodyValidationError::Covenant { .. } |
             AggregatedBodyValidationError::CovenantWorkLimitExceeded { .. } |
-            AggregatedBodyValidationError::CovenantOutputsClaimedTwice { .. },
+            AggregatedBodyValidationError::CovenantOutputsClaimedTwice { .. } |
+            AggregatedBodyValidationError::ValidatorNodeInvalidSidechainIdKnowledgeProof |
+            AggregatedBodyValidationError::InvalidValidatorNodeSignature,
         ) => None,
         ValidationError::AggregatedBodyValidationError(_) if !is_tip_dependent(error) => Some(BanReason {
             reason: error.to_string(),
@@ -2099,6 +2104,30 @@ mod test {
     }
 
     #[test]
+    fn invalid_sidechain_id_and_validator_node_signatures_are_not_banned_except_for_burns() {
+        for error in [
+            AggregatedBodyValidationError::ValidatorNodeInvalidSidechainIdKnowledgeProof,
+            AggregatedBodyValidationError::InvalidValidatorNodeSignature,
+        ] {
+            let error = ValidationError::from(error);
+            assert!(!is_tip_dependent(&error), "{error}");
+            assert!(internal_failure_ban_reason(&error).is_none(), "{error}");
+        }
+        // A burn's invalid sidechain id proof, and other final failures, still are
+        for error in [
+            AggregatedBodyValidationError::BurnInvalidSidechainIdKnowledgeProof,
+            AggregatedBodyValidationError::TemplateAuthorSignatureNotValid,
+        ] {
+            let error = ValidationError::from(error);
+            assert_eq!(
+                internal_failure_ban_reason(&error).map(|ban| ban.ban_duration),
+                Some(BanPeriod::Long),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn failure_driven_retries_never_take_the_lock() {
         let key_manager = KeyManager::new_random().unwrap();
         let validated_at = FixedHash::from([1u8; 32]);
@@ -2446,7 +2475,7 @@ mod test {
         let vn_key = PrivateKey::random(&mut rand::rng());
         let exit_features = || {
             let signature = ValidatorNodeSignature::sign_for_exit(&vn_key, 0x10, None, VnEpoch(0), VnEpoch(10));
-            OutputFeatures::for_validator_node_exit(signature, None, VnEpoch(0), VnEpoch(10))
+            OutputFeatures::for_validator_node_exit(signature, None, 0x10, VnEpoch(0), VnEpoch(10))
         };
         let (holder, holder_outputs) =
             tx!(MicroMinotari(100_000), fee: MicroMinotari(5), inputs: 1, outputs: 1, features: exit_features(), &key_manager)
@@ -2612,7 +2641,7 @@ mod test {
         let vn_key = PrivateKey::random(&mut rand::rng());
         let exit_features = || {
             let signature = ValidatorNodeSignature::sign_for_exit(&vn_key, 0x10, None, VnEpoch(0), VnEpoch(10));
-            OutputFeatures::for_validator_node_exit(signature, None, VnEpoch(0), VnEpoch(10))
+            OutputFeatures::for_validator_node_exit(signature, None, 0x10, VnEpoch(0), VnEpoch(10))
         };
         let validator = ScriptedValidator::new(vec![], vec![FixedHash::zero()]);
         let storage = create_storage(&validator);
@@ -2668,7 +2697,7 @@ mod test {
         let vn_key = PrivateKey::random(&mut rand::rng());
         let exit_outputs = || {
             let signature = ValidatorNodeSignature::sign_for_exit(&vn_key, 0x10, None, VnEpoch(0), VnEpoch(10));
-            let features = OutputFeatures::for_validator_node_exit(signature, None, VnEpoch(0), VnEpoch(10));
+            let features = OutputFeatures::for_validator_node_exit(signature, None, 0x10, VnEpoch(0), VnEpoch(10));
             tx!(MicroMinotari(100_000), fee: MicroMinotari(5), inputs: 1, outputs: 1, features: features, &key_manager)
                 .unwrap()
                 .0
@@ -2772,7 +2801,7 @@ mod test {
         let vn_key = PrivateKey::random(&mut rand::rng());
         let exit_outputs = || {
             let signature = ValidatorNodeSignature::sign_for_exit(&vn_key, 0x10, None, VnEpoch(0), VnEpoch(10));
-            let features = OutputFeatures::for_validator_node_exit(signature, None, VnEpoch(0), VnEpoch(10));
+            let features = OutputFeatures::for_validator_node_exit(signature, None, 0x10, VnEpoch(0), VnEpoch(10));
             tx!(MicroMinotari(100_000), fee: MicroMinotari(5), inputs: 1, outputs: 1, features: features, &key_manager)
                 .unwrap()
                 .0
@@ -3010,7 +3039,7 @@ mod test {
         let exit_features = || {
             let vn_key = PrivateKey::random(&mut rand::rng());
             let signature = ValidatorNodeSignature::sign_for_exit(&vn_key, 0x10, None, VnEpoch(0), VnEpoch(10));
-            OutputFeatures::for_validator_node_exit(signature, None, VnEpoch(0), VnEpoch(10))
+            OutputFeatures::for_validator_node_exit(signature, None, 0x10, VnEpoch(0), VnEpoch(10))
         };
         // Valid when inserted, invalid when re-checked after the block
         let validator = ScriptedValidator::new(vec![Ok(()), Ok(()), Err(ValidationError::ContainsSTxO)], vec![

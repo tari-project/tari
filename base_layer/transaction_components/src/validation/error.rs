@@ -115,6 +115,8 @@ pub enum AggregatedBodyValidationError {
     InvalidValidatorNodeSignature,
     #[error("Sidechain ID knowledge proof not valid for validator node registration")]
     ValidatorNodeInvalidSidechainIdKnowledgeProof,
+    #[error("Sidechain ID knowledge proof not valid for burn")]
+    BurnInvalidSidechainIdKnowledgeProof,
     #[error("Covenant too large. Max size: {max_size}, Actual size: {actual_size}")]
     CovenantTooLarge { max_size: usize, actual_size: usize },
     #[error("Covenant evaluation exceeded the work limit of {limit}")]

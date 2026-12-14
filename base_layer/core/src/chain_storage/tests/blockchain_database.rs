@@ -628,8 +628,13 @@ mod validator_node_merkle_root {
             &public_key,
             VnEpoch::zero(),
         );
-        let features =
-            OutputFeatures::for_validator_node_registration(signature, public_key.clone(), None, VnEpoch::zero());
+        let features = OutputFeatures::for_validator_node_registration(
+            signature,
+            public_key.clone(),
+            None,
+            Network::LocalNet.as_byte(),
+            VnEpoch::zero(),
+        );
         let (tx, _outputs) = schema_to_transaction(
             &[txn_schema!(
                 from: vec![outputs[0].clone()],
@@ -678,6 +683,7 @@ mod validator_node_merkle_root {
             signature,
             public_key.clone(),
             Some(&sidechain_private),
+            Network::LocalNet.as_byte(),
             VnEpoch::zero(),
         );
         let (tx, _outputs) = schema_to_transaction(
@@ -733,6 +739,7 @@ mod validator_node_merkle_root {
             signature,
             public_key.clone(),
             sidechain.map(|(sk, _)| sk),
+            Network::LocalNet.as_byte(),
             VnEpoch::zero(),
         );
         let (tx, _outputs) = schema_to_transaction(
@@ -1010,13 +1017,19 @@ mod validator_node_exit {
                 &self.public_key,
                 MAX_EPOCH,
             );
-            OutputFeatures::for_validator_node_registration(signature, self.public_key.clone(), None, MAX_EPOCH)
+            OutputFeatures::for_validator_node_registration(
+                signature,
+                self.public_key.clone(),
+                None,
+                NETWORK.as_byte(),
+                MAX_EPOCH,
+            )
         }
 
         fn exit_features(&self, activation_epoch: VnEpoch) -> OutputFeatures {
             let signature =
                 ValidatorNodeSignature::sign_for_exit(&self.sk, NETWORK.as_byte(), None, activation_epoch, MAX_EPOCH);
-            OutputFeatures::for_validator_node_exit(signature, None, activation_epoch, MAX_EPOCH)
+            OutputFeatures::for_validator_node_exit(signature, None, NETWORK.as_byte(), activation_epoch, MAX_EPOCH)
         }
 
         fn exit_output(&self, activation_epoch: VnEpoch) -> TransactionOutput {
@@ -1236,6 +1249,7 @@ mod validator_node_exit {
                     signature,
                     chain.public_key.clone(),
                     None,
+                    NETWORK.as_byte(),
                     max_epoch,
                 ),
                 ..Default::default()
