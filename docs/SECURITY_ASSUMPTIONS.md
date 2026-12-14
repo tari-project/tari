@@ -366,7 +366,11 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   the operator's file ACLs.
 - **What that means:** Another process running as the same user, or one that can swap an ancestor directory, can read
   or replace the identity. Running several applications as one user (as the Docker image does with uid 1000) puts
-  them all inside this boundary. On Windows any account the ACLs allow can read or replace the identity.
+  them all inside this boundary. On Windows any account the ACLs allow can read or replace the identity. The Unix
+  checks look only at the owner and mode bits: on macOS, extended ACLs (for example inherited from an ancestor
+  directory) are not checked and can give other users access despite 0600/0700 modes, so the base path must not be
+  under a directory with inheritable ACLs. Linux POSIX ACLs show up in the group bits through the mask and are
+  refused.
 - **Not covered:** On Unix, another user must not be able to make the node load an identity they chose, or make it
   write through a symlink or hard link to truncate or replace some other file, by writing to the identity file or its
   directory.

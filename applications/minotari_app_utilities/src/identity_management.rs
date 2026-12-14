@@ -118,7 +118,7 @@ where
         Err(IdentityError::InvalidPermissions) => Err(invalid_permissions_error(identity_file.as_ref())),
         Err(
             e @ (IdentityError::Symlink |
-            IdentityError::HardLinked |
+            IdentityError::HardLinked(_) |
             IdentityError::WrongOwner { .. } |
             IdentityError::InsecureDirectory(_)),
         ) => {
@@ -705,7 +705,7 @@ fn open_identity_file(path: &Path) -> Result<(fs::File, fs::Metadata), IdentityE
         });
     }
     if metadata.nlink() != 1 {
-        return Err(IdentityError::HardLinked);
+        return Err(IdentityError::HardLinked(path.to_path_buf()));
     }
     Ok((file, metadata))
 }
@@ -771,10 +771,12 @@ pub enum IdentityError {
     #[error("Identity file is a symbolic link; configure the path of the real file instead")]
     Symlink,
     #[error(
-        "Identity file has more than one hard link. If the other name is a `<name>.<timestamp>.bak` backup left by an \
-         interrupted backup, delete that backup; otherwise remove the extra link"
+        "Identity file has more than one hard link. The other name may be a `<name>.<timestamp>.bak` backup left by an \
+         interrupted backup (delete it) or may be outside this directory; either way, run `cp {file} {file}.new && mv \
+         {file}.new {file}` to give the file its own copy",
+        file = .0.display()
     )]
-    HardLinked,
+    HardLinked(PathBuf),
     #[error("Identity file is owned by uid {owner}, not by the current user (uid {euid})")]
     WrongOwner { owner: u32, euid: u32 },
     #[error(
@@ -1590,9 +1592,11 @@ mod test {
         fs::hard_link(&path, dir.path().join("other.json")).unwrap();
 
         let err = load_node_identity(&path, TransportType::Tcp, true).unwrap_err();
-        assert!(matches!(err, IdentityError::HardLinked), "got {err:?}");
+        assert!(matches!(err, IdentityError::HardLinked(_)), "got {err:?}");
+        let fix = format!("cp {p} {p}.new && mv {p}.new {p}", p = path.display());
+        assert!(err.to_string().contains(&fix), "got {err}");
         let err = save_as_json(&path, &"other").unwrap_err();
-        assert!(matches!(err, IdentityError::HardLinked), "got {err:?}");
+        assert!(matches!(err, IdentityError::HardLinked(_)), "got {err:?}");
         assert_eq!(fs::read(&path).unwrap(), original);
     }
 
