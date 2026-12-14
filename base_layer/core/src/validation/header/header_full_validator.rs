@@ -105,6 +105,9 @@ impl<B: BlockchainBackend> HeaderChainLinkedValidator<B> for HeaderFullValidator
         // After the proof of work, so that a header without it is not recorded as a bad block. The header commits to
         // `prev_hash`, so this verdict cannot change and the header can be blacklisted on it.
         check_kernel_mmr_size(header, prev_header)?;
+        // Also after the proof of work, for the same reason. The header commits to its height, so this verdict cannot
+        // change either.
+        check_checkpoint(header, &self.rules)?;
 
         // Deliberately last, and deliberately after the proof of work has been checked: the seed age is a chain
         // dependent verdict that a caller must not record against the header itself (see
@@ -175,6 +178,22 @@ fn check_prev_hash(header: &BlockHeader, prev_header: &BlockHeader) -> Result<()
 }
 
 /// Every block has exactly one coinbase kernel, so the kernel MMR must grow by at least one per block.
+/// Below the derived Monero coinbase activation height a chain can be forged cheaply (see
+/// `consensus::checkpoints`), so the block at each checkpoint height must be the one this release ships.
+pub(crate) fn check_checkpoint(header: &BlockHeader, rules: &BaseNodeConsensusManager) -> Result<(), ValidationError> {
+    if let Some(checkpoint) = rules.checkpoint_at(header.height) {
+        let actual = header.hash();
+        if actual != checkpoint.hash {
+            return Err(ValidationError::CheckpointMismatch {
+                height: header.height,
+                expected: checkpoint.hash,
+                actual,
+            });
+        }
+    }
+    Ok(())
+}
+
 fn check_kernel_mmr_size(header: &BlockHeader, prev_header: &BlockHeader) -> Result<(), ValidationError> {
     if header.kernel_mmr_size <= prev_header.kernel_mmr_size {
         return Err(ValidationError::BlockHeaderError(
@@ -1028,6 +1047,115 @@ mod test {
             ),
             "{err}"
         );
+    }
+
+    /// Validates a Sha3x header on top of a LocalNet genesis, with a checkpoint at height 1 holding `checkpoint_hash`
+    /// (or the header's own hash)
+    fn validate_against_checkpoint(
+        checkpoint_hash: Option<FixedHash>,
+        target_difficulty: Option<AdjustedTarget>,
+    ) -> (BlockHeader, Result<ValidatedHeader, ValidationError>) {
+        use tari_common::configuration::Network;
+
+        use crate::{consensus::checkpoints::Checkpoint, test_helpers::blockchain::create_custom_blockchain};
+
+        let (_, plain_db, _) = kernel_mmr_size_setup(0);
+        let genesis = plain_db.fetch_chain_header(0).unwrap();
+        let mut header = BlockHeader::from_previous(genesis.header());
+        header.timestamp = genesis.header().timestamp.checked_add(EpochTime::from(120)).unwrap();
+        header.pow = ProofOfWork::new(PowAlgorithm::Sha3x);
+        header.kernel_mmr_size = genesis.header().kernel_mmr_size.saturating_add(1);
+
+        let rules = BaseNodeConsensusManager::builder(Network::LocalNet)
+            .with_checkpoints(vec![Checkpoint {
+                height: 1,
+                hash: checkpoint_hash.unwrap_or_else(|| header.hash()),
+            }])
+            .build()
+            .unwrap();
+        let validator = HeaderFullValidator::new(
+            rules.clone(),
+            DifficultyCalculator::new(rules.clone(), Default::default()),
+        );
+        let db = create_custom_blockchain(rules);
+        let genesis = db.fetch_chain_header(0).unwrap();
+        let access = db.db_read_access().unwrap();
+        let result = validator.validate(
+            &*access,
+            &header,
+            genesis.header(),
+            &[genesis.header().timestamp],
+            target_difficulty,
+            HeaderChainContext::candidate_chain(*genesis.hash(), 0, None),
+        );
+        (header, result)
+    }
+
+    #[test]
+    fn a_header_matching_its_checkpoint_is_valid() {
+        let (_, result) = validate_against_checkpoint(None, None);
+        result.unwrap();
+    }
+
+    #[test]
+    fn a_header_not_matching_its_checkpoint_is_rejected_and_bannable() {
+        use tari_transaction_components::BanPeriod;
+
+        let other = FixedHash::from([7u8; 32]);
+        let (header, result) = validate_against_checkpoint(Some(other), None);
+        let err = result.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ValidationError::CheckpointMismatch { height: 1, expected, actual }
+                    if expected == other && actual == header.hash()
+            ),
+            "{err}"
+        );
+        assert_eq!(err.get_ban_reason().unwrap().ban_duration, BanPeriod::Long);
+    }
+
+    /// A header with no proof of work fails on that, so it is never recorded as bad for missing a checkpoint
+    #[test]
+    fn proof_of_work_is_checked_before_the_checkpoint() {
+        use tari_transaction_components::tari_proof_of_work::Difficulty;
+
+        let (_, result) = validate_against_checkpoint(
+            Some(FixedHash::from([7u8; 32])),
+            Some(AdjustedTarget::unadjusted(Difficulty::max())),
+        );
+        let err = result.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ValidationError::BlockHeaderError(BlockHeaderValidationError::ProofOfWorkError(
+                    PowError::AchievedDifficultyTooLow { .. }
+                ))
+            ),
+            "{err}"
+        );
+    }
+
+    /// Heights without a checkpoint are not checked
+    #[test]
+    fn heights_without_a_checkpoint_are_not_checked() {
+        use tari_common::configuration::Network;
+
+        use crate::consensus::checkpoints::Checkpoint;
+
+        let rules = BaseNodeConsensusManager::builder(Network::LocalNet)
+            .with_checkpoints(vec![Checkpoint {
+                height: 2,
+                hash: FixedHash::from([7u8; 32]),
+            }])
+            .build()
+            .unwrap();
+        let header = BlockHeader::new(0);
+        check_checkpoint(&header, &rules).unwrap();
+        let mut header = BlockHeader::from_previous(&header);
+        check_checkpoint(&header, &rules).unwrap();
+        header.height = 2;
+        check_checkpoint(&header, &rules).unwrap_err();
     }
 
     #[test]

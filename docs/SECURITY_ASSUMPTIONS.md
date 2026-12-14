@@ -311,6 +311,25 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
 - **Where:** `base_layer/transaction_components` (`transaction_builder`, `multisig`), `base_layer/wallet`.
 - **Recorded:** 2026-11-25.
 
+### A-CONSENSUS-01: Nodes trust the pre-fork checkpoints and target caps shipped with the release
+
+- **Assumption:** On MainNet and Esmeralda, the base node accepts a chain below the derived Monero coinbase activation
+  height only if it has the block hashes listed in `base_layer/core/src/consensus/checkpoints/` (every 2,000 blocks on
+  MainNet and every 200 on Esmeralda, plus the last block below the activation height), and only if no block between
+  checkpoints has a RandomXM or Cuckaroo target above the pre-fork caps in the consensus constants. The lists and caps
+  are generated from the canonical chain by `base_layer/core/examples/generate_pre_fork_checkpoints.rs` and are
+  trusted as shipped. A node whose stored chain does not match is rewound to the last checkpoint it matches when it
+  starts.
+- **What that means:** Whoever controls the release decides which pre-fork history is valid. A wrong hash or a cap
+  below a canonical block's target would make every upgraded node reject the canonical chain, so both are checked
+  against a synced node's database, and the hashes against public nodes, before a release.
+- **Not covered:** A peer must not be able to get a chain that misses a checkpoint, or exceeds a cap between
+  checkpoints, accepted; nor get a header with no proof of work recorded as a bad block for missing a checkpoint.
+  LocalNet, Igor, StageNet and NextNet have no checkpoints and no caps, so this protection does not extend to them.
+- **Where:** `base_layer/core` (`consensus::checkpoints`, `validation::header`, `chain_storage` startup),
+  `base_layer/transaction_components` (`consensus_constants`).
+- **Recorded:** 2026-12-14.
+
 ## Withdrawn entries
 
 None.
