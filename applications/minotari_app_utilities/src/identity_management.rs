@@ -690,7 +690,9 @@ fn open_identity_file(path: &Path) -> Result<(fs::File, fs::Metadata), IdentityE
             match fs::symlink_metadata(path) {
                 Ok(m) if m.file_type().is_symlink() => IdentityError::Symlink,
                 Ok(m) if denied && m.uid() != euid => IdentityError::WrongOwner { owner: m.uid(), euid },
-                Ok(m) if denied && m.is_file() => IdentityError::InvalidPermissions,
+                // e.g. a Unix socket, which cannot be opened at all
+                Ok(m) if !m.is_file() => IdentityError::NotFile,
+                Ok(_) if denied => IdentityError::InvalidPermissions,
                 _ => err.into(),
             }
         })?;
@@ -1663,6 +1665,31 @@ mod test {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(fs::read(&path).unwrap(), original);
         let entries: Vec<PathBuf> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        assert_eq!(entries, vec![path], "no backup may be created");
+    }
+
+    #[test]
+    fn unix_socket_at_identity_path_is_refused_not_replaced() {
+        let tmp = owner_only_tempdir();
+        let path = tmp.path().join("identity.json");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+
+        let err = load_node_identity(&path, TransportType::Tcp, true).unwrap_err();
+        assert!(matches!(err, IdentityError::NotFile), "got {err:?}");
+        let err = setup_node_identity(
+            &path,
+            Vec::new(),
+            true,
+            PeerFeatures::COMMUNICATION_NODE,
+            TransportType::Tcp,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err.exit_code, ExitCode::ConfigError));
+        let entries: Vec<PathBuf> = fs::read_dir(tmp.path())
             .unwrap()
             .filter_map(|e| e.ok().map(|e| e.path()))
             .collect();
