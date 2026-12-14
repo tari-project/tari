@@ -45,7 +45,7 @@ use crate::{
     base_node::sync::{
         BlockchainSyncConfig,
         SyncPeer,
-        ban::{PeerBanManager, RECENT_OUTCOME_WINDOW, record_recent_outcome},
+        ban::{PeerBanManager, RECENT_OUTCOME_WINDOW, prune_recent_outcomes, record_recent_outcome},
         header_sync::HEADER_SYNC_INITIAL_MAX_HEADERS,
         hooks::Hooks,
         rpc,
@@ -90,6 +90,8 @@ pub struct HeaderSynchronizer<'a, B> {
     attempt_network_time: Duration,
     attempt_start_block_hash: HashOutput,
     chain_changes: &'a mut HashMap<NodeId, Vec<Instant>>,
+    /// When each peer recently answered Busy, kept across sync rounds. Only orders peers.
+    unavailable_peers: &'a mut HashMap<NodeId, Vec<Instant>>,
     /// Test only: `split_impact` misses a reset, as if the pruned height moved after it
     #[cfg(test)]
     stale_split_impact: bool,
@@ -108,6 +110,7 @@ impl<'a, B: BlockchainBackend + 'static> HeaderSynchronizer<'a, B> {
         randomx_factory: RandomXFactory,
         local_metadata: ChainMetadata,
         chain_changes: &'a mut HashMap<NodeId, Vec<Instant>>,
+        unavailable_peers: &'a mut HashMap<NodeId, Vec<Instant>>,
     ) -> Self {
         let peer_ban_manager = PeerBanManager::new(config.clone(), connectivity.clone());
         Self {
@@ -124,6 +127,7 @@ impl<'a, B: BlockchainBackend + 'static> HeaderSynchronizer<'a, B> {
             attempt_network_time: Duration::ZERO,
             attempt_start_block_hash: HashOutput::zero(),
             chain_changes,
+            unavailable_peers,
             #[cfg(test)]
             stale_split_impact: false,
             #[cfg(test)]
@@ -229,7 +233,10 @@ impl<'a, B: BlockchainBackend + 'static> HeaderSynchronizer<'a, B> {
         &mut self,
         max_latency: Duration,
     ) -> Result<(SyncPeer, AttemptSyncResult), BlockHeaderSyncError> {
-        let sync_peer_node_ids = self.sync_peers.iter().map(|p| p.node_id()).cloned().collect::<Vec<_>>();
+        let mut sync_peer_node_ids = self.sync_peers.iter().map(|p| p.node_id()).cloned().collect::<Vec<_>>();
+        // Peers that recently answered Busy go last
+        prune_recent_outcomes(self.unavailable_peers);
+        sync_peer_node_ids.sort_by_key(|node_id| self.unavailable_peers.contains_key(node_id));
         info!(
             target: LOG_TARGET,
             "Attempting to sync headers ({} sync peers)",
@@ -241,6 +248,7 @@ impl<'a, B: BlockchainBackend + 'static> HeaderSynchronizer<'a, B> {
             match self.connect_and_attempt_sync(&node_id, max_latency).await {
                 Ok((peer, sync_result)) => {
                     self.chain_changes.remove(&node_id);
+                    self.unavailable_peers.remove(&node_id);
                     return Ok((peer, sync_result));
                 },
                 // Not this peer's fault, and the next round starts from the new chain
@@ -250,6 +258,9 @@ impl<'a, B: BlockchainBackend + 'static> HeaderSynchronizer<'a, B> {
                         BlockHeaderSyncError::ChainChangedDuringSync => self.record_chain_change(&node_id),
                         err => err,
                     };
+                    if err.is_peer_busy() {
+                        record_recent_outcome(self.unavailable_peers, &node_id);
+                    }
                     let ban_reason = BlockHeaderSyncError::get_ban_reason(&err);
                     if let Some(reason) = ban_reason {
                         warn!(target: LOG_TARGET, "{err}");
@@ -1611,6 +1622,7 @@ mod test {
             RandomXFactory::default(),
             metadata.clone(),
             // Kept for the length of the test
+            Box::leak(Box::default()),
             Box::leak(Box::default()),
         )
     }

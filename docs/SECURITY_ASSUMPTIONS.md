@@ -228,6 +228,31 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
 - **Where:** `applications/minotari_node` (`http`, `bootstrap.rs`, `config.rs`).
 - **Recorded:** 2026-11-17, issue #7998.
 
+### A-P2PRPC-01: A peer's Busy reply is taken at its word, and RPC decode-rate limits are per node id
+
+- **Assumption:** A peer-to-peer RPC client accepts a `Busy` status that is the first reply to a request without
+  checking it, and does not ban the peer for it: an honest server sends `Busy` when its admission hook refuses a
+  request before decoding it. The base node's admission hook is a decode-bytes token bucket keyed by the requesting
+  peer's node id.
+- **What that means:** `Busy` is benign per request: a sync or discovery peer can answer some requests and decline
+  any of them, including a later one in the same sync, with `Busy`, and is only dropped for that round, without a
+  ban. A first-reply `Busy` also makes header, block and horizon sync try that peer after the others for 30 minutes;
+  it never counts towards a ban. Horizon sync keeps the outputs already synced up to its checkpoint when a peer answers
+  `Busy`, as it does on a timeout. Outputs are only verified once the set is complete, so a peer that streamed bad
+  outputs and then answers a later request with `Busy` is tried last rather than short-banned; the next attempt's final
+  check fails and restarts from height 1. A peer with many node ids gets one bucket per id; there is no global limit
+  across peers.
+- **Not covered:** A `Busy` status after the server has sent any response data for the request: the client turns it
+  into a protocol error, which is banned as before. Decode memory per request, which the decode budget and session
+  limits still bound. The bucket charges only the bytes and items admitted, or scanned for the decode budget; the
+  cost of handling a request or streaming its reply (e.g. `sync_blocks`, `sync_utxos`) and requests for unsupported
+  method ids are not charged. A handshake refusal for lack of sessions does not demote a peer, because a third party
+  can cause it. Peers running older releases decode `Busy` as an unknown status and may short-ban a node that rate
+  limits them; this is accepted.
+- **Where:** `comms/core` (`protocol/rpc`: `admission.rs`, `client`), `comms/dht` (`network_discovery`),
+  `base_layer/core` (`base_node/sync`), `applications/minotari_node` (`bootstrap.rs`).
+- **Recorded:** 2026-12-14, in the pull request that added the RPC admission hook.
+
 ### A-MCP-01: The MCP caller acts for the operator within the tools the server exposes
 
 - **Assumption:** The client of the base node and wallet MCP servers (normally an AI agent) is acting for the
