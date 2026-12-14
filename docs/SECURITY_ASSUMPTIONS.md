@@ -394,6 +394,26 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   `applications/minotari_peer_sync`.
 - **Recorded:** 2026-12-14.
 
+### A-TOR-01: The Tor control port the node is configured with is the operator's Tor
+
+- **Assumption:** The Tor control server at `tor.control_address` is the operator's own Tor, reached over loopback or
+  a unix socket. The node sends it `ADD_ONION` with the onion service private key in plaintext, and trusts it to
+  report the SOCKS address. With `tor.allow_non_loopback_control_address = true` the operator also vouches for the
+  network path to a remote control port.
+- **What that means:** Whoever answers on the control port with valid authentication learns the onion private key and
+  can impersonate the node's onion address or point it at another SOCKS proxy. With `control_auth = "none"` (or `Auto`
+  against a Tor that offers `NULL`) any local process that can bind the port before Tor does is trusted.
+- **Not covered:** Cookie bytes must never be sent over the control connection: cookie authentication is SAFECOOKIE
+  only, and a server whose `SERVERHASH` does not prove it knows the cookie is refused before `AUTHENTICATE`. `Auto`
+  must not read any file the server names other than one called `control_auth_cookie` of exactly 32 bytes, and must
+  not fall back to plain `COOKIE` or `HASHEDPASSWORD`. After the first successful authentication the detected method
+  is pinned, so a process that takes over the port after a Tor restart cannot make the node re-detect or read a new
+  path. A non-loopback `control_address` is refused unless explicitly allowed. A control password containing CR or LF
+  is rejected, so it cannot inject control commands.
+- **Where:** `comms/core/src/tor`, `base_layer/p2p` (`tor_authentication.rs`, `transport.rs`, `initialization.rs`),
+  `infrastructure/libtor`.
+- **Recorded:** 2026-12-14, in the pull request that added SAFECOOKIE and pinned Tor control authentication.
+
 ## Withdrawn entries
 
 None.

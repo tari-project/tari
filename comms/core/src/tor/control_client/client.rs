@@ -24,15 +24,19 @@ use std::{
     borrow::Cow,
     fmt,
     fmt::Display,
-    fs,
+    fs::File,
     io,
+    io::Read,
     num::NonZeroU16,
     path::{Path, PathBuf},
 };
 
+use hmac::{Hmac, Mac};
 use log::*;
+use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
-use tari_utilities::hex::Hex;
+use sha2::Sha256;
+use tari_utilities::hex::{from_hex, to_hex};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{broadcast, mpsc},
@@ -101,21 +105,40 @@ impl TorControlPortClient {
                 self.send_line("AUTHENTICATE".to_string()).await?;
             },
             Authentication::HashedPassword(passwd) => {
-                self.send_line(format!("AUTHENTICATE \"{}\"", passwd.replace('\"', "\\\"")))
+                self.send_line(format!("AUTHENTICATE {}", quoted_string(passwd)?))
                     .await?;
             },
-            Authentication::Cookie(cookie) => {
-                self.send_line(format!("AUTHENTICATE {cookie}")).await?;
+            Authentication::CookieBytes(cookie) => {
+                self.send_safecookie_authenticate(cookie).await?;
             },
             Authentication::CookieFile(path) => {
-                let cookie = read_cookie_file_hex(path)?;
-                self.send_line(format!("AUTHENTICATE {cookie}")).await?;
+                self.send_safecookie_authenticate(&read_cookie_file(path)?).await?;
             },
         }
 
         self.recv_ok().await?;
 
         Ok(())
+    }
+
+    /// Runs the SAFECOOKIE challenge (control-spec 3.24) and sends the resulting AUTHENTICATE line. The cookie is only
+    /// used as HMAC key material; a server whose SERVERHASH does not prove knowledge of the cookie is rejected.
+    async fn send_safecookie_authenticate(&mut self, cookie: &[u8; 32]) -> Result<(), TorClientError> {
+        let mut client_nonce = [0u8; 32];
+        SysRng.try_fill_bytes(&mut client_nonce).map_err(io::Error::from)?;
+        self.send_line(format!("AUTHCHALLENGE SAFECOOKIE {}", to_hex(&client_nonce)))
+            .await?;
+        let resp = self.receive_line().await?;
+        if resp.is_err() {
+            return Err(TorClientError::TorCommandFailed(resp.value));
+        }
+        let (server_hash, server_nonce) = parse_auth_challenge(&resp.value)?;
+        safecookie_hmac(SAFECOOKIE_SERVER_KEY, cookie, &client_nonce, &server_nonce)
+            .verify_slice(&server_hash)
+            .map_err(|_| TorClientError::SafeCookieServerHashMismatch)?;
+        let client_hash = safecookie_hmac(SAFECOOKIE_CLIENT_KEY, cookie, &client_nonce, &server_nonce).finalize();
+        self.send_line(format!("AUTHENTICATE {}", to_hex(&client_hash.into_bytes())))
+            .await
     }
 
     /// The PROTOCOLINFO command.
@@ -251,15 +274,73 @@ impl TorControlPortClient {
     }
 }
 
-pub(in crate::tor) fn read_cookie_file_hex(path: &Path) -> Result<String, io::Error> {
-    let data = fs::read(path)?;
-    if data.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "tor control auth cookie file is empty",
-        ));
+pub(in crate::tor) const SAFECOOKIE_SERVER_KEY: &[u8] = b"Tor safe cookie authentication server-to-controller hash";
+pub(in crate::tor) const SAFECOOKIE_CLIENT_KEY: &[u8] = b"Tor safe cookie authentication controller-to-server hash";
+
+/// HMAC-SHA256(key, cookie | client_nonce | server_nonce) as defined for SAFECOOKIE in control-spec 3.24.
+pub(in crate::tor) fn safecookie_hmac(
+    key: &[u8],
+    cookie: &[u8; 32],
+    client_nonce: &[u8; 32],
+    server_nonce: &[u8; 32],
+) -> Hmac<Sha256> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts keys of any length");
+    mac.update(cookie);
+    mac.update(client_nonce);
+    mac.update(server_nonce);
+    mac
+}
+
+/// Parses `AUTHCHALLENGE SERVERHASH=<64 hex> SERVERNONCE=<64 hex>` into (server hash, server nonce).
+fn parse_auth_challenge(line: &str) -> Result<([u8; 32], [u8; 32]), TorClientError> {
+    let invalid = || TorClientError::ServerInvalidResponse(format!("AUTHCHALLENGE: unexpected reply '{line}'"));
+    let decode = |value: &str| -> Result<[u8; 32], TorClientError> {
+        from_hex(value)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or_else(invalid)
+    };
+    let mut parts = line.split(' ');
+    if parts.next() != Some("AUTHCHALLENGE") {
+        return Err(invalid());
     }
-    Ok(data.to_hex())
+    let server_hash = parts
+        .next()
+        .and_then(|p| p.strip_prefix("SERVERHASH="))
+        .ok_or_else(invalid)?;
+    let server_nonce = parts
+        .next()
+        .and_then(|p| p.strip_prefix("SERVERNONCE="))
+        .ok_or_else(invalid)?;
+    if parts.next().is_some() {
+        return Err(invalid());
+    }
+    Ok((decode(server_hash)?, decode(server_nonce)?))
+}
+
+/// Encodes `value` as a control-spec QuotedString. CR and LF are rejected rather than escaped so a credential can never
+/// end the command line.
+fn quoted_string(value: &str) -> Result<String, TorClientError> {
+    if value.contains(['\r', '\n']) {
+        return Err(TorClientError::PasswordContainsLineBreak);
+    }
+    Ok(format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")))
+}
+
+/// Reads a Tor control auth cookie, which must be exactly 32 bytes.
+pub(in crate::tor) fn read_cookie_file(path: &Path) -> Result<[u8; 32], io::Error> {
+    let mut data = Vec::with_capacity(33);
+    // Read at most one byte more than a cookie so an oversized file (or a device) is rejected without reading it all.
+    File::open(path)?.take(33).read_to_end(&mut data)?;
+    data.try_into().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "tor control auth cookie file '{}' is not exactly 32 bytes",
+                path.display()
+            ),
+        )
+    })
 }
 
 /// Represents tor control port authentication mechanisms
@@ -273,21 +354,21 @@ pub enum Authentication {
     None,
     /// A hashed password will be sent to authenticate
     HashedPassword(String),
-    /// Cookie authentication. The contents of the cookie file encoded as hex
-    Cookie(String),
-    /// File-backed cookie authentication. The cookie file is read and hex-encoded on each authentication attempt so
-    /// rotated cookies are picked up after a Tor restart.
+    /// SAFECOOKIE authentication keyed with these cookie bytes. The cookie itself is never sent to the server.
+    CookieBytes([u8; 32]),
+    /// SAFECOOKIE authentication keyed with the contents of this file (exactly 32 bytes). The file is re-read on each
+    /// authentication attempt so rotated cookies are picked up after a Tor restart.
     CookieFile(PathBuf),
 }
 
 impl fmt::Debug for Authentication {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        use Authentication::{Auto, Cookie, CookieFile, HashedPassword, None};
+        use Authentication::{Auto, CookieBytes, CookieFile, HashedPassword, None};
         match self {
             Auto => write!(f, "Auto"),
             None => write!(f, "None"),
             HashedPassword(_) => write!(f, "HashedPassword(...)"),
-            Cookie(_) => write!(f, "Cookie(...)"),
+            CookieBytes(_) => write!(f, "CookieBytes(...)"),
             CookieFile(path) => f.debug_tuple("CookieFile").field(path).finish(),
         }
     }
@@ -295,12 +376,12 @@ impl fmt::Debug for Authentication {
 
 impl fmt::Display for Authentication {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        use Authentication::{Auto, Cookie, CookieFile, HashedPassword, None};
+        use Authentication::{Auto, CookieBytes, CookieFile, HashedPassword, None};
         match self {
             Auto => write!(f, "Auto"),
             None => write!(f, "None"),
             HashedPassword(_) => write!(f, "HashedPassword"),
-            Cookie(_) => write!(f, "Cookie"),
+            CookieBytes(_) => write!(f, "CookieBytes"),
             CookieFile(_) => write!(f, "CookieFile"),
         }
     }
@@ -358,41 +439,113 @@ mod test {
         let mut req = mock_state.take_requests().await;
         assert_eq!(req.len(), 1);
         assert_eq!(req.remove(0), "AUTHENTICATE \"ab\\\"cde\"");
-
-        tor.authenticate(&Authentication::Cookie("NOTACTUALLYHEXENCODED".to_string()))
-            .await
-            .unwrap();
-        let mut req = mock_state.take_requests().await;
-        assert_eq!(req.len(), 1);
-        assert_eq!(req.remove(0), "AUTHENTICATE NOTACTUALLYHEXENCODED");
     }
 
     #[tokio::test]
-    async fn authenticate_cookie_file_rereads_rotated_bytes() {
+    async fn hashed_password_is_quoted_string_escaped() {
+        let (mut tor, mock_state) = setup_test().await;
+
+        tor.authenticate(&Authentication::HashedPassword(r#"a\b"c"#.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(mock_state.take_requests().await, vec![r#"AUTHENTICATE "a\\b\"c""#]);
+
+        for passwd in ["a\rb", "a\nb"] {
+            let err = tor
+                .authenticate(&Authentication::HashedPassword(passwd.to_string()))
+                .await
+                .unwrap_err();
+            unpack_enum!(TorClientError::PasswordContainsLineBreak = err);
+        }
+        assert!(mock_state.take_requests().await.is_empty());
+    }
+
+    /// Returns the client nonce of an `AUTHCHALLENGE SAFECOOKIE` request.
+    fn client_nonce_of(request: &str) -> [u8; 32] {
+        let nonce = request.strip_prefix("AUTHCHALLENGE SAFECOOKIE ").unwrap();
+        from_hex(nonce).unwrap().try_into().unwrap()
+    }
+
+    #[tokio::test]
+    async fn safecookie_authenticates_without_sending_cookie() {
+        let (mut tor, mock_state) = setup_test().await;
+        let cookie = [0x42u8; 32];
+        mock_state.set_safecookie(cookie).await;
+
+        tor.authenticate(&Authentication::CookieBytes(cookie)).await.unwrap();
+        let req = mock_state.take_requests().await;
+        assert_eq!(req.len(), 2);
+        let client_nonce = client_nonce_of(&req[0]);
+        let expected = safecookie_hmac(
+            SAFECOOKIE_CLIENT_KEY,
+            &cookie,
+            &client_nonce,
+            &test_server::SERVER_NONCE,
+        )
+        .finalize()
+        .into_bytes();
+        assert_eq!(req[1], format!("AUTHENTICATE {}", to_hex(&expected)));
+        assert!(req.iter().all(|r| !r.contains(&to_hex(&cookie))));
+    }
+
+    #[tokio::test]
+    async fn safecookie_cookie_file_rereads_rotated_bytes() {
         let (mut tor, mock_state) = setup_test().await;
         let temp_dir = tempfile::tempdir().unwrap();
         let cookie_path = temp_dir.path().join("control_auth_cookie");
-
-        fs::write(&cookie_path, [0x12, 0x34, 0xab, 0xcd]).unwrap();
         let auth = Authentication::CookieFile(cookie_path.clone());
 
-        tor.authenticate(&auth).await.unwrap();
-        let mut req = mock_state.take_requests().await;
-        assert_eq!(req.len(), 1);
-        assert_eq!(req.remove(0), "AUTHENTICATE 1234abcd");
+        for cookie in [[0x12u8; 32], [0xfeu8; 32]] {
+            std::fs::write(&cookie_path, cookie).unwrap();
+            mock_state.set_safecookie(cookie).await;
+            tor.authenticate(&auth).await.unwrap();
+            assert_eq!(mock_state.take_requests().await.len(), 2);
+        }
+    }
 
-        // Rotate the cookie file on disk and verify the same Authentication::CookieFile value re-reads it.
-        fs::write(&cookie_path, [0xfe, 0xdc, 0xba, 0x98]).unwrap();
-        tor.authenticate(&auth).await.unwrap();
-        let mut req = mock_state.take_requests().await;
-        assert_eq!(req.len(), 1);
-        assert_eq!(req.remove(0), "AUTHENTICATE fedcba98");
+    #[tokio::test]
+    async fn safecookie_rejects_server_hash_mismatch() {
+        let (mut tor, mock_state) = setup_test().await;
+        mock_state.set_safecookie([0x01u8; 32]).await;
 
-        // An empty (0-byte) cookie file must fail before sending an accidental NULL-auth AUTHENTICATE command.
-        fs::write(&cookie_path, []).unwrap();
-        let err = tor.authenticate(&auth).await.unwrap_err();
-        unpack_enum!(TorClientError::Io(io_err) = err);
-        assert_eq!(io_err.kind(), io::ErrorKind::UnexpectedEof);
+        let err = tor
+            .authenticate(&Authentication::CookieBytes([0x02u8; 32]))
+            .await
+            .unwrap_err();
+        unpack_enum!(TorClientError::SafeCookieServerHashMismatch = err);
+        // Only the challenge went out; no AUTHENTICATE was sent to a server that does not know the cookie.
+        let req = mock_state.take_requests().await;
+        assert_eq!(req.len(), 1);
+        assert!(req[0].starts_with("AUTHCHALLENGE SAFECOOKIE "));
+    }
+
+    #[tokio::test]
+    async fn safecookie_rejects_malformed_challenge_reply() {
+        let (mut tor, mock_state) = setup_test().await;
+        mock_state
+            .set_canned_response(&["250 AUTHCHALLENGE SERVERHASH=abcd SERVERNONCE=abcd"])
+            .await;
+
+        let err = tor
+            .authenticate(&Authentication::CookieBytes([0x02u8; 32]))
+            .await
+            .unwrap_err();
+        unpack_enum!(TorClientError::ServerInvalidResponse(_s) = err);
+    }
+
+    #[tokio::test]
+    async fn cookie_must_be_exactly_32_bytes() {
+        let (mut tor, mock_state) = setup_test().await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cookie_path = temp_dir.path().join("control_auth_cookie");
+        let auth = Authentication::CookieFile(cookie_path.clone());
+
+        for len in [0usize, 31, 33] {
+            std::fs::write(&cookie_path, vec![0xab; len]).unwrap();
+            let err = tor.authenticate(&auth).await.unwrap_err();
+            unpack_enum!(TorClientError::Io(io_err) = err);
+            assert_eq!(io_err.kind(), io::ErrorKind::InvalidData);
+        }
         assert!(mock_state.take_requests().await.is_empty());
     }
 
@@ -402,9 +555,9 @@ mod test {
         assert_eq!(format!("{passwd:?}"), "HashedPassword(...)");
         assert_eq!(format!("{passwd}"), "HashedPassword");
 
-        let cookie = Authentication::Cookie("deadbeefcafebabe".to_string());
-        assert_eq!(format!("{cookie:?}"), "Cookie(...)");
-        assert_eq!(format!("{cookie}"), "Cookie");
+        let cookie = Authentication::CookieBytes([0xde; 32]);
+        assert_eq!(format!("{cookie:?}"), "CookieBytes(...)");
+        assert_eq!(format!("{cookie}"), "CookieBytes");
 
         let cookie_file = Authentication::CookieFile(PathBuf::from("/run/tor/control.authcookie"));
         assert!(format!("{cookie_file:?}").contains("CookieFile"));

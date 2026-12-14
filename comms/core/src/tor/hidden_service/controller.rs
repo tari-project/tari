@@ -20,7 +20,7 @@
 // WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 // USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use std::{io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use futures::{StreamExt, future, future::Either};
 use log::*;
@@ -43,7 +43,7 @@ use crate::{
         control_client::{
             TorControlEvent,
             commands::{AddOnionFlag, AddOnionResponse},
-            read_cookie_file_hex,
+            read_cookie_file,
         },
         hidden_service::TorProxyOpts,
     },
@@ -53,6 +53,9 @@ use crate::{
 
 const LOG_TARGET: &str = "comms::tor::hidden_service_controller";
 const DEFAULT_RECONNECT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_RECONNECT_RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// The only cookie file name `Authentication::Auto` will read when the server names one in PROTOCOLINFO.
+const TOR_COOKIE_FILE_NAME: &str = "control_auth_cookie";
 
 #[derive(Debug, Error)]
 pub enum HiddenServiceControllerError {
@@ -81,6 +84,12 @@ pub enum HiddenServiceControllerError {
          the Tor identity file creates a new onion address"
     )]
     ServiceIdMismatch { expected: String, actual: String },
+    #[error(
+        "Tor named the cookie file '{}', which is not a '{TOR_COOKIE_FILE_NAME}' file; configure 'cookie=@<path>' \
+         explicitly if this is intended",
+        .0.display()
+    )]
+    UntrustedCookieFile(PathBuf),
 }
 
 pub struct HiddenServiceController {
@@ -95,6 +104,7 @@ pub struct HiddenServiceController {
     is_authenticated: bool,
     proxy_opts: TorProxyOpts,
     reconnect_retry_interval: Duration,
+    auth_rejection_warned: bool,
     shutdown_signal: ShutdownSignal,
 }
 
@@ -122,6 +132,7 @@ impl HiddenServiceController {
             is_authenticated: false,
             proxy_opts,
             reconnect_retry_interval: DEFAULT_RECONNECT_RETRY_INTERVAL,
+            auth_rejection_warned: false,
             shutdown_signal,
         }
     }
@@ -252,6 +263,7 @@ impl HiddenServiceController {
     ) -> Result<BroadcastStream<TorControlEvent>, HiddenServiceControllerError> {
         self.client = None;
         self.is_authenticated = false;
+        let mut retry_interval = self.reconnect_retry_interval;
 
         // Every await below is raced against the shutdown signal, which is polled first, so a tor control port that is
         // down or unresponsive never delays shutdown.
@@ -291,8 +303,7 @@ impl HiddenServiceController {
                             warn!(
                                 target: LOG_TARGET,
                                 "Failed to reinitialize hidden service after reconnecting to tor control server \
-                                 because '{err:?}'. Will attempt again in {:?}...",
-                                self.reconnect_retry_interval
+                                 because '{err:?}'. Will attempt again in {retry_interval:?}..."
                             );
                         },
                     }
@@ -302,25 +313,37 @@ impl HiddenServiceController {
                         target: LOG_TARGET,
                         "Failed to reestablish connection with tor control server because '{err:?}'"
                     );
-                    warn!(
-                        target: LOG_TARGET,
-                        "Will attempt again in {:?}...",
-                        self.reconnect_retry_interval
-                    );
+                    warn!(target: LOG_TARGET, "Will attempt again in {retry_interval:?}...");
                 },
             }
 
             tokio::select! {
                 biased;
                 _ = &mut *shutdown_signal => return Err(HiddenServiceControllerError::ShutdownSignalInterrupt),
-                _ = time::sleep(self.reconnect_retry_interval) => {},
+                _ = time::sleep(retry_interval) => {},
             }
+            retry_interval = next_retry_interval(retry_interval);
         }
     }
 
     /// Authenticate, subscribe to events and re-create the hidden service on a freshly reconnected control port.
     async fn reinitialize_after_reconnect(&mut self) -> Result<(), HiddenServiceControllerError> {
-        self.authenticate().await?;
+        if let Err(err) = self.authenticate().await {
+            if !self.auth_rejection_warned &&
+                matches!(
+                    err,
+                    HiddenServiceControllerError::TorClientError(TorClientError::TorCommandFailed(_))
+                )
+            {
+                self.auth_rejection_warned = true;
+                warn!(
+                    target: LOG_TARGET,
+                    "Tor control port rejected the pinned authentication ({}); if Tor was reconfigured, restart the node",
+                    self.control_server_auth
+                );
+            }
+            return Err(err);
+        }
         self.set_events().await?;
         drop(self.create_hidden_service_from_identity().await?);
         Ok(())
@@ -359,41 +382,47 @@ impl HiddenServiceController {
             info.tor_version,
             info.auth_methods.methods.join(", ")
         );
-        if info.auth_methods.methods.iter().any(|s| s == "COOKIE") {
-            let cookie_path = info.auth_methods.cookie_file.ok_or_else(|| {
-                TorClientError::ServerInvalidResponse(
-                    "PROTOCOLINFO: COOKIE auth however no cookie file was specified".to_string(),
-                )
-            })?;
-
-            let data = read_cookie_file_hex(Path::new(&cookie_path))
-                .map_err(HiddenServiceControllerError::FailedToLoadCookieFile)?;
-            Ok(Authentication::Cookie(data))
-        } else if info.auth_methods.methods.iter().any(|s| s == "NULL") {
-            Ok(Authentication::None)
-        } else if info.auth_methods.methods.iter().any(|s| s == "HASHEDPASSWORD") {
-            Err(HiddenServiceControllerError::HashedPasswordAuthAutoNotSupported)
-        } else {
-            Err(HiddenServiceControllerError::UnrecognizedAuthenticationMethod(
-                info.auth_methods
-                    .methods
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "<none>".to_string()),
-            ))
+        let methods = &info.auth_methods.methods;
+        if methods.iter().any(|s| s == "NULL") {
+            return Ok(Authentication::None);
         }
+        if !methods.iter().any(|s| s == "SAFECOOKIE") {
+            return if methods.iter().any(|s| s == "HASHEDPASSWORD") {
+                Err(HiddenServiceControllerError::HashedPasswordAuthAutoNotSupported)
+            } else {
+                Err(HiddenServiceControllerError::UnrecognizedAuthenticationMethod(
+                    methods.first().cloned().unwrap_or_else(|| "<none>".to_string()),
+                ))
+            };
+        }
+        let cookie_path = PathBuf::from(info.auth_methods.cookie_file.ok_or_else(|| {
+            TorClientError::ServerInvalidResponse(
+                "PROTOCOLINFO: SAFECOOKIE auth however no cookie file was specified".to_string(),
+            )
+        })?);
+        // Anyone who can listen on the control port can name any file here; limiting the name keeps a squatter from
+        // using the node to read arbitrary files.
+        if cookie_path.file_name().is_none_or(|name| name != TOR_COOKIE_FILE_NAME) {
+            return Err(HiddenServiceControllerError::UntrustedCookieFile(cookie_path));
+        }
+        Ok(Authentication::CookieFile(cookie_path))
     }
 
+    /// Authenticates with the configured method. `Auto` is detected on the first successful authentication only and
+    /// then pinned, so a reconnect never re-runs PROTOCOLINFO detection against whatever now owns the control port.
     async fn authenticate(&mut self) -> Result<(), HiddenServiceControllerError> {
         let auth = match &self.control_server_auth {
             Authentication::Auto => self.detect_authentication().await?,
-            Authentication::CookieFile(path) => {
-                let data = read_cookie_file_hex(path).map_err(HiddenServiceControllerError::FailedToLoadCookieFile)?;
-                Authentication::Cookie(data)
-            },
             other => other.clone(),
         };
-        self.client_mut()?.authenticate(&auth).await?;
+        let wire_auth = match &auth {
+            Authentication::CookieFile(path) => Authentication::CookieBytes(
+                read_cookie_file(path).map_err(HiddenServiceControllerError::FailedToLoadCookieFile)?,
+            ),
+            other => other.clone(),
+        };
+        self.client_mut()?.authenticate(&wire_auth).await?;
+        self.control_server_auth = auth;
         self.is_authenticated = true;
         Ok(())
     }
@@ -535,14 +564,19 @@ impl HiddenServiceController {
     }
 }
 
+fn next_retry_interval(current: Duration) -> Duration {
+    current.saturating_mul(2).min(MAX_RECONNECT_RETRY_INTERVAL)
+}
+
 #[cfg(test)]
 mod test {
     #![allow(clippy::indexing_slicing)]
-    use std::{fs, path::PathBuf};
+    use std::fs;
 
     use futures::SinkExt;
+    use hmac::Mac;
     use tari_shutdown::Shutdown;
-    use tari_utilities::hex::Hex;
+    use tari_utilities::hex::{from_hex, to_hex};
     use tokio::{
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex},
         net::{TcpListener, TcpStream},
@@ -551,7 +585,11 @@ mod test {
     use tokio_util::codec::{Framed, LinesCodec};
 
     use super::*;
-    use crate::tor::{HiddenServiceBuilder, PrivateKey};
+    use crate::tor::{
+        HiddenServiceBuilder,
+        PrivateKey,
+        control_client::{SAFECOOKIE_CLIENT_KEY, SAFECOOKIE_SERVER_KEY, safecookie_hmac},
+    };
 
     fn build_test_controller(
         client_io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -668,27 +706,23 @@ mod test {
     #[derive(Clone)]
     struct MockControlServer {
         addr: Multiaddr,
-        expected_cookie_hex: Arc<Mutex<String>>,
+        expected_cookie: Arc<Mutex<[u8; 32]>>,
+        cookie_file_path: Arc<Mutex<PathBuf>>,
         recorded_commands: Arc<Mutex<Vec<String>>>,
-        failed_auth_tx: mpsc::UnboundedSender<String>,
         active_sessions: Arc<Mutex<Vec<oneshot::Sender<()>>>>,
     }
 
     impl MockControlServer {
-        async fn spawn(
-            initial_cookie_hex: String,
-            cookie_file_path: PathBuf,
-        ) -> (Self, mpsc::UnboundedReceiver<String>, mpsc::UnboundedReceiver<String>) {
+        async fn spawn(initial_cookie: [u8; 32], cookie_file_path: PathBuf) -> (Self, mpsc::UnboundedReceiver<String>) {
             let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
             let addr = socketaddr_to_multiaddr(&listener.local_addr().unwrap());
             let (add_onion_tx, add_onion_rx) = mpsc::unbounded_channel();
-            let (failed_auth_tx, failed_auth_rx) = mpsc::unbounded_channel();
 
             let server = Self {
                 addr,
-                expected_cookie_hex: Arc::new(Mutex::new(initial_cookie_hex)),
+                expected_cookie: Arc::new(Mutex::new(initial_cookie)),
+                cookie_file_path: Arc::new(Mutex::new(cookie_file_path)),
                 recorded_commands: Arc::new(Mutex::new(Vec::new())),
-                failed_auth_tx,
                 active_sessions: Arc::new(Mutex::new(Vec::new())),
             };
 
@@ -699,25 +733,21 @@ mod test {
                     server_clone.active_sessions.lock().await.push(kill_tx);
                     let session_server = server_clone.clone();
                     let session_add_onion_tx = add_onion_tx.clone();
-                    let session_cookie_path = cookie_file_path.clone();
                     tokio::spawn(async move {
-                        handle_mock_session(
-                            socket,
-                            session_server,
-                            session_cookie_path,
-                            session_add_onion_tx,
-                            kill_rx,
-                        )
-                        .await;
+                        handle_mock_session(socket, session_server, session_add_onion_tx, kill_rx).await;
                     });
                 }
             });
 
-            (server, add_onion_rx, failed_auth_rx)
+            (server, add_onion_rx)
         }
 
-        async fn set_expected_cookie(&self, cookie_bytes: &[u8]) {
-            *self.expected_cookie_hex.lock().await = cookie_bytes.to_vec().to_hex();
+        async fn set_expected_cookie(&self, cookie: [u8; 32]) {
+            *self.expected_cookie.lock().await = cookie;
+        }
+
+        async fn set_cookie_file_path(&self, path: PathBuf) {
+            *self.cookie_file_path.lock().await = path;
         }
 
         async fn disconnect_active_sessions(&self) {
@@ -732,19 +762,41 @@ mod test {
         }
     }
 
+    const SERVER_NONCE: [u8; 32] = [0x5a; 32];
+
+    fn safecookie_hex(key: &[u8], cookie: &[u8; 32], client_nonce: &[u8; 32]) -> String {
+        to_hex(
+            &safecookie_hmac(key, cookie, client_nonce, &SERVER_NONCE)
+                .finalize()
+                .into_bytes(),
+        )
+    }
+
+    async fn protocol_info_reply(server: &MockControlServer) -> [String; 4] {
+        let escaped_cookie_path = server
+            .cookie_file_path
+            .lock()
+            .await
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        [
+            "250-PROTOCOLINFO 1".to_string(),
+            format!("250-AUTH METHODS=COOKIE,SAFECOOKIE COOKIEFILE=\"{escaped_cookie_path}\""),
+            "250-VERSION Tor=\"0.4.8.12\"".to_string(),
+            "250 OK".to_string(),
+        ]
+    }
+
     async fn handle_mock_session(
         socket: TcpStream,
         server: MockControlServer,
-        cookie_file_path: PathBuf,
         add_onion_tx: mpsc::UnboundedSender<String>,
         mut kill_rx: oneshot::Receiver<()>,
     ) {
         let mut framed = Framed::new(socket, LinesCodec::new());
         let mut authenticated = false;
-        let escaped_cookie_path = cookie_file_path
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
+        let mut client_nonce = None;
 
         loop {
             let line = tokio::select! {
@@ -759,13 +811,7 @@ mod test {
             server.recorded_commands.lock().await.push(line.clone());
 
             if line == "PROTOCOLINFO" {
-                let lines = [
-                    "250-PROTOCOLINFO 1".to_string(),
-                    format!("250-AUTH METHODS=COOKIE,SAFECOOKIE COOKIEFILE=\"{escaped_cookie_path}\""),
-                    "250-VERSION Tor=\"0.4.8.12\"".to_string(),
-                    "250 OK".to_string(),
-                ];
-                for resp in lines {
+                for resp in protocol_info_reply(&server).await {
                     if framed.send(resp).await.is_err() {
                         return;
                     }
@@ -773,14 +819,29 @@ mod test {
                 continue;
             }
 
+            if let Some(nonce) = line.strip_prefix("AUTHCHALLENGE SAFECOOKIE ") {
+                let nonce: [u8; 32] = from_hex(nonce).unwrap().try_into().unwrap();
+                let cookie = *server.expected_cookie.lock().await;
+                client_nonce = Some(nonce);
+                let resp = format!(
+                    "250 AUTHCHALLENGE SERVERHASH={} SERVERNONCE={}",
+                    safecookie_hex(SAFECOOKIE_SERVER_KEY, &cookie, &nonce),
+                    to_hex(&SERVER_NONCE)
+                );
+                if framed.send(resp).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+
             if let Some(rest) = line.strip_prefix("AUTHENTICATE") {
                 let supplied = rest.trim();
-                let expected = server.expected_cookie_hex.lock().await.clone();
-                if !supplied.is_empty() && supplied.eq_ignore_ascii_case(&expected) {
+                let cookie = *server.expected_cookie.lock().await;
+                let expected = client_nonce.map(|nonce| safecookie_hex(SAFECOOKIE_CLIENT_KEY, &cookie, &nonce));
+                if expected.as_deref() == Some(supplied) {
                     authenticated = true;
                     let _ignored = framed.send("250 OK".to_string()).await;
                 } else {
-                    let _ignored = server.failed_auth_tx.send(supplied.to_string());
                     let _ignored = framed
                         .send(
                             "515 Authentication failed: Authentication cookie did not match expected value."
@@ -850,6 +911,17 @@ mod test {
         ctl
     }
 
+    fn reconnect_add_onion() -> String {
+        format!("ADD_ONION ED25519-V3:{TEST_ED25519_KEY} Port=18141,127.0.0.1:18142")
+    }
+
+    async fn recv_add_onion(add_onion_rx: &mut mpsc::UnboundedReceiver<String>) -> String {
+        time::timeout(Duration::from_secs(5), add_onion_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn cookie_file_reconnect_rereads_rotated_cookie_and_recreates_onion() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -859,8 +931,7 @@ mod test {
         let cookie_c = [0xccu8; 32];
         fs::write(&cookie_path, cookie_a).unwrap();
 
-        let (server, mut add_onion_rx, _failed_auth_rx) =
-            MockControlServer::spawn(cookie_a.to_hex(), cookie_path.clone()).await;
+        let (server, mut add_onion_rx) = MockControlServer::spawn(cookie_a, cookie_path.clone()).await;
 
         let shutdown = Shutdown::new();
         let ctl = build_reconnect_test_controller(
@@ -871,52 +942,26 @@ mod test {
 
         let hs = ctl.create_hidden_service().await.unwrap();
         assert_eq!(hs.service_id(), TEST_SERVICE_ID);
-
-        let initial_add_onion = time::timeout(Duration::from_secs(5), add_onion_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(initial_add_onion, "ADD_ONION NEW:BEST Port=18141,127.0.0.1:18142");
-
-        // Simulate Tor restart #1: rotate cookie file to cookie_b and drop active control port session.
-        fs::write(&cookie_path, cookie_b).unwrap();
-        server.set_expected_cookie(&cookie_b).await;
-        server.disconnect_active_sessions().await;
-
-        let reconnect_1_add_onion = time::timeout(Duration::from_secs(5), add_onion_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
         assert_eq!(
-            reconnect_1_add_onion,
-            format!("ADD_ONION ED25519-V3:{TEST_ED25519_KEY} Port=18141,127.0.0.1:18142")
+            recv_add_onion(&mut add_onion_rx).await,
+            "ADD_ONION NEW:BEST Port=18141,127.0.0.1:18142"
         );
 
-        // Simulate Tor restart #2: rotate cookie file to cookie_c and drop active control port session again.
-        fs::write(&cookie_path, cookie_c).unwrap();
-        server.set_expected_cookie(&cookie_c).await;
-        server.disconnect_active_sessions().await;
+        // Simulate two Tor restarts, each rotating the cookie file and dropping the control port session.
+        for cookie in [cookie_b, cookie_c] {
+            fs::write(&cookie_path, cookie).unwrap();
+            server.set_expected_cookie(cookie).await;
+            server.disconnect_active_sessions().await;
+            assert_eq!(recv_add_onion(&mut add_onion_rx).await, reconnect_add_onion());
+        }
 
-        let reconnect_2_add_onion = time::timeout(Duration::from_secs(5), add_onion_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            reconnect_2_add_onion,
-            format!("ADD_ONION ED25519-V3:{TEST_ED25519_KEY} Port=18141,127.0.0.1:18142")
-        );
-
-        let auth_cmds: Vec<_> = server
-            .recorded_commands()
-            .await
-            .into_iter()
-            .filter(|cmd| cmd.starts_with("AUTHENTICATE"))
-            .collect();
-        assert_eq!(auth_cmds, vec![
-            format!("AUTHENTICATE {}", cookie_a.to_hex()),
-            format!("AUTHENTICATE {}", cookie_b.to_hex()),
-            format!("AUTHENTICATE {}", cookie_c.to_hex()),
-        ]);
+        let commands = server.recorded_commands().await;
+        let count = |prefix: &str| commands.iter().filter(|cmd| cmd.starts_with(prefix)).count();
+        assert_eq!(count("AUTHCHALLENGE SAFECOOKIE "), 3);
+        assert_eq!(count("AUTHENTICATE "), 3);
+        for cookie in [cookie_a, cookie_b, cookie_c] {
+            assert!(commands.iter().all(|cmd| !cmd.contains(&to_hex(&cookie))));
+        }
 
         shutdown.trigger();
     }
@@ -929,8 +974,7 @@ mod test {
         let cookie_b = [0x22u8; 32];
         fs::write(&cookie_path, cookie_a).unwrap();
 
-        let (server, mut add_onion_rx, mut failed_auth_rx) =
-            MockControlServer::spawn(cookie_a.to_hex(), cookie_path.clone()).await;
+        let (server, mut add_onion_rx) = MockControlServer::spawn(cookie_a, cookie_path.clone()).await;
 
         let shutdown = Shutdown::new();
         let ctl = build_reconnect_test_controller(
@@ -941,38 +985,25 @@ mod test {
 
         let hs = ctl.create_hidden_service().await.unwrap();
         assert_eq!(hs.service_id(), TEST_SERVICE_ID);
-        let _initial = time::timeout(Duration::from_secs(5), add_onion_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let _initial = recv_add_onion(&mut add_onion_rx).await;
 
         // Simulate Universe deleting tor-data (cookie file missing, then empty, then stale, then valid cookie_b).
         fs::remove_file(&cookie_path).unwrap();
-        server.set_expected_cookie(&cookie_b).await;
+        server.set_expected_cookie(cookie_b).await;
         server.disconnect_active_sessions().await;
 
         time::sleep(Duration::from_millis(50)).await;
         // Write truncated 0-byte cookie file mid-restart.
         fs::write(&cookie_path, []).unwrap();
         time::sleep(Duration::from_millis(50)).await;
-        // Write stale cookie_a first so the server rejects AUTHENTICATE with 515.
+        // A stale cookie fails the SERVERHASH check, so the hidden service must not come back yet.
         fs::write(&cookie_path, cookie_a).unwrap();
-        let rejected_hex = time::timeout(Duration::from_secs(5), failed_auth_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(rejected_hex, cookie_a.to_hex());
+        time::sleep(Duration::from_millis(100)).await;
+        assert!(add_onion_rx.try_recv().is_err());
 
         // Now write rotated cookie_b; controller must retry and restore the exact onion identity.
         fs::write(&cookie_path, cookie_b).unwrap();
-        let reestablished_onion = time::timeout(Duration::from_secs(5), add_onion_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            reestablished_onion,
-            format!("ADD_ONION ED25519-V3:{TEST_ED25519_KEY} Port=18141,127.0.0.1:18142")
-        );
+        assert_eq!(recv_add_onion(&mut add_onion_rx).await, reconnect_add_onion());
 
         shutdown.trigger();
     }
@@ -985,32 +1016,85 @@ mod test {
         let cookie_b = [0x44u8; 32];
         fs::write(&cookie_path, cookie_a).unwrap();
 
-        let (server, mut add_onion_rx, _failed_auth_rx) =
-            MockControlServer::spawn(cookie_a.to_hex(), cookie_path.clone()).await;
+        let (server, mut add_onion_rx) = MockControlServer::spawn(cookie_a, cookie_path.clone()).await;
 
         let shutdown = Shutdown::new();
         let ctl = build_reconnect_test_controller(server.addr.clone(), Authentication::Auto, shutdown.to_signal());
 
         let hs = ctl.create_hidden_service().await.unwrap();
         assert_eq!(hs.service_id(), TEST_SERVICE_ID);
-        let _initial = time::timeout(Duration::from_secs(5), add_onion_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let _initial = recv_add_onion(&mut add_onion_rx).await;
 
         fs::write(&cookie_path, cookie_b).unwrap();
-        server.set_expected_cookie(&cookie_b).await;
+        server.set_expected_cookie(cookie_b).await;
         server.disconnect_active_sessions().await;
 
-        let reestablished = time::timeout(Duration::from_secs(5), add_onion_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            reestablished,
-            format!("ADD_ONION ED25519-V3:{TEST_ED25519_KEY} Port=18141,127.0.0.1:18142")
-        );
+        assert_eq!(recv_add_onion(&mut add_onion_rx).await, reconnect_add_onion());
 
         shutdown.trigger();
+    }
+
+    #[tokio::test]
+    async fn auto_pins_detected_auth_and_never_redetects() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cookie_path = temp_dir.path().join("control_auth_cookie");
+        let cookie = [0x55u8; 32];
+        fs::write(&cookie_path, cookie).unwrap();
+        // Not created: opening it would fail the reconnect, and a valid cookie there would not match the server.
+        let squatter_dir = temp_dir.path().join("squatter");
+        let squatter_path = squatter_dir.join("control_auth_cookie");
+
+        let (server, mut add_onion_rx) = MockControlServer::spawn(cookie, cookie_path.clone()).await;
+
+        let shutdown = Shutdown::new();
+        let ctl = build_reconnect_test_controller(server.addr.clone(), Authentication::Auto, shutdown.to_signal());
+
+        let hs = ctl.create_hidden_service().await.unwrap();
+        assert_eq!(hs.service_id(), TEST_SERVICE_ID);
+        let _initial = recv_add_onion(&mut add_onion_rx).await;
+
+        server.set_cookie_file_path(squatter_path.clone()).await;
+        server.disconnect_active_sessions().await;
+
+        assert_eq!(recv_add_onion(&mut add_onion_rx).await, reconnect_add_onion());
+        let commands = server.recorded_commands().await;
+        assert_eq!(commands.iter().filter(|cmd| *cmd == "PROTOCOLINFO").count(), 1);
+        assert!(!squatter_path.exists());
+
+        shutdown.trigger();
+    }
+
+    #[tokio::test]
+    async fn auto_refuses_cookie_file_not_named_control_auth_cookie() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cookie_path = temp_dir.path().join("id_ed25519");
+        let cookie = [0x66u8; 32];
+        fs::write(&cookie_path, cookie).unwrap();
+
+        let (server, _add_onion_rx) = MockControlServer::spawn(cookie, cookie_path.clone()).await;
+
+        let shutdown = Shutdown::new();
+        let ctl = build_reconnect_test_controller(server.addr.clone(), Authentication::Auto, shutdown.to_signal());
+
+        let err = ctl.create_hidden_service().await.err().unwrap();
+        assert!(
+            matches!(&err, HiddenServiceControllerError::UntrustedCookieFile(path) if *path == cookie_path),
+            "unexpected error: {err:?}"
+        );
+        let commands = server.recorded_commands().await;
+        assert!(commands.iter().all(|cmd| !cmd.starts_with("AUTH")));
+    }
+
+    #[test]
+    fn reconnect_retry_interval_doubles_up_to_the_cap() {
+        assert_eq!(next_retry_interval(Duration::from_secs(5)), Duration::from_secs(10));
+        assert_eq!(
+            next_retry_interval(Duration::from_secs(240)),
+            MAX_RECONNECT_RETRY_INTERVAL
+        );
+        assert_eq!(
+            next_retry_interval(MAX_RECONNECT_RETRY_INTERVAL),
+            MAX_RECONNECT_RETRY_INTERVAL
+        );
     }
 }

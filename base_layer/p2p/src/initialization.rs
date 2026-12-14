@@ -88,7 +88,7 @@ use crate::{
     config::{P2pConfig, PeerSeedsConfig},
     dns::DnsClientError,
     peer_seeds::{DnsSeedResolver, SeedPeer},
-    transport::{TorTransportConfig, TransportType},
+    transport::{TorTransportConfig, TransportType, is_loopback_control_address},
 };
 
 const LOG_TARGET: &str = "p2p::initialization";
@@ -122,6 +122,10 @@ pub enum CommsInitializationError {
     IoError(#[from] std::io::Error),
     #[error("StorageError `{0}`")]
     StorageError(#[from] StorageError),
+    #[error(
+        "tor.control_address `{0}` is not loopback; set `tor.allow_non_loopback_control_address = true` to allow it"
+    )]
+    NonLoopbackTorControlAddress(Multiaddr),
 }
 
 impl CommsInitializationError {
@@ -139,7 +143,8 @@ impl CommsInitializationError {
                 ExitError::new(ExitCode::TorAuthUnreadableCookie, self)
             },
             CommsInitializationError::InvalidListenerConfig(_) |
-            CommsInitializationError::InvalidPerIpExemptCidrs(_) => ExitError::new(ExitCode::ConfigError, self),
+            CommsInitializationError::InvalidPerIpExemptCidrs(_) |
+            CommsInitializationError::NonLoopbackTorControlAddress(_) => ExitError::new(ExitCode::ConfigError, self),
 
             _ => ExitError::new(ExitCode::NetworkError, self),
         }
@@ -285,6 +290,11 @@ fn initialize_hidden_service(
     mut config: TorTransportConfig,
     shutdown_signal: ShutdownSignal,
 ) -> Result<tor::HiddenServiceController, CommsInitializationError> {
+    if !config.allow_non_loopback_control_address && !is_loopback_control_address(&config.control_address) {
+        return Err(CommsInitializationError::NonLoopbackTorControlAddress(
+            config.control_address,
+        ));
+    }
     let mut builder = tor::HiddenServiceBuilder::new()
         .with_shutdown_signal(shutdown_signal)
         .with_port_mapping(config.to_port_mapping()?)
@@ -790,6 +800,26 @@ mod test {
             let err = validate_listener_limits(&config).unwrap_err();
             assert!(matches!(err, CommsInitializationError::InvalidListenerConfig(_)));
         }
+    }
+
+    #[test]
+    fn non_loopback_control_address_is_refused_by_default() {
+        let shutdown = tari_shutdown::Shutdown::new();
+        let config = TorTransportConfig {
+            control_address: "/ip4/10.0.0.5/tcp/9051".parse().unwrap(),
+            ..Default::default()
+        };
+        let err = initialize_hidden_service(config.clone(), shutdown.to_signal())
+            .err()
+            .unwrap();
+        assert!(matches!(err, CommsInitializationError::NonLoopbackTorControlAddress(_)));
+        assert!(matches!(err.to_exit_error().exit_code, ExitCode::ConfigError));
+
+        let config = TorTransportConfig {
+            allow_non_loopback_control_address: true,
+            ..config
+        };
+        initialize_hidden_service(config, shutdown.to_signal()).unwrap();
     }
 
     #[test]

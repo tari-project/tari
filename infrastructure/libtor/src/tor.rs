@@ -117,7 +117,7 @@ impl Tor {
         }
 
         if let Some(ref passphrase) = self.passphrase.0 {
-            transport.tor.control_auth = TorControlAuthentication::Password(passphrase.as_str().to_owned());
+            transport.tor.control_auth = TorControlAuthentication::Password(passphrase.as_str().into());
         }
         transport.tor.control_address = format!("/ip4/127.0.0.1/tcp/{}", self.control_port)
             .parse()

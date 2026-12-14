@@ -52,6 +52,10 @@ pub enum TorClientError {
     KeyValueNoValue,
     #[error("The command sender disconnected")]
     CommandSenderDisconnected,
+    #[error("SAFECOOKIE: the Tor control server's SERVERHASH does not match, so it does not know the auth cookie")]
+    SafeCookieServerHashMismatch,
+    #[error("Tor control password must not contain CR or LF")]
+    PasswordContainsLineBreak,
 }
 
 impl From<LinesCodecError> for TorClientError {
