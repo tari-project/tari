@@ -589,6 +589,72 @@ async fn a_refused_request_is_answered_busy_before_the_service_is_called() {
     assert_eq!(calls[0], (node_identity.node_id().clone(), 1, wire_len, 0));
 }
 
+/// A Busy status is passed on only as the first reply to a request; after a streamed item it is a protocol error
+#[tokio::test]
+async fn busy_after_response_data_is_a_protocol_error() {
+    use futures::SinkExt;
+    use prost::Message;
+
+    use crate::{proto, protocol::rpc::handshake::Handshake};
+
+    let (_, inbound, outbound) = build_multiplexed_connections().await;
+    let server = task::spawn(async move {
+        let mut incoming = inbound.into_incoming();
+        let mut framed = framing::canonical(incoming.next().await.unwrap(), 1024);
+        Handshake::new(&mut framed).perform_server_handshake().await.unwrap();
+        let busy = |request_id| proto::rpc::RpcResponse {
+            request_id,
+            status: RpcStatusCode::Busy.as_u32(),
+            flags: rpc::message::RpcMessageFlags::FIN.bits().into(),
+            payload: b"later".to_vec(),
+        };
+        // First request: Busy straight away
+        let request = proto::rpc::RpcRequest::decode(framed.next().await.unwrap().unwrap()).unwrap();
+        framed
+            .send(busy(request.request_id).encode_to_vec().into())
+            .await
+            .unwrap();
+        // Second request: an item, then Busy
+        let request = proto::rpc::RpcRequest::decode(framed.next().await.unwrap().unwrap()).unwrap();
+        let item = proto::rpc::RpcResponse {
+            request_id: request.request_id,
+            payload: "Sawubona".to_string().encode_to_vec(),
+            ..Default::default()
+        };
+        framed.send(item.encode_to_vec().into()).await.unwrap();
+        framed
+            .send(busy(request.request_id).encode_to_vec().into())
+            .await
+            .unwrap();
+        framed
+    });
+
+    let socket = outbound.get_yamux_control().open_stream().await.unwrap();
+    let mut client = GreetingClient::builder()
+        .connect(framing::canonical(socket, 1024))
+        .await
+        .unwrap();
+
+    let err = client
+        .get_greetings(1)
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .unwrap_err();
+    unpack_enum!(RpcError::RequestFailed(status) = err);
+    assert_eq!(status.as_status_code(), RpcStatusCode::Busy);
+
+    let items = client.get_greetings(2).await.unwrap().collect::<Vec<_>>().await;
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].as_ref().unwrap(), "Sawubona");
+    let err = items.into_iter().nth(1).unwrap().unwrap_err();
+    unpack_enum!(RpcError::RequestFailed(status) = err);
+    assert_eq!(status.as_status_code(), RpcStatusCode::ProtocolError);
+    let _framed = server.await.unwrap();
+}
+
 #[tokio::test]
 async fn stream_still_works_after_cancel() {
     let service_impl = GreetingService::default();
