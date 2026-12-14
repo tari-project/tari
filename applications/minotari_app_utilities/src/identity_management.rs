@@ -447,7 +447,15 @@ pub fn load_from_json<P: AsRef<Path>, T: DeserializeOwned>(path: P) -> Result<Op
 /// The deserialized `TorIdentity` struct. Returns an Ok(None) if the path does not exist, the exit code indicating the
 /// reason on failure.
 pub fn load_tor_identity<P: AsRef<Path>>(path: P) -> Result<Option<TorIdentity>, ExitError> {
-    match load_from_json(&path) {
+    // Without a saved identity Tor creates a new onion service; if its directory would refuse the save, the onion
+    // address would silently change on every start.
+    let identity = load_from_json(&path).and_then(|identity| {
+        if identity.is_none() && identity_dir(path.as_ref()).exists() {
+            check_identity_dir(path.as_ref())?;
+        }
+        Ok(identity)
+    });
+    match identity {
         Ok(identity) => Ok(identity),
         Err(IdentityError::InvalidPermissions) => Err(invalid_permissions_error(path.as_ref())),
         Err(e) => Err(ExitError::new(
@@ -672,16 +680,19 @@ fn open_identity_file(path: &Path) -> Result<(fs::File, fs::Metadata), IdentityE
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
-        .map_err(|err| match err.raw_os_error() {
-            Some(libc::ELOOP) => IdentityError::Symlink,
-            _ if err.kind() == io::ErrorKind::NotFound => IdentityError::NotFound,
-            // A file this user cannot read must be refused, not reported as an I/O error that gets it replaced.
-            _ if err.kind() == io::ErrorKind::PermissionDenied => match fs::symlink_metadata(path) {
-                Ok(m) if m.uid() != euid => IdentityError::WrongOwner { owner: m.uid(), euid },
-                Ok(m) if m.is_file() => IdentityError::InvalidPermissions,
+        .map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                return IdentityError::NotFound;
+            }
+            // Platforms report O_NOFOLLOW on a symlink differently (ELOOP, EMLINK, EFTYPE), so classify from the path.
+            // A file this user cannot read must be refused too, not reported as an I/O error that gets it replaced.
+            let denied = err.kind() == io::ErrorKind::PermissionDenied;
+            match fs::symlink_metadata(path) {
+                Ok(m) if m.file_type().is_symlink() => IdentityError::Symlink,
+                Ok(m) if denied && m.uid() != euid => IdentityError::WrongOwner { owner: m.uid(), euid },
+                Ok(m) if denied && m.is_file() => IdentityError::InvalidPermissions,
                 _ => err.into(),
-            },
-            _ => err.into(),
+            }
         })?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
@@ -1672,6 +1683,28 @@ mod test {
         .unwrap();
 
         assert_eq!(mode(&config_dir), 0o700);
+    }
+
+    #[test]
+    fn missing_tor_identity_in_a_directory_accessible_by_others_is_refused() {
+        let tmp = owner_only_tempdir();
+        let path = tmp.path().join("tor_id.json");
+        assert!(load_tor_identity(&path).unwrap().is_none());
+        // A missing directory is created private by the save.
+        assert!(
+            load_tor_identity(tmp.path().join("missing").join("tor_id.json"))
+                .unwrap()
+                .is_none()
+        );
+
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let err = load_tor_identity(&path).unwrap_err();
+        assert!(matches!(err.exit_code, ExitCode::ConfigError));
+        let details = err.details.unwrap();
+        assert!(
+            details.contains(&format!("chmod 700 {}", tmp.path().display())),
+            "got {details}"
+        );
     }
 
     #[test]
