@@ -717,7 +717,9 @@ fn open_identity_file(path: &Path) -> Result<(fs::File, fs::Metadata), IdentityE
             euid,
         });
     }
-    if metadata.nlink() != 1 {
+    // 0 links means a concurrent save renamed a new file over the path after the open: the inode is complete and is
+    // never written through, so only another live name is refused.
+    if metadata.nlink() > 1 {
         return Err(IdentityError::HardLinked(path.to_path_buf()));
     }
     Ok((file, metadata))

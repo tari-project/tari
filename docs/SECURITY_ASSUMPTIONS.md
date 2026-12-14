@@ -360,7 +360,7 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
 
 - **Assumption:** The node and Tor identity files hold secret keys. On Unix the node only accepts an identity file
   that is a regular file (not a symlink), owned by the process's effective user (root included, with no exemption),
-  with one hard link and no group or other permissions, in a directory owned by that user with no group or other
+  with no other hard link and no group or other permissions, in a directory owned by that user with no group or other
   permissions. Every account that runs as that user, and every account that can rename or replace the directories
   above the identity directory, is trusted. On Windows none of this is checked: the node logs a warning and relies on
   the operator's file ACLs.
