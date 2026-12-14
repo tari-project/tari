@@ -20,7 +20,7 @@
 // WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 // USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use tari_common::configuration::Network;
 use tari_node_components::blocks::ChainBlock;
@@ -39,7 +39,10 @@ use tari_transaction_components::{
 
 use crate::{
     blocks::pre_mine::{get_pre_mine_items, pre_mine_spendable_at_height},
-    consensus::chain_strength_comparer::{ChainStrengthComparer, strongest_chain},
+    consensus::{
+        chain_strength_comparer::{ChainStrengthComparer, strongest_chain},
+        checkpoints::{Checkpoint, network_checkpoints},
+    },
     proof_of_work::TargetDifficultyWindow,
 };
 
@@ -118,6 +121,21 @@ impl BaseNodeConsensusManager {
     /// values must be recomputed and re-validated under the post-fork rules.
     pub fn bipartite_cuckaroo_activation_height(&self) -> u64 {
         ConsensusConstants::bipartite_cuckaroo_activation_height(self.consensus_constants_vec())
+    }
+
+    /// The block hashes the chain must have at fixed heights below the derived Monero coinbase activation height,
+    /// sorted by height. See `consensus::checkpoints`.
+    pub fn checkpoints(&self) -> &[Checkpoint] {
+        &self.inner.checkpoints
+    }
+
+    /// The checkpoint at exactly this height, if there is one
+    pub fn checkpoint_at(&self, height: u64) -> Option<&Checkpoint> {
+        let checkpoints = self.checkpoints();
+        checkpoints
+            .binary_search_by_key(&height, |c| c.height)
+            .ok()
+            .and_then(|i| checkpoints.get(i))
     }
 
     pub fn consensus_manager(&self) -> ConsensusManager {
@@ -396,6 +414,7 @@ struct BaseNodeConsensusManagerInner {
     pub gen_block: Option<ChainBlock>,
     /// The comparer used to determine which chain is stronger for reorgs.
     pub chain_strength_comparer: Box<dyn ChainStrengthComparer + Send + Sync>,
+    pub checkpoints: Cow<'static, [Checkpoint]>,
 }
 
 /// Constructor for the consensus manager struct
@@ -404,6 +423,8 @@ pub struct BaseNodeConsensusManagerBuilder {
     /// This is can only used be used if the network is localnet
     gen_block: Option<ChainBlock>,
     chain_strength_comparer: Option<Box<dyn ChainStrengthComparer + Send + Sync>>,
+    /// This can only be used if the network is LocalNet
+    checkpoints: Option<Vec<Checkpoint>>,
 }
 
 impl BaseNodeConsensusManagerBuilder {
@@ -413,6 +434,7 @@ impl BaseNodeConsensusManagerBuilder {
             consensus_manager_builder: ConsensusManagerBuilder::new(network),
             gen_block: None,
             chain_strength_comparer: None,
+            checkpoints: None,
         }
     }
 
@@ -430,6 +452,13 @@ impl BaseNodeConsensusManagerBuilder {
         self
     }
 
+    /// Replaces the network's checkpoints. Only allowed on LocalNet, which has none of its own.
+    pub fn with_checkpoints(mut self, mut checkpoints: Vec<Checkpoint>) -> Self {
+        checkpoints.sort_by_key(|c| c.height);
+        self.checkpoints = Some(checkpoints);
+        self
+    }
+
     pub fn on_ties(mut self, chain_strength_comparer: Box<dyn ChainStrengthComparer + Send + Sync>) -> Self {
         self.chain_strength_comparer = Some(chain_strength_comparer);
         self
@@ -443,11 +472,19 @@ impl BaseNodeConsensusManagerBuilder {
             return Err(BaseConsensusBuilderError::CannotSetGenesisBlock);
         }
 
+        if self.consensus_manager_builder.network.as_network() != Network::LocalNet && self.checkpoints.is_some() {
+            return Err(BaseConsensusBuilderError::CannotSetCheckpoints);
+        }
+        let network = self.consensus_manager_builder.network.as_network();
+
         let consensus_manager = self.consensus_manager_builder.build();
 
         let inner = BaseNodeConsensusManagerInner {
             consensus_manager,
             gen_block: self.gen_block,
+            checkpoints: self
+                .checkpoints
+                .map_or_else(|| Cow::Borrowed(network_checkpoints(network)), Cow::Owned),
             chain_strength_comparer: self.chain_strength_comparer.unwrap_or_else(|| {
                 strongest_chain()
                     .by_accumulated_difficulty()
@@ -472,6 +509,8 @@ impl BaseNodeConsensusManagerBuilder {
 pub enum BaseConsensusBuilderError {
     #[error("Cannot set a genesis block with a network other than LocalNet")]
     CannotSetGenesisBlock,
+    #[error("Cannot set checkpoints with a network other than LocalNet")]
+    CannotSetCheckpoints,
 }
 
 #[cfg(test)]
