@@ -51,6 +51,10 @@ impl BlockSync {
         &mut self,
         shared: &mut BaseNodeStateMachine<B>,
     ) -> StateEvent {
+        if let Some(first_peer) = self.sync_peers.first().cloned() {
+            shared.set_state_info(StateInfo::Connecting(first_peer));
+        }
+
         let mut attempts_without_block = std::mem::take(&mut shared.block_sync_attempts_without_block);
         let mut synchronizer = BlockSynchronizer::new(
             shared.config.blockchain_sync_config.clone(),
@@ -108,6 +112,7 @@ impl BlockSync {
         let result = synchronizer.synchronize().await;
         drop(synchronizer);
         shared.block_sync_attempts_without_block = attempts_without_block;
+        shared.info = shared.status_event_sender.borrow().state_info.clone();
         match result {
             Ok(()) => {
                 info!(target: LOG_TARGET, "Blocks synchronized in {:.0?}", timer.elapsed());
@@ -120,12 +125,7 @@ impl BlockSync {
                 StateEvent::BlocksSynchronized
             },
             Err(err) => {
-                let _ignore = shared.status_event_sender.send(StatusInfo {
-                    bootstrapped,
-                    state_info: StateInfo::SyncFailed(err.to_short_str().to_string()),
-                    randomx_vm_cnt,
-                    randomx_vm_flags,
-                });
+                shared.set_state_info(StateInfo::SyncFailed(err.to_short_str().to_string()));
                 if let Ok(best_header) = shared.db.fetch_last_chain_header().await {
                     if let Ok(best_block) = shared.db.get_chain_metadata().await {
                         warn!(

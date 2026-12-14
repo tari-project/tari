@@ -46,36 +46,50 @@ impl HorizonSyncInfo {
                 current,
                 total,
                 ref sync_peer,
-            } => format!(
-                "Syncing kernels: {}/{} ({:.0}%) from {}{} Latency: {:.2?}",
-                current,
-                total,
-                current as f64 / total as f64 * 100.0,
-                sync_peer.node_id(),
-                sync_peer
-                    .items_per_second()
-                    .map(|kps| format!(" ({kps:.2?} kernels/s)"))
-                    .unwrap_or_default(),
-                sync_peer.latency().unwrap_or_default()
-            ),
+            } => {
+                let bounded = current.min(total);
+                format!(
+                    "Syncing kernels: {}/{} ({:.0}%) from {}{} Latency: {:.2?}",
+                    bounded,
+                    total,
+                    progress_percent(bounded, total),
+                    sync_peer.node_id(),
+                    sync_peer
+                        .items_per_second()
+                        .map(|kps| format!(" ({kps:.2?} kernels/s)"))
+                        .unwrap_or_default(),
+                    sync_peer.latency().unwrap_or_default()
+                )
+            },
             Outputs {
                 current,
                 total,
                 ref sync_peer,
-            } => format!(
-                "Syncing outputs: block {}/{} ({:.0}%) from {}{} Latency: {:.2?}",
-                current,
-                total,
-                current as f64 / total as f64 * 100.0,
-                sync_peer.node_id(),
-                sync_peer
-                    .items_per_second()
-                    .map(|kps| format!(" ({kps:.2?} outputs/s)"))
-                    .unwrap_or_default(),
-                sync_peer.latency().unwrap_or_default()
-            ),
+            } => {
+                let bounded = current.min(total);
+                format!(
+                    "Syncing outputs: block {}/{} ({:.0}%) from {}{} Latency: {:.2?}",
+                    bounded,
+                    total,
+                    progress_percent(bounded, total),
+                    sync_peer.node_id(),
+                    sync_peer
+                        .items_per_second()
+                        .map(|kps| format!(" ({kps:.2?} outputs/s)"))
+                        .unwrap_or_default(),
+                    sync_peer.latency().unwrap_or_default()
+                )
+            },
             Finalizing => "Finalizing horizon sync".to_string(),
         }
+    }
+}
+
+fn progress_percent(current: u64, total: u64) -> f64 {
+    if total == 0 {
+        100.0
+    } else {
+        current.min(total) as f64 / total as f64 * 100.0
     }
 }
 
@@ -95,7 +109,7 @@ impl Display for HorizonSyncInfo {
             } => write!(
                 f,
                 "Horizon syncing kernels: {}/{} from {} (latency: {:.2?})",
-                current,
+                current.min(total),
                 total,
                 sync_peer.node_id(),
                 sync_peer.latency().unwrap_or_default()
@@ -108,7 +122,7 @@ impl Display for HorizonSyncInfo {
                 write!(
                     f,
                     "Horizon syncing outputs: block {}/{} from {} (latency: {:.2?})",
-                    current,
+                    current.min(total),
                     total,
                     sync_peer.node_id(),
                     sync_peer.latency().unwrap_or_default()
@@ -132,4 +146,43 @@ pub enum HorizonSyncStatus {
         sync_peer: SyncPeer,
     },
     Finalizing,
+}
+
+#[cfg(test)]
+mod tests {
+    use primitive_types::U512;
+    use tari_common_types::{chain_metadata::ChainMetadata, types::FixedHash};
+
+    use super::*;
+    use crate::base_node::chain_metadata_service::PeerChainMetadata;
+
+    #[test]
+    fn zero_total_and_overshoot_horizon_progress_strings_are_finite_and_bounded() {
+        let cm = ChainMetadata::new(0, FixedHash::zero(), 0, 0, U512::from(1), 0).unwrap();
+        let peer = SyncPeer::from(PeerChainMetadata::new(NodeId::new(), cm, None));
+
+        for status in [
+            HorizonSyncStatus::Kernels {
+                current: 0,
+                total: 0,
+                sync_peer: peer.clone(),
+            },
+            HorizonSyncStatus::Outputs {
+                current: 1,
+                total: 0,
+                sync_peer: peer.clone(),
+            },
+            HorizonSyncStatus::Outputs {
+                current: 5,
+                total: 4,
+                sync_peer: peer.clone(),
+            },
+        ] {
+            let text = HorizonSyncInfo::new(vec![peer.node_id().clone()], status).to_progress_string();
+            assert!(
+                !text.contains("NaN") && !text.contains("inf") && !text.contains("125%"),
+                "unexpected progress text: {text}"
+            );
+        }
+    }
 }

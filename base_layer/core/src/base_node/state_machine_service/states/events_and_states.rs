@@ -397,12 +397,17 @@ impl BlockSyncInfo {
     }
 
     fn sync_progress(&self, item: &str) -> String {
+        let pct = if self.tip_height == 0 {
+            0.0
+        } else {
+            (self.local_height.min(self.tip_height) as f64 / self.tip_height as f64 * 100.0).floor()
+        };
         format!(
             "({}) {}/{} ({:.0}%){}{}",
             self.sync_peer.node_id().short_str(),
             self.local_height,
             self.tip_height,
-            (self.local_height as f64 / self.tip_height as f64 * 100.0).floor(),
+            pct,
             self.sync_peer
                 .items_per_second()
                 .map(|bps| format!(" {bps:.2?} {item}/s"))
@@ -418,5 +423,31 @@ impl BlockSyncInfo {
 impl Display for BlockSyncInfo {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), std::fmt::Error> {
         writeln!(f, "Syncing {}", self.sync_progress_string_blocks())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use primitive_types::U512;
+    use tari_common_types::{chain_metadata::ChainMetadata, types::FixedHash};
+    use tari_comms::peer_manager::NodeId;
+
+    use super::*;
+    use crate::base_node::chain_metadata_service::PeerChainMetadata;
+
+    #[test]
+    fn zero_tip_height_progress_is_finite() {
+        let cm = ChainMetadata::new(0, FixedHash::zero(), 0, 0, U512::from(1), 0).unwrap();
+        let peer = SyncPeer::from(PeerChainMetadata::new(NodeId::new(), cm, None));
+        let info = BlockSyncInfo::new(0, 0, peer.clone());
+        let progress = info.sync_progress_string_headers();
+        assert!(!progress.contains("NaN") && !progress.contains("inf"), "{progress}");
+
+        let overshoot = BlockSyncInfo::new(0, 1, peer);
+        let overshoot_str = overshoot.sync_progress_string_blocks();
+        assert!(
+            !overshoot_str.contains("NaN") && !overshoot_str.contains("inf"),
+            "{overshoot_str}"
+        );
     }
 }
