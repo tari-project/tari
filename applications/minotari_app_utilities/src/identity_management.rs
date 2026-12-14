@@ -141,7 +141,16 @@ where
             error!(target: LOG_TARGET, "{e}");
             Err(ExitError::new(ExitCode::ConfigError, e))
         },
-        Err(e @ (IdentityError::NotFound | IdentityError::Malformed { .. } | IdentityError::Io(_))) if !persist => {
+        // Not evidence of a bad file (e.g. EIO or EMFILE), so the identity must never be backed up and replaced.
+        Err(e @ IdentityError::Io(_)) => {
+            let msg = format!(
+                "Node identity file '{}' could not be read ({e}); it will not be replaced.",
+                identity_file.as_ref().display()
+            );
+            error!(target: LOG_TARGET, "{msg}");
+            Err(ExitError::new(ExitCode::ConfigError, msg))
+        },
+        Err(e @ (IdentityError::NotFound | IdentityError::Malformed { .. })) if !persist => {
             let msg = format!(
                 "Node identity file '{}' could not be loaded ({e}) and will not be created or replaced by this \
                  process.",
@@ -150,7 +159,7 @@ where
             error!(target: LOG_TARGET, "{msg}");
             Err(ExitError::new(ExitCode::ConfigError, msg))
         },
-        Err(e @ (IdentityError::Malformed { .. } | IdentityError::Io(_)))
+        Err(e @ IdentityError::Malformed { .. })
             if identity_file
                 .as_ref()
                 .metadata()
@@ -171,18 +180,16 @@ where
             error!(target: LOG_TARGET, "{msg}");
             Err(ExitError::new(ExitCode::ConfigError, msg))
         },
-        Err(e @ (IdentityError::NotFound | IdentityError::Malformed { .. } | IdentityError::Io(_))) => {
-            recover_or_create_node_identity(
-                identity_file.as_ref(),
-                public_addresses,
-                create_id,
-                peer_features,
-                transport_type,
-                &e,
-                prompt_missing,
-                prompt_corrupt,
-            )
-        },
+        Err(e @ (IdentityError::NotFound | IdentityError::Malformed { .. })) => recover_or_create_node_identity(
+            identity_file.as_ref(),
+            public_addresses,
+            create_id,
+            peer_features,
+            transport_type,
+            &e,
+            prompt_missing,
+            prompt_corrupt,
+        ),
     }
 }
 
@@ -663,7 +670,11 @@ fn read_identity_file(path: &Path) -> Result<Zeroizing<String>, IdentityError> {
     check_owner_only_mode(&metadata)?;
     check_identity_dir(path)?;
     let mut contents = Zeroizing::new(String::new());
-    file.read_to_string(&mut contents)?;
+    file.read_to_string(&mut contents).map_err(|err| match err.kind() {
+        // Content that is not UTF-8 is a corrupt file, not a failure to read it.
+        io::ErrorKind::InvalidData => IdentityError::Malformed { line: 0, column: 0 },
+        _ => err.into(),
+    })?;
     Ok(contents)
 }
 
@@ -1663,6 +1674,71 @@ mod test {
         assert!(matches!(err.exit_code, ExitCode::ConfigError));
         assert!(err.details.unwrap().contains("chmod 600"));
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let entries: Vec<PathBuf> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        assert_eq!(entries, vec![path], "no backup may be created");
+    }
+
+    #[test]
+    fn non_utf8_identity_is_backed_up_and_regenerated() {
+        let tmp = owner_only_tempdir();
+        let path = tmp.path().join("identity.json");
+        let garbage = b"\xff\xfe{not utf-8";
+        fs::write(&path, garbage).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let err = load_node_identity(&path, TransportType::Tcp, true).unwrap_err();
+        assert!(matches!(err, IdentityError::Malformed { .. }), "got {err:?}");
+        setup_node_identity(
+            &path,
+            Vec::new(),
+            true,
+            PeerFeatures::COMMUNICATION_NODE,
+            TransportType::Tcp,
+            true,
+        )
+        .unwrap();
+
+        load_node_identity(&path, TransportType::Tcp, false).unwrap();
+        let backups: Vec<Vec<u8>> = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("bak"))
+            .map(|p| fs::read(p).unwrap())
+            .collect();
+        assert_eq!(backups, vec![garbage.to_vec()]);
+    }
+
+    #[test]
+    fn unreadable_identity_io_error_is_fatal_not_replaced() {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            // Root ignores the missing search permission.
+            return;
+        }
+        let (dir, path, _id) = fresh_identity_file(true);
+        let original = fs::read(&path).unwrap();
+        // Without search permission even the metadata lookup fails, leaving an unclassified I/O error.
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o600)).unwrap();
+
+        let load_err = load_node_identity(&path, TransportType::Tcp, true).unwrap_err();
+        let err = setup_node_identity(
+            &path,
+            Vec::new(),
+            true,
+            PeerFeatures::COMMUNICATION_NODE,
+            TransportType::Tcp,
+            true,
+        )
+        .unwrap_err();
+
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(load_err, IdentityError::Io(_)), "got {load_err:?}");
+        assert!(matches!(err.exit_code, ExitCode::ConfigError));
+        assert!(err.details.unwrap().contains("could not be read"));
         assert_eq!(fs::read(&path).unwrap(), original);
         let entries: Vec<PathBuf> = fs::read_dir(dir.path())
             .unwrap()
