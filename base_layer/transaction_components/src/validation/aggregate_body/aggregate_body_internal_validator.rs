@@ -1173,6 +1173,123 @@ mod test {
         }
     }
 
+    mod covenant_byte_work {
+        use std::time::Instant;
+
+        use blake2::Blake2b;
+        use digest::{Digest, consts::U32};
+        use tari_common_types::types::FixedHash;
+        use tari_crypto::hashing::DomainSeparation;
+
+        use super::{covenants::input_with_covenant, *};
+        use crate::transaction_components::covenants::{
+            BaseLayerCovenantsDomain,
+            COVENANTS_FIELD_HASHER_LABEL,
+            CovenantToken,
+            OutputField,
+            test::covenant_encoded_4096,
+        };
+
+        const COVENANT_FIELD_BYTES: usize = 4096;
+
+        /// A body of `inputs` inputs, each with a `fields_hashed_eq` covenant over `fields` copies of the covenant
+        /// field, and `outputs` outputs that each carry a 4096 byte covenant field and satisfy it
+        fn hashing_body(inputs: usize, outputs: usize, fields: usize, key_manager: &KeyManager) -> AggregateBody {
+            let mut output = super::covenants::outputs(1, key_manager).remove(0);
+            output.covenant = covenant_encoded_4096();
+            let encoded = borsh::to_vec(&output.covenant).unwrap();
+            assert_eq!(encoded.len(), COVENANT_FIELD_BYTES);
+            let mut hasher = Blake2b::<U32>::default();
+            BaseLayerCovenantsDomain::add_domain_separation_tag(&mut hasher, COVENANTS_FIELD_HASHER_LABEL);
+            for _ in 0..fields {
+                hasher.update(&encoded);
+            }
+            let hash = FixedHash::try_from(hasher.finalize().as_slice()).unwrap();
+            let covenant = Covenant::from_tokens(&[
+                CovenantToken::fields_hashed_eq(),
+                CovenantToken::fields(vec![OutputField::Covenant; fields]),
+                CovenantToken::hash(hash),
+            ])
+            .unwrap();
+            AggregateBody::new_sorted_unchecked(
+                vec![input_with_covenant(covenant); inputs],
+                vec![output; outputs],
+                Vec::new(),
+            )
+        }
+
+        #[test]
+        #[allow(clippy::arithmetic_side_effects)]
+        fn hashing_more_than_the_work_limit_in_bytes_fails() {
+            let key_manager = KeyManager::new_random().unwrap();
+            let outputs = 100;
+            // 3 tokens, the initial set, the filter and 64 units for hashing each output's covenant field
+            let per_input = 3 + outputs + 1 + 64 * outputs;
+            let max_inputs = usize::try_from(MAX_COVENANT_WORK_PER_BODY).unwrap() / per_input;
+            let bytes_hashed = |inputs: usize| inputs * outputs * COVENANT_FIELD_BYTES;
+            let limit_in_bytes = usize::try_from(MAX_COVENANT_WORK_PER_BODY).unwrap() * 64;
+
+            assert!(bytes_hashed(max_inputs) < limit_in_bytes);
+            validate_covenants(&hashing_body(max_inputs, outputs, 1, &key_manager), 0).unwrap();
+
+            // The per-output and per-token units reach the limit a little before 250_000 * 64 bytes are hashed
+            let over_limit_inputs = (limit_in_bytes / (outputs * COVENANT_FIELD_BYTES)) + 1;
+            assert!(bytes_hashed(over_limit_inputs) > limit_in_bytes);
+            for inputs in [max_inputs + 1, over_limit_inputs] {
+                let err = validate_covenants(&hashing_body(inputs, outputs, 1, &key_manager), 0).unwrap_err();
+                assert!(
+                    matches!(err, AggregatedBodyValidationError::CovenantWorkLimitExceeded { limit } if limit == MAX_COVENANT_WORK_PER_BODY),
+                    "{err}"
+                );
+            }
+        }
+
+        /// Worst case covenant evaluation time per body, under the old (per field) and the new (per 64 bytes) charge.
+        /// Run with `cargo test --release -p tari_transaction_components --lib worst_case_covenant_evaluation_time --
+        /// --ignored --nocapture`.
+        #[test]
+        #[ignore]
+        #[allow(clippy::arithmetic_side_effects)]
+        fn worst_case_covenant_evaluation_time() {
+            let key_manager = KeyManager::new_random().unwrap();
+            // A 4096 byte covenant field makes an output weigh 53 + 4096 / 16 = 309 grams, so a block holds about 400
+            let outputs = 400;
+            let time = |body: &AggregateBody, limit: u64| {
+                let start = Instant::now();
+                let result = validate_covenants_with_limit(body, 0, limit);
+                (start.elapsed(), result)
+            };
+
+            // Old charge: fields_hashed_eq cost one unit per field per output, so ten copies of the largest field
+            // cost 10 units per output, plus the initial set, the tokens and the filter
+            let old_per_input = 3 + outputs + 1 + 10 * outputs;
+            let old_inputs = usize::try_from(MAX_COVENANT_WORK_PER_BODY).unwrap() / old_per_input;
+            let old_worst = hashing_body(old_inputs, outputs, 10, &key_manager);
+            let (elapsed, result) = time(&old_worst, u64::MAX);
+            result.unwrap();
+            println!(
+                "old charge, worst case that fit the budget: {old_inputs} inputs x {outputs} outputs, {} MB hashed in \
+                 {elapsed:?}",
+                old_inputs * outputs * 10 * COVENANT_FIELD_BYTES / 1_000_000
+            );
+            let (elapsed, result) = time(&old_worst, MAX_COVENANT_WORK_PER_BODY);
+            assert!(result.is_err());
+            println!("new charge, the same body is rejected in {elapsed:?}");
+
+            // New charge: one copy of the largest field costs 64 units per output, plus the initial set
+            let new_per_input = 3 + outputs + 1 + 64 * outputs;
+            let new_inputs = usize::try_from(MAX_COVENANT_WORK_PER_BODY).unwrap() / new_per_input;
+            let new_worst = hashing_body(new_inputs, outputs, 1, &key_manager);
+            let (elapsed, result) = time(&new_worst, MAX_COVENANT_WORK_PER_BODY);
+            result.unwrap();
+            println!(
+                "new charge, worst case that fits the budget: {new_inputs} inputs x {outputs} outputs, {} MB hashed \
+                 in {elapsed:?}",
+                new_inputs * outputs * COVENANT_FIELD_BYTES / 1_000_000
+            );
+        }
+    }
+
     mod transaction_ordering {
         use super::*;
 

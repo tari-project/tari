@@ -9,6 +9,12 @@ use tari_common_types::types::FixedHash;
 
 use crate::transaction_components::{TransactionOutput, covenants::error::CovenantError};
 
+/// The work units for serialising, hashing or comparing `len` bytes of one field: one per 64 bytes, rounded up, and at
+/// least one.
+pub(crate) fn byte_work(len: usize) -> u64 {
+    (len as u64).div_ceil(64).max(1)
+}
+
 /// Counts down the work units left for evaluating covenants.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WorkMeter {
@@ -30,6 +36,11 @@ impl WorkMeter {
             .checked_sub(units)
             .ok_or(CovenantError::WorkLimitExceeded)?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn remaining(self) -> u64 {
+        self.remaining
     }
 }
 
