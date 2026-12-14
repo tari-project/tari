@@ -20,7 +20,10 @@
 // WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 // USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use std::{path::PathBuf, sync::OnceLock};
+use std::{
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 
 use path_clean::PathClean;
 
@@ -37,6 +40,17 @@ pub fn create_data_directory(base_dir: Option<&PathBuf>) -> Result<(), std::io::
         println!("Creating {home:?}");
         std::fs::create_dir_all(home)
     }
+}
+
+/// Creates `path` and any missing parents with mode 0700 (unix). The config directory holds the node identity files,
+/// which are refused in a directory other users can access, so every startup step that may create it first uses this.
+/// Existing directories are left as they are.
+pub fn create_private_dir_all<P: AsRef<Path>>(path: P) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
 }
 
 /// A convenience function for creating subfolders inside the `~/.tari` default data directory

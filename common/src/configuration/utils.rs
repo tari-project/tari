@@ -1177,12 +1177,7 @@ pub fn get_default_config(use_mining_config: bool) -> [&'static str; 12] {
 /// already existed.
 pub fn write_config_to<P: AsRef<Path>>(path: P, sources: &[&str]) -> Result<bool, std::io::Error> {
     if let Some(d) = path.as_ref().parent() {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        // The default node identity files share this directory, and are refused in one other users can access.
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(d)?
+        crate::dir_utils::create_private_dir_all(d)?
     };
     let mut file = match OpenOptions::new().write(true).create_new(true).open(path.as_ref()) {
         Ok(file) => file,
