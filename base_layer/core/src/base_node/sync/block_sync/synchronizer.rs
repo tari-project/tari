@@ -82,7 +82,7 @@ pub struct BlockSynchronizer<'a, B> {
     received_valid_block: bool,
     /// When block sync attempts with each peer ended without a block or a ban, kept across sync rounds
     attempts_without_block: &'a mut HashMap<NodeId, Vec<Instant>>,
-    /// When each peer recently could not take a session or answered Busy, kept across sync rounds. Only orders peers.
+    /// When each peer recently answered Busy, kept across sync rounds. Only orders peers.
     unavailable_peers: &'a mut HashMap<NodeId, Vec<Instant>>,
 }
 
@@ -240,7 +240,7 @@ impl<'a, B: BlockchainBackend + 'static> BlockSynchronizer<'a, B> {
     #[allow(clippy::too_many_lines)]
     async fn attempt_block_sync(&mut self, max_latency: Duration) -> Result<(), BlockSyncError> {
         let mut sync_peer_node_ids = self.sync_peers.iter().map(|p| p.node_id()).cloned().collect::<Vec<_>>();
-        // Peers whose recent attempts ended without a block, or that were recently unavailable, go last
+        // Peers whose recent attempts ended without a block, or that recently answered Busy, go last
         prune_recent_outcomes(self.attempts_without_block);
         prune_recent_outcomes(self.unavailable_peers);
         sync_peer_node_ids.sort_by_key(|node_id| {
@@ -331,9 +331,6 @@ impl<'a, B: BlockchainBackend + 'static> BlockSynchronizer<'a, B> {
                     );
                     if rpc_setup_failure_is_peer_caused(&e) {
                         self.end_attempt_without_block(&node_id).await;
-                    }
-                    if e.is_session_refused() {
-                        record_recent_outcome(self.unavailable_peers, &node_id);
                     }
                     self.remove_sync_peer(&node_id);
                     continue;

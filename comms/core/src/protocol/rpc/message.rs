@@ -58,12 +58,16 @@ impl Request<Bytes> {
 
     /// Decodes the request message, first checking that it carries at most `max_items` embedded message instances
     /// (see [crate::decode_budget]) and that the server's [rpc::RpcAdmission] admits it. A request over the budget or
-    /// refused is rejected before prost allocates anything for it.
+    /// refused is rejected before prost allocates anything for it; one over the budget is charged to the admission.
     pub fn decode_with_max_items<T: prost::Message + Default + DecodeBudget>(
         mut self,
         max_items: usize,
     ) -> Result<Request<T>, RpcError> {
-        let items = check_decode_budget::<T>(&self.inner.message, max_items)?;
+        let items = check_decode_budget::<T>(&self.inner.message, max_items).inspect_err(|_| {
+            if let Some(context) = &self.context {
+                context.charge(self.inner.message.len());
+            }
+        })?;
         if let Some(context) = &self.context {
             context.admit(self.inner.method.id(), self.inner.message.len(), items)?;
         }
@@ -399,8 +403,60 @@ impl proto::rpc::RpcSessionReply {
 
 #[cfg(test)]
 mod test {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
-    use crate::message::MessageExt;
+    use crate::{
+        message::MessageExt,
+        peer_manager::NodeId,
+        protocol::rpc::{RpcAdmission, mock::MockCommsProvider},
+    };
+
+    #[derive(Clone, PartialEq, prost::Message, tari_comms_rpc_macros::DecodeBudget)]
+    struct Leaf {}
+
+    #[derive(Clone, PartialEq, prost::Message, tari_comms_rpc_macros::DecodeBudget)]
+    struct Leaves {
+        #[prost(message, repeated, tag = "1")]
+        leaves: Vec<Leaf>,
+    }
+
+    /// Admits everything, recording what it was charged
+    #[derive(Default)]
+    struct ChargeRecorder(Mutex<Vec<usize>>);
+
+    impl RpcAdmission for ChargeRecorder {
+        fn admit(&self, _: &NodeId, _: u32, _: usize, _: usize) -> bool {
+            true
+        }
+
+        fn charge(&self, _: &NodeId, wire_len: usize) {
+            self.0.lock().unwrap().push(wire_len);
+        }
+    }
+
+    #[test]
+    fn a_request_over_its_decode_budget_is_charged() {
+        let admission = Arc::new(ChargeRecorder::default());
+        let payload = Bytes::from(prost::Message::encode_to_vec(&Leaves {
+            leaves: vec![Leaf {}, Leaf {}],
+        }));
+        let request = |payload: Bytes| {
+            let context = RequestContext::new(
+                0,
+                NodeId::default(),
+                Box::new(MockCommsProvider),
+                Some(admission.clone()),
+            );
+            Request::with_context(context, 1.into(), payload)
+        };
+
+        request(payload.clone()).decode_with_max_items::<Leaves>(2).unwrap();
+        assert!(admission.0.lock().unwrap().is_empty());
+        let err = request(payload.clone()).decode_with_max_items::<Leaves>(1).unwrap_err();
+        assert!(matches!(err, RpcError::DecodeBudgetExceeded { .. }), "{err}");
+        assert_eq!(*admission.0.lock().unwrap(), vec![payload.len()]);
+    }
 
     fn to_proto(resp: &RpcResponse) -> proto::rpc::RpcResponse {
         proto::rpc::RpcResponse {

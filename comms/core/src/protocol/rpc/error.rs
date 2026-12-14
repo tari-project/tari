@@ -120,19 +120,6 @@ impl RpcError {
         )
     }
 
-    /// Returns true if the server itself refused the session in the handshake because it has none available. Unlike
-    /// [Self::is_handshake_unavailable], this excludes failures that may be on our side (our own stream limit, IO
-    /// errors, a closed substream).
-    pub fn is_session_refused(&self) -> bool {
-        matches!(
-            self,
-            RpcError::HandshakeError(RpcHandshakeError::Rejected(
-                HandshakeRejectReason::NoServerSessionsAvailable(_) |
-                    HandshakeRejectReason::NoClientSessionsAvailable(_)
-            ))
-        )
-    }
-
     /// Returns true if the server directly caused the error, otherwise false
     pub fn is_caused_by_server(&self) -> bool {
         match self {
@@ -239,33 +226,5 @@ impl<T> OrOptional<T> for Result<T, RpcError> {
                 Err(err)
             }
         })
-    }
-}
-
-#[cfg(test)]
-mod test {
-    use super::*;
-
-    #[test]
-    fn only_a_handshake_rejection_for_lack_of_sessions_is_a_session_refusal() {
-        for reason in [
-            HandshakeRejectReason::NoServerSessionsAvailable("full"),
-            HandshakeRejectReason::NoClientSessionsAvailable("full"),
-        ] {
-            assert!(RpcError::HandshakeError(RpcHandshakeError::Rejected(reason)).is_session_refused());
-        }
-        // Possibly our side, or not a refusal
-        for err in [
-            RpcError::PeerConnectionError(PeerConnectionError::YamuxControlError(
-                YamuxControlError::TooManyStreams,
-            )),
-            RpcError::HandshakeError(RpcHandshakeError::Io(io::ErrorKind::BrokenPipe.into())),
-            RpcError::HandshakeError(RpcHandshakeError::ServerClosedRequest),
-            RpcError::HandshakeError(RpcHandshakeError::Rejected(HandshakeRejectReason::UnsupportedVersion)),
-            RpcError::ClientClosed,
-            RpcError::RequestFailed(RpcStatus::busy("later")),
-        ] {
-            assert!(!err.is_session_refused(), "{err}");
-        }
     }
 }

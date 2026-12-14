@@ -122,6 +122,14 @@ impl RequestContext {
         }
     }
 
+    /// Charges this peer, through the server's [RpcAdmission] if it has one, for a request that failed its decode
+    /// budget
+    pub(super) fn charge(&self, wire_len: usize) {
+        if let Some(admission) = &self.admission {
+            admission.charge(&self.node_id, wire_len);
+        }
+    }
+
     pub fn peer_node_id(&self) -> &NodeId {
         &self.node_id
     }

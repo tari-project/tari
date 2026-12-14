@@ -161,7 +161,7 @@ pub struct HorizonStateSynchronization<'a, B> {
     /// Set until the first request of an attempt succeeds, if the peer may still hold an earlier session
     session_may_be_busy: bool,
     attempted_peers: Vec<NodeId>,
-    /// When each peer recently could not take a session or answered Busy, kept across sync rounds. Only orders peers.
+    /// When each peer recently answered Busy, kept across sync rounds. Only orders peers.
     unavailable_peers: &'a mut HashMap<NodeId, Vec<Instant>>,
 }
 
@@ -303,7 +303,7 @@ impl<'a, B: BlockchainBackend + 'static> HorizonStateSynchronization<'a, B> {
 
     async fn sync(&mut self, to_header: &BlockHeader) -> Result<(), HorizonSyncError> {
         let mut sync_peer_node_ids = self.sync_peers.iter().map(|p| p.node_id()).cloned().collect::<Vec<_>>();
-        // Peers that were recently unavailable go last
+        // Peers that recently answered Busy go last
         prune_recent_outcomes(self.unavailable_peers);
         sync_peer_node_ids.sort_by_key(|node_id| self.unavailable_peers.contains_key(node_id));
         info!(
@@ -327,7 +327,7 @@ impl<'a, B: BlockchainBackend + 'static> HorizonStateSynchronization<'a, B> {
                     if err.is_local_failure() {
                         return Err(err);
                     }
-                    if err.is_peer_unavailable() {
+                    if err.is_peer_busy() {
                         record_recent_outcome(self.unavailable_peers, &node_id);
                     }
                     let ban_reason = HorizonSyncError::get_ban_reason(&err);

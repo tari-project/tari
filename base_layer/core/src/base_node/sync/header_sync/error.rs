@@ -140,18 +140,12 @@ impl BlockHeaderSyncError {
     }
 
     /// Whether the peer answered Busy: it is rate limiting us, which is not misbehaviour
-    fn is_peer_busy(&self) -> bool {
+    pub fn is_peer_busy(&self) -> bool {
         matches!(
             self,
             BlockHeaderSyncError::RpcError(RpcError::RequestFailed(status)) |
             BlockHeaderSyncError::RpcRequestError(status) if status.is_busy()
         )
-    }
-
-    /// Whether the peer itself refused us: it answered Busy or rejected the RPC session in the handshake
-    pub fn is_peer_unavailable(&self) -> bool {
-        self.is_peer_busy() ||
-            matches!(self, BlockHeaderSyncError::SyncPeerUnavailable(err) if err.is_session_refused())
     }
 
     pub fn get_ban_reason(&self) -> Option<BanReason> {
@@ -215,26 +209,6 @@ mod connect_error_test {
     };
 
     use super::*;
-
-    /// Only the peer itself refusing is recorded as unavailable; failures that may be ours are not
-    #[test]
-    fn only_a_refusal_by_the_peer_is_unavailable() {
-        let refused = BlockHeaderSyncError::from_connect_error(RpcError::HandshakeError(RpcHandshakeError::Rejected(
-            HandshakeRejectReason::NoServerSessionsAvailable("full"),
-        )));
-        assert!(refused.is_peer_unavailable());
-        assert!(BlockHeaderSyncError::RpcRequestError(RpcStatus::busy("later")).is_peer_unavailable());
-        for err in [
-            BlockHeaderSyncError::from_connect_error(RpcError::PeerConnectionError(
-                PeerConnectionError::YamuxControlError(YamuxControlError::TooManyStreams),
-            )),
-            BlockHeaderSyncError::from_connect_error(RpcError::HandshakeError(RpcHandshakeError::ServerClosedRequest)),
-            BlockHeaderSyncError::SyncPeerUnavailable(RpcError::ClientClosed),
-        ] {
-            assert!(!err.is_peer_unavailable(), "{err}");
-            assert!(err.get_ban_reason().is_none(), "{err}");
-        }
-    }
 
     #[test]
     fn a_busy_status_is_not_banned() {

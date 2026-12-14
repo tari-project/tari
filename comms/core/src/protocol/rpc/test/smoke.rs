@@ -554,6 +554,8 @@ impl rpc::RpcAdmission for SecondRequestAdmission {
         calls.push((peer.clone(), method, wire_len, items));
         calls.len() == 2
     }
+
+    fn charge(&self, _: &NodeId, _: usize) {}
 }
 
 #[tokio::test]

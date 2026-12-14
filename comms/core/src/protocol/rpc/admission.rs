@@ -31,6 +31,9 @@ pub trait RpcAdmission: Send + Sync {
     /// instances the decode budget counted. A refusal should still cost the peer something, since checking the budget
     /// scanned `wire_len` bytes.
     fn admit(&self, peer: &NodeId, method: u32, wire_len: usize, items: usize) -> bool;
+
+    /// Charges the peer for a request that failed its decode budget, whose `wire_len` bytes were scanned
+    fn charge(&self, peer: &NodeId, wire_len: usize);
 }
 
 /// What a request is charged per embedded message instance, on top of its wire length.
@@ -39,8 +42,8 @@ pub trait RpcAdmission: Send + Sync {
 pub const DECODE_ITEM_COST_BYTES: usize = 256;
 
 /// A per-peer token bucket of decode bytes. Each request costs its wire length plus [DECODE_ITEM_COST_BYTES] per
-/// counted item; a peer whose bucket cannot cover the cost is refused until it refills. A refused request is still
-/// charged its wire length, which the decode budget check scanned.
+/// counted item; a peer whose bucket cannot cover the cost is refused until it refills. A refused request, or one over
+/// its decode budget, is still charged its wire length, which the decode budget check scanned.
 pub struct PeerDecodeTokenBucket {
     capacity: f64,
     refill_per_sec: f64,
@@ -61,8 +64,8 @@ impl PeerDecodeTokenBucket {
         (tokens + now.saturating_duration_since(last).as_secs_f64() * self.refill_per_sec).min(self.capacity)
     }
 
-    fn admit_at(&self, peer: &NodeId, wire_len: usize, items: usize, now: Instant) -> bool {
-        let cost = wire_len.saturating_add(items.saturating_mul(DECODE_ITEM_COST_BYTES)) as f64;
+    /// Refills the peer's bucket to `now`, then takes what `spend` returns for its current level
+    fn spend_at(&self, peer: &NodeId, now: Instant, spend: impl FnOnce(f64) -> f64) {
         let mut buckets = acquire_lock!(self.buckets);
         if !buckets.contains_key(peer) {
             // A full bucket is the same as no bucket, so this only keeps peers that spent recently
@@ -70,10 +73,19 @@ impl PeerDecodeTokenBucket {
         }
         let bucket = buckets.entry(peer.clone()).or_insert((self.capacity, now));
         let level = self.level(*bucket, now);
-        // A request costing more than the whole bucket is admitted once it is full, leaving the peer in debt, so that
-        // no valid request is refused forever. Debt only grows while the peer keeps sending, and refills once it stops.
-        let admitted = level >= cost.min(self.capacity);
-        *bucket = (level - if admitted { cost } else { wire_len as f64 }, now);
+        *bucket = (level - spend(level), now);
+    }
+
+    fn admit_at(&self, peer: &NodeId, wire_len: usize, items: usize, now: Instant) -> bool {
+        let cost = wire_len.saturating_add(items.saturating_mul(DECODE_ITEM_COST_BYTES)) as f64;
+        let mut admitted = false;
+        self.spend_at(peer, now, |level| {
+            // A request costing more than the whole bucket is admitted once it is full, leaving the peer in debt, so
+            // that no valid request is refused forever. Debt only grows while the peer keeps sending, and refills
+            // once it stops.
+            admitted = level >= cost.min(self.capacity);
+            if admitted { cost } else { wire_len as f64 }
+        });
         admitted
     }
 }
@@ -81,6 +93,10 @@ impl PeerDecodeTokenBucket {
 impl RpcAdmission for PeerDecodeTokenBucket {
     fn admit(&self, peer: &NodeId, _method: u32, wire_len: usize, items: usize) -> bool {
         self.admit_at(peer, wire_len, items, Instant::now())
+    }
+
+    fn charge(&self, peer: &NodeId, wire_len: usize) {
+        self.spend_at(peer, Instant::now(), |_| wire_len as f64);
     }
 }
 
@@ -149,6 +165,16 @@ mod test {
         let buckets = acquire_lock!(bucket.buckets);
         assert!(!buckets.contains_key(&peer(1)));
         assert!(buckets.contains_key(&peer(2)));
+    }
+
+    #[test]
+    fn a_charge_takes_the_wire_length() {
+        let bucket = PeerDecodeTokenBucket::new(1000, 0);
+        bucket.charge(&peer(1), 600);
+        assert!(!bucket.admit(&peer(1), 0, 401, 0));
+        // The refusal took 401 more
+        assert!(!bucket.admit(&peer(1), 0, 0, 1));
+        assert!(bucket.admit(&peer(2), 0, 1000, 0));
     }
 
     #[test]

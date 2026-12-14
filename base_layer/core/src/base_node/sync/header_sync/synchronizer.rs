@@ -90,7 +90,7 @@ pub struct HeaderSynchronizer<'a, B> {
     attempt_network_time: Duration,
     attempt_start_block_hash: HashOutput,
     chain_changes: &'a mut HashMap<NodeId, Vec<Instant>>,
-    /// When each peer recently could not take a session or answered Busy, kept across sync rounds. Only orders peers.
+    /// When each peer recently answered Busy, kept across sync rounds. Only orders peers.
     unavailable_peers: &'a mut HashMap<NodeId, Vec<Instant>>,
     /// Test only: `split_impact` misses a reset, as if the pruned height moved after it
     #[cfg(test)]
@@ -234,7 +234,7 @@ impl<'a, B: BlockchainBackend + 'static> HeaderSynchronizer<'a, B> {
         max_latency: Duration,
     ) -> Result<(SyncPeer, AttemptSyncResult), BlockHeaderSyncError> {
         let mut sync_peer_node_ids = self.sync_peers.iter().map(|p| p.node_id()).cloned().collect::<Vec<_>>();
-        // Peers that were recently unavailable go last
+        // Peers that recently answered Busy go last
         prune_recent_outcomes(self.unavailable_peers);
         sync_peer_node_ids.sort_by_key(|node_id| self.unavailable_peers.contains_key(node_id));
         info!(
@@ -258,7 +258,7 @@ impl<'a, B: BlockchainBackend + 'static> HeaderSynchronizer<'a, B> {
                         BlockHeaderSyncError::ChainChangedDuringSync => self.record_chain_change(&node_id),
                         err => err,
                     };
-                    if err.is_peer_unavailable() {
+                    if err.is_peer_busy() {
                         record_recent_outcome(self.unavailable_peers, &node_id);
                     }
                     let ban_reason = BlockHeaderSyncError::get_ban_reason(&err);

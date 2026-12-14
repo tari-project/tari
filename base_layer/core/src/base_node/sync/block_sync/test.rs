@@ -320,7 +320,7 @@ async fn a_busy_peer_is_recorded_as_unavailable_without_a_ban() {
 }
 
 #[tokio::test]
-async fn a_peer_that_refuses_the_session_is_recorded_as_unavailable_without_a_ban() {
+async fn a_peer_that_refuses_the_session_is_not_recorded_or_banned() {
     let (db, chain) = headers_ahead_of_blocks(block_specs!(["A->GB"]), "A");
     let block = chain.get("A").unwrap();
     let (connectivity, connectivity_mock) = create_connectivity_mock();
@@ -346,7 +346,11 @@ async fn a_peer_that_refuses_the_session_is_recorded_as_unavailable_without_a_ba
     .unwrap();
 
     assert_eq!(db.get_height().unwrap(), 1);
-    assert_eq!(unavailable_peers.keys().collect::<Vec<_>>(), vec![&refusing_node_id]);
+    // A third party can make an honest peer refuse sessions, so the refusal must not demote it
+    assert!(
+        !unavailable_peers.contains_key(&refusing_node_id),
+        "{unavailable_peers:?}"
+    );
     assert!(attempts_without_block.is_empty(), "{attempts_without_block:?}");
     assert!(banned_peers(connectivity, &connectivity_mock).await.is_empty());
 }
