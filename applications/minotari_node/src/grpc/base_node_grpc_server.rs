@@ -656,10 +656,12 @@ impl tari_rpc::base_node_server::BaseNode for BaseNodeGrpcServer {
                 let headers = adjusted_target_difficulties_in_range(headers, start, &consensus_rules);
 
                 if headers.is_empty() {
-                    let _network_difficulty_response = tx.send(Err(obscure_error_if_true(
-                        report_error_flag,
-                        Status::invalid_argument(format!("No blocks found within range {start} - {end}")),
-                    )));
+                    let _ = tx
+                        .send(Err(obscure_error_if_true(
+                            report_error_flag,
+                            Status::invalid_argument(format!("No blocks found within range {start} - {end}")),
+                        )))
+                        .await;
                     return;
                 }
 
@@ -691,18 +693,22 @@ impl tari_rpc::base_node_server::BaseNode for BaseNodeGrpcServer {
                         Ok(block) => block,
                         Err(err) => {
                             warn!(target: LOG_TARGET, "Base node service error: {err:?}");
-                            let _network_difficulty_response = tx.send(Err(obscure_error_if_true(
-                                report_error_flag,
-                                Status::internal(format!("Error fetching block at height {current_height}")),
-                            )));
+                            let _ = tx
+                                .send(Err(obscure_error_if_true(
+                                    report_error_flag,
+                                    Status::internal(format!("Error fetching block at height {current_height}")),
+                                )))
+                                .await;
                             return;
                         },
                     };
                     if block.is_none() {
-                        let _network_difficulty_response = tx.send(Err(obscure_error_if_true(
-                            report_error_flag,
-                            Status::internal(format!("Block not found at height {current_height}")),
-                        )));
+                        let _ = tx
+                            .send(Err(obscure_error_if_true(
+                                report_error_flag,
+                                Status::internal(format!("Block not found at height {current_height}")),
+                            )))
+                            .await;
                         return;
                     }
                     let block = block.unwrap();
@@ -1027,6 +1033,7 @@ impl tari_rpc::base_node_server::BaseNode for BaseNodeGrpcServer {
                 {
                     // Sender has closed i.e the connection has dropped/request was abandoned
                     warn!(target: LOG_TARGET, "GRPC request cancelled while sending response");
+                    return;
                 }
             }
         });
@@ -2525,10 +2532,12 @@ impl tari_rpc::base_node_server::BaseNode for BaseNodeGrpcServer {
                         target: LOG_TARGET,
                         "Error communicating with local base node: {err:?}"
                     );
-                    let _ignore = tx.send(Err(obscure_error_if_true(
-                        report_error_flag,
-                        Status::internal(format!("Error communicating with local base node: {err}")),
-                    )));
+                    let _ = tx
+                        .send(Err(obscure_error_if_true(
+                            report_error_flag,
+                            Status::internal(format!("Error communicating with local base node: {err}")),
+                        )))
+                        .await;
                     return;
                 },
                 Ok(data) => data,
@@ -2546,10 +2555,12 @@ impl tari_rpc::base_node_server::BaseNode for BaseNodeGrpcServer {
                         }
                     },
                     Err(err) => {
-                        let _ignore = tx.send(Err(obscure_error_if_true(
-                            report_error_flag,
-                            Status::internal(format!("Error communicating with local base node: {err}")),
-                        )));
+                        let _ = tx
+                            .send(Err(obscure_error_if_true(
+                                report_error_flag,
+                                Status::internal(format!("Error communicating with local base node: {err}")),
+                            )))
+                            .await;
                         return;
                     },
                 }
