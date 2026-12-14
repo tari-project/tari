@@ -243,7 +243,7 @@ fn honest_proofs_still_verify() {
             let proof = MerkleProof::for_leaf_node(&mmr, LeafIndex(i)).unwrap();
             assert_eq!(
                 proof.path.len(),
-                family_branch(node_index(LeafIndex(i)), mmr_size).len()
+                family_branch(node_index(LeafIndex(i)), mmr_size.saturating_sub(1)).len()
             );
             assert!(
                 proof
@@ -271,6 +271,26 @@ fn rejects_saturating_leaf_index() {
             Err(MerkleProofError::LeafIndexOutOfRange(leaf_index))
         );
     }
+}
+
+#[test]
+fn verify_at_usize_max_mmr_size_expects_63_step_path() {
+    let mmr = create_mmr(2);
+    let root = mmr.get_merkle_root().unwrap();
+    let proof = MerkleProof {
+        mmr_size: usize::MAX,
+        path: vec![int_to_hash(0); 64],
+        peaks: vec![],
+    };
+    assert_eq!(
+        proof.verify::<MmrTestHasherBlake256>(&root, &int_to_hash(0), 0),
+        Err(MerkleProofError::PathLengthMismatch {
+            pos: 0,
+            mmr_size: usize::MAX,
+            expected: 63,
+            actual: 64,
+        })
+    );
 }
 
 #[test]
