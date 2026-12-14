@@ -570,6 +570,7 @@ mod test {
         let temp_dir = tempfile::tempdir().unwrap();
         let dir_path = temp_dir.path().join("control_auth_cookie");
         std::fs::create_dir_all(&dir_path).unwrap();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut non_regular = vec![dir_path];
         #[cfg(unix)]
         {

@@ -343,6 +343,8 @@ impl HiddenServiceController {
         }
         self.set_events().await?;
         drop(self.create_hidden_service_from_identity().await?);
+        // The warning is once per outage.
+        self.auth_rejection_warned = false;
         Ok(())
     }
 
@@ -1117,16 +1119,27 @@ mod test {
             Authentication::CookieFile(cookie_path.clone()),
             shutdown.to_signal(),
         );
+        for _ in 0..2 {
+            ctl.client = None;
+            ctl.connect().await.unwrap();
+            let err = ctl.reinitialize_after_reconnect().await.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    HiddenServiceControllerError::TorClientError(TorClientError::SafeCookieServerHashMismatch)
+                ),
+                "unexpected error: {err:?}"
+            );
+            // Set by the first failure; the second leaves it set and so does not log again.
+            assert!(ctl.auth_rejection_warned);
+        }
+
+        // Once the hidden service is re-established the next outage warns again.
+        fs::write(&cookie_path, [0x99u8; 32]).unwrap();
+        ctl.client = None;
         ctl.connect().await.unwrap();
-        let err = ctl.reinitialize_after_reconnect().await.unwrap_err();
-        assert!(
-            matches!(
-                err,
-                HiddenServiceControllerError::TorClientError(TorClientError::SafeCookieServerHashMismatch)
-            ),
-            "unexpected error: {err:?}"
-        );
-        assert!(ctl.auth_rejection_warned);
+        ctl.reinitialize_after_reconnect().await.unwrap();
+        assert!(!ctl.auth_rejection_warned);
 
         // A cookie file that disappeared is reported the same way.
         let mut ctl = build_reconnect_test_controller(

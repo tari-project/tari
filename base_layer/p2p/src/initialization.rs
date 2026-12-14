@@ -139,7 +139,11 @@ impl CommsInitializationError {
                 ExitError::new(ExitCode::TorOffline, self)
             },
             CommsInitializationError::HiddenServiceControllerError(
-                HashedPasswordAuthAutoNotSupported | UntrustedCookieFile(_),
+                HashedPasswordAuthAutoNotSupported |
+                UntrustedCookieFile(_) |
+                TorClientError(
+                    tor::TorClientError::SafeCookieServerHashMismatch | tor::TorClientError::PasswordContainsLineBreak,
+                ),
             ) => ExitError::new(ExitCode::TorAuthConfiguration, self),
             CommsInitializationError::HiddenServiceControllerError(FailedToLoadCookieFile(_)) => {
                 ExitError::new(ExitCode::TorAuthUnreadableCookie, self)
@@ -842,20 +846,49 @@ mod test {
         let temp_dir = tempfile::tempdir().unwrap();
         let short_cookie = temp_dir.path().join("control_auth_cookie");
         fs::write(&short_cookie, [0xab; 31]).unwrap();
-        let shutdown = tari_shutdown::Shutdown::new();
 
         for path in [temp_dir.path().join("missing"), short_cookie] {
-            let config = TorTransportConfig {
+            let shutdown = tari_shutdown::Shutdown::new();
+            let node_identity = Arc::new(NodeIdentity::random(
+                &mut rand::rng(),
+                "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+                PeerFeatures::COMMUNICATION_NODE,
+            ));
+            let (inbound_tx, _inbound_rx) = mpsc::channel(1);
+            let (comms, _dht, _events) = initialize_local_test_comms(
+                node_identity,
+                crate::comms_connector::InboundDomainConnector::new(inbound_tx),
+                temp_dir.path().join("db"),
+                Duration::from_secs(1),
+                vec![],
+                shutdown.to_signal(),
+            )
+            .await
+            .unwrap();
+            let transport = TransportConfig::new_tor(TorTransportConfig {
                 control_address: format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap(),
                 control_auth: format!("cookie=@{}", path.display()).parse().unwrap(),
                 ..Default::default()
-            };
-            let mut ctl = initialize_hidden_service(config, shutdown.to_signal()).unwrap();
-            let err = CommsInitializationError::from(ctl.connect_and_auth().await.unwrap_err());
+            });
+            let err = spawn_comms_using_transport(comms, transport, |_| {})
+                .await
+                .err()
+                .unwrap();
             assert!(
                 matches!(err.to_exit_error().exit_code, ExitCode::TorAuthUnreadableCookie),
                 "unexpected error: {err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn tor_auth_failures_are_auth_configuration_errors() {
+        for err in [
+            tor::TorClientError::SafeCookieServerHashMismatch,
+            tor::TorClientError::PasswordContainsLineBreak,
+        ] {
+            let err = CommsInitializationError::from(HiddenServiceControllerError::TorClientError(err));
+            assert!(matches!(err.to_exit_error().exit_code, ExitCode::TorAuthConfiguration));
         }
     }
 
