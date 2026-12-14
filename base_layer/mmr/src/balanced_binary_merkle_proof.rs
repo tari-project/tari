@@ -88,6 +88,9 @@ where D: Digest
         tree: &BalancedBinaryMerkleTree<D>,
         leaf_index: usize,
     ) -> Result<Self, BalancedBinaryMerkleProofError> {
+        if leaf_index >= tree.num_leaf_nodes() {
+            return Err(BalancedBinaryMerkleProofError::TreeDoesNotContainLeafIndex { leaf_index });
+        }
         let node_index = tree.get_node_index(leaf_index);
         let mut index = node_index;
         let mut path = Vec::new();
@@ -539,11 +542,13 @@ mod test {
     #[test]
     fn test_generate_faulty_proof() {
         let bmt = BalancedBinaryMerkleTree::<TestHasher>::create(vec![]);
-        let err = BalancedBinaryMerkleProof::<TestHasher>::generate_proof(&bmt, 1).unwrap_err();
-        assert!(matches!(
-            err,
-            BalancedBinaryMerkleProofError::TreeDoesNotContainLeafIndex { leaf_index: 1 }
-        ));
+        for leaf_index in [0, 1] {
+            let err = BalancedBinaryMerkleProof::<TestHasher>::generate_proof(&bmt, leaf_index).unwrap_err();
+            assert!(matches!(
+                err,
+                BalancedBinaryMerkleProofError::TreeDoesNotContainLeafIndex { leaf_index: idx } if idx == leaf_index
+            ));
+        }
     }
 
     #[test]
