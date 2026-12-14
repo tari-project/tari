@@ -43,7 +43,7 @@ pub fn create_data_directory(base_dir: Option<&PathBuf>) -> Result<(), std::io::
 }
 
 /// Creates `path` and any missing parents with mode 0700 (unix). The config directory holds the node identity files,
-/// which are refused in a directory other users can access, so every startup step that may create it first uses this.
+/// which need a private directory, so every startup step that may create it first uses this.
 /// Existing directories are left as they are.
 pub fn create_private_dir_all<P: AsRef<Path>>(path: P) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();

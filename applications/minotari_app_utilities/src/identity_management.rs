@@ -551,7 +551,7 @@ pub fn serialize_to_json<T: Serialize>(object: &T) -> Result<Zeroizing<String>, 
 }
 
 /// Saves the identity as json at a given path with 0600 file permissions (UNIX-only), creating it if it does not
-/// already exist. The directory is created 0700 if missing and must be owned by this user and accessible only by them.
+/// already exist. The directory is created 0700 if missing, and an existing one is checked as on load.
 /// An existing file must pass the same symlink, owner and hard link checks as on load. A file that already holds
 /// exactly these contents is left untouched, and a read-only file is never replaced (`PermissionDenied`).
 ///
@@ -756,18 +756,37 @@ fn check_owner_only_mode(_: &fs::Metadata) -> Result<(), IdentityError> {
     Ok(())
 }
 
-/// The identity file's directory must be owned by this user and closed to everyone else, or another user could
-/// replace the file or plant a symlink or hard link in its place.
+/// Another user able to write the identity file's directory could replace the file or plant a symlink or hard link
+/// in its place. A directory owned by this user is tightened to 0700. One that cannot be tightened (e.g. a fixed-mode
+/// filesystem) or is owned by root is accepted only if no one else can write to it.
 #[cfg(target_family = "unix")]
 fn check_identity_dir(path: &Path) -> Result<(), IdentityError> {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let dir = identity_dir(path);
-    let metadata = fs::metadata(dir)?;
+    let mut metadata = fs::metadata(dir)?;
     // SAFETY: geteuid has no preconditions and cannot fail.
-    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
-        return Err(IdentityError::InsecureDirectory(dir.to_path_buf()));
+    let euid = unsafe { libc::geteuid() };
+    if metadata.uid() == euid && metadata.mode() & 0o077 != 0 {
+        match fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).and_then(|()| fs::metadata(dir)) {
+            Ok(m) if m.mode() & 0o077 == 0 => {
+                warn!(target: LOG_TARGET, "Tightened permissions of identity directory '{}' to 0700", dir.display());
+                return Ok(());
+            },
+            Ok(m) => metadata = m,
+            Err(_) => {},
+        }
+        if metadata.mode() & 0o022 == 0 {
+            warn!(
+                target: LOG_TARGET,
+                "Could not tighten permissions of identity directory '{}' to 0700; other users can still list it",
+                dir.display()
+            );
+        }
     }
-    Ok(())
+    if (metadata.uid() == euid || metadata.uid() == 0) && metadata.mode() & 0o022 == 0 {
+        return Ok(());
+    }
+    Err(IdentityError::InsecureDirectory(dir.to_path_buf()))
 }
 
 #[cfg(target_family = "windows")]
@@ -1795,7 +1814,7 @@ mod test {
     }
 
     #[test]
-    fn missing_tor_identity_in_a_directory_accessible_by_others_is_refused() {
+    fn missing_tor_identity_checks_an_existing_directory() {
         let tmp = owner_only_tempdir();
         let path = tmp.path().join("tor_id.json");
         assert!(load_tor_identity(&path).unwrap().is_none());
@@ -1807,13 +1826,8 @@ mod test {
         );
 
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
-        let err = load_tor_identity(&path).unwrap_err();
-        assert!(matches!(err.exit_code, ExitCode::ConfigError));
-        let details = err.details.unwrap();
-        assert!(
-            details.contains(&format!("chmod 700 {}", tmp.path().display())),
-            "got {details}"
-        );
+        assert!(load_tor_identity(&path).unwrap().is_none());
+        assert_eq!(mode(tmp.path()), 0o700);
     }
 
     #[test]
@@ -1829,30 +1843,44 @@ mod test {
     }
 
     #[test]
-    fn existing_identity_directory_accessible_by_others_is_rejected() {
+    fn existing_identity_directory_accessible_by_others_is_tightened() {
+        let (dir, path, id) = fresh_identity_file(true);
+        let expected = format!(
+            "Tightened permissions of identity directory '{}' to 0700",
+            dir.path().display()
+        );
+        for loose in [0o755, 0o777] {
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(loose)).unwrap();
+            let (loaded, logs) = with_captured_logs(|| load_node_identity(&path, TransportType::Tcp, true));
+            assert_eq!(loaded.unwrap().public_key(), id.public_key());
+            assert_eq!(mode(dir.path()), 0o700);
+            assert!(
+                logs.iter()
+                    .any(|(level, _, msg)| *level == Level::Warn && msg == &expected),
+                "{logs:?}"
+            );
+
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(loose)).unwrap();
+            save_as_json(dir.path().join("new.json"), &"identity").unwrap();
+            assert_eq!(mode(dir.path()), 0o700);
+        }
+    }
+
+    #[test]
+    fn identity_directory_owned_by_another_user_is_rejected() {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            // Only root can give a directory to another user.
+            return;
+        }
         let (dir, path, _id) = fresh_identity_file(true);
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
-        let expected = format!("chmod 700 {}", dir.path().display());
+        std::os::unix::fs::chown(dir.path(), Some(1), None).unwrap();
 
         let err = load_node_identity(&path, TransportType::Tcp, true).unwrap_err();
         assert!(
             matches!(&err, IdentityError::InsecureDirectory(d) if d == dir.path()),
             "got {err:?}"
         );
-        assert!(err.to_string().contains(&expected), "got {err}");
-        let err = save_as_json(dir.path().join("new.json"), &"identity").unwrap_err();
-        assert!(err.to_string().contains(&expected), "got {err}");
-        let err = setup_node_identity(
-            &path,
-            Vec::new(),
-            true,
-            PeerFeatures::COMMUNICATION_NODE,
-            TransportType::Tcp,
-            true,
-        )
-        .unwrap_err();
-        assert!(err.details.unwrap().contains(&expected));
-        assert!(!dir.path().join("new.json").exists());
     }
 
     #[test]

@@ -360,8 +360,10 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
 
 - **Assumption:** The node and Tor identity files hold secret keys. On Unix the node only accepts an identity file
   that is a regular file (not a symlink), owned by the process's effective user (root included, with no exemption),
-  with no other hard link and no group or other permissions, in a directory owned by that user with no group or other
-  permissions. Every account that runs as that user, and every account that can rename or replace the directories
+  with no other hard link and no group or other permissions. A directory holding it that is owned by that user is
+  tightened to 0700 automatically. A directory owned by root, or one whose mode cannot be changed (fixed-mode
+  filesystems), is accepted if it is not writable by group or other. A group/other-writable directory, or one owned
+  by another user, is refused. Every account that runs as that user, and every account that can rename or replace the directories
   above the identity directory, is trusted. On Windows none of this is checked: the node logs a warning and relies on
   the operator's file ACLs.
 - **What that means:** Another process running as the same user, or one that can swap an ancestor directory, can read
@@ -369,8 +371,10 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   them all inside this boundary. On Windows any account the ACLs allow can read or replace the identity. The Unix
   checks look only at the owner and mode bits: on macOS, extended ACLs (for example inherited from an ancestor
   directory) are not checked and can give other users access despite 0600/0700 modes, so the base path must not be
-  under a directory with inheritable ACLs. Linux POSIX ACLs show up in the group bits through the mask and are
-  refused.
+  under a directory with inheritable ACLs. Linux POSIX ACLs show up in the group bits through the mask, so such a
+  file is refused and such a directory is tightened. When a root-owned or fixed-mode directory is accepted, other
+  users can still list it and, on platforms without hard-link protection (macOS, BSD), hard-link the file, which
+  makes startup refuse it (`HardLinked`).
 - **Not covered:** On Unix, another user must not be able to make the node load an identity they chose, or make it
   write through a symlink or hard link to truncate or replace some other file, by writing to the identity file or its
   directory.
