@@ -22,7 +22,7 @@
 
 use std::{
     fs,
-    io,
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -47,9 +47,9 @@ use zeroize::Zeroizing;
 
 pub const LOG_TARGET: &str = "minotari_application";
 
-const REQUIRED_IDENTITY_PERMS: u32 = 0o100600;
-/// Also accepted on load: an owner-only file the operator has made read-only so it is never rewritten.
-const READ_ONLY_IDENTITY_PERMS: u32 = 0o100400;
+/// Permission bits of a newly written identity file.
+#[cfg(target_family = "unix")]
+const IDENTITY_FILE_MODE: u32 = 0o600;
 
 /// Loads the node identity, or creates a new one if create_id is true
 ///
@@ -114,10 +114,20 @@ where
             }
             Ok(Arc::new(id))
         },
-        Err(IdentityError::InvalidPermissions) => Err(invalid_permissions_error(
-            identity_file.as_ref(),
-            "a new one will be created on next start",
-        )),
+        Err(IdentityError::InvalidPermissions) => Err(invalid_permissions_error(identity_file.as_ref())),
+        Err(
+            e @ (IdentityError::Symlink |
+            IdentityError::HardLinked |
+            IdentityError::WrongOwner { .. } |
+            IdentityError::InsecureDirectory(_)),
+        ) => {
+            let msg = format!(
+                "Node identity file '{}' cannot be trusted: {e}",
+                identity_file.as_ref().display()
+            );
+            error!(target: LOG_TARGET, "{msg}");
+            Err(ExitError::new(ExitCode::ConfigError, msg))
+        },
         Err(IdentityError::NotFile) => {
             let msg = format!(
                 "Node identity path '{}' is not a regular file.",
@@ -286,9 +296,7 @@ fn load_node_identity<P: AsRef<Path>>(
     transport_type: TransportType,
     persist: bool,
 ) -> Result<NodeIdentity, IdentityError> {
-    check_identity_file(&path)?;
-
-    let id_str = Zeroizing::new(fs::read_to_string(path.as_ref())?);
+    let id_str = read_identity_file(path.as_ref())?;
     let id = json5::from_str::<NodeIdentity>(&id_str)?;
 
     let expected_public_key = CommsPublicKey::from_secret_key(id.secret_key());
@@ -421,13 +429,10 @@ fn create_new_node_identity<P: AsRef<Path>>(
 /// ## Returns
 /// Result containing an object on success, string will indicate reason on error
 pub fn load_from_json<P: AsRef<Path>, T: DeserializeOwned>(path: P) -> Result<Option<T>, IdentityError> {
-    if !path.as_ref().exists() {
-        return Ok(None);
-    }
-
-    check_identity_file(&path)?;
-
-    let contents = Zeroizing::new(fs::read_to_string(path)?);
+    let contents = match read_identity_file(path.as_ref()) {
+        Err(IdentityError::NotFound) => return Ok(None),
+        contents => contents?,
+    };
     let object = json5::from_str(&contents)?;
     Ok(Some(object))
 }
@@ -443,10 +448,7 @@ pub fn load_from_json<P: AsRef<Path>, T: DeserializeOwned>(path: P) -> Result<Op
 pub fn load_tor_identity<P: AsRef<Path>>(path: P) -> Result<Option<TorIdentity>, ExitError> {
     match load_from_json(&path) {
         Ok(identity) => Ok(identity),
-        Err(IdentityError::InvalidPermissions) => Err(invalid_permissions_error(
-            path.as_ref(),
-            "a new one, with a new onion address, will be created on next start",
-        )),
+        Err(IdentityError::InvalidPermissions) => Err(invalid_permissions_error(path.as_ref())),
         Err(e) => Err(ExitError::new(
             ExitCode::ConfigError,
             format!(
@@ -515,14 +517,12 @@ fn move_file_no_overwrite(src: &Path, dst: &Path) -> io::Result<()> {
     fs::rename(src, dst)
 }
 
-/// The error returned when an identity file has permissions other than 0600, telling the user how to fix it.
-/// `recreated` describes what happens if the user moves the file aside instead.
-fn invalid_permissions_error(path: &Path, recreated: &str) -> ExitError {
+/// The error returned when an identity file is readable by users other than its owner, telling the user how to fix it.
+fn invalid_permissions_error(path: &Path) -> ExitError {
     ExitError::new(
         ExitCode::ConfigError,
         format!(
-            "{path} has incorrect permissions. You can update the identity file with the correct permissions using \
-             'chmod 600 {path}', or move the identity file aside and {recreated}",
+            "{path} must be readable only by its owner; run `chmod 600 {path}` or `chmod 400 {path}`",
             path = path.to_string_lossy()
         ),
     )
@@ -535,8 +535,9 @@ pub fn serialize_to_json<T: Serialize>(object: &T) -> Result<Zeroizing<String>, 
 }
 
 /// Saves the identity as json at a given path with 0600 file permissions (UNIX-only), creating it if it does not
-/// already exist. A file that already holds exactly these contents is left untouched, and a read-only file is never
-/// replaced (`PermissionDenied`).
+/// already exist. The directory is created 0700 if missing and must be owned by this user and accessible only by them.
+/// An existing file must pass the same symlink, owner and hard link checks as on load. A file that already holds
+/// exactly these contents is left untouched, and a read-only file is never replaced (`PermissionDenied`).
 ///
 /// ## Parameters
 /// `path` - Path to save the file
@@ -546,63 +547,60 @@ pub fn serialize_to_json<T: Serialize>(object: &T) -> Result<Zeroizing<String>, 
 /// Result to check if successful or not, string will indicate reason on error
 pub fn save_as_json<P: AsRef<Path>, T: Serialize>(path: P, object: &T) -> Result<(), IdentityError> {
     let json = serialize_to_json(object)?;
-    if let Some(p) = path.as_ref().parent() &&
-        !p.exists()
-    {
-        fs::create_dir_all(p)?;
-    }
+    let mut dir_builder = fs::DirBuilder::new();
+    dir_builder.recursive(true);
+    #[cfg(target_family = "unix")]
+    std::os::unix::fs::DirBuilderExt::mode(&mut dir_builder, 0o700);
+    dir_builder.create(identity_dir(path.as_ref()))?;
+    check_identity_dir(path.as_ref())?;
     const COMMENT_HEADER: &[u8] =
         b"// This file is generated by the Minotari base node. Any changes will be overwritten.\n";
-    if let Ok(existing) = fs::read(path.as_ref()).map(Zeroizing::new) &&
-        existing.strip_prefix(COMMENT_HEADER) == Some(json.as_bytes())
-    {
-        return Ok(());
-    }
-    if path.as_ref().metadata().is_ok_and(|m| m.permissions().readonly()) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("{} is read-only", path.as_ref().display()),
-        )
-        .into());
+    match open_identity_file(path.as_ref()) {
+        Err(IdentityError::NotFound) => {},
+        Err(e) => return Err(e),
+        Ok((mut file, metadata)) => {
+            let mut existing = Zeroizing::new(Vec::new());
+            if file.read_to_end(&mut existing).is_ok() && existing.strip_prefix(COMMENT_HEADER) == Some(json.as_bytes())
+            {
+                return Ok(());
+            }
+            if metadata.permissions().readonly() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("{} is read-only", path.as_ref().display()),
+                )
+                .into());
+            }
+        },
     }
     write_identity_file(path.as_ref(), COMMENT_HEADER, json.as_bytes())?;
     Ok(())
 }
 
+/// The directory holding the identity file at `path`.
+fn identity_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
 /// Writes the identity file by writing and syncing `<name>.tmp` and renaming it over `path`, so a crash at any point
-/// leaves either the old or the new file, never a partial one. Only mode 0600 and the owner carry over to the new
-/// inode: SELinux/AppArmor labels, POSIX ACLs and other xattrs on the old file are lost, and an immutable
-/// (`chattr +i`) file makes the rename fail.
+/// leaves either the old or the new file, never a partial one. The rename replaces a symlink at `path` rather than
+/// following it. Only mode 0600 carries over to the new inode: SELinux/AppArmor labels, POSIX ACLs and other xattrs on
+/// the old file are lost, and an immutable (`chattr +i`) file makes the rename fail.
 #[cfg(target_family = "unix")]
-fn write_identity_file<P: AsRef<Path>>(path: P, header: &[u8], contents: &[u8]) -> io::Result<()> {
+fn write_identity_file(path: &Path, header: &[u8], contents: &[u8]) -> io::Result<()> {
     // Writers in this process (e.g. the node's Tor callback and bootstrap) share the fixed temp name, so take turns.
     // No cross-process lock: other processes (minotari_peer_sync) load without persisting.
     static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = WRITE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    // Write next to the real file so a symlinked identity is updated rather than replaced by a regular file.
-    let path = match fs::canonicalize(path.as_ref()) {
-        Ok(real) => real,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            // A dangling symlink (e.g. into a secrets dir that is populated on first start) must be followed too.
-            let mut path = path.as_ref().to_path_buf();
-            while fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-                let target = fs::read_link(&path)?;
-                path = path.parent().unwrap_or(Path::new("")).join(target);
-            }
-            path
-        },
-        Err(err) => return Err(err),
-    };
-    let tmp = write_identity_temp_file(&path, header, contents)?;
-    if let Err(err) = fs::rename(&tmp, &path) {
+    let tmp = write_identity_temp_file(path, header, contents)?;
+    if let Err(err) = fs::rename(&tmp, path) {
         let _unused = fs::remove_file(&tmp);
         return Err(err);
     }
     // The new file is already in place, so failing to sync the directory must not be reported as a failed save.
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let dir = identity_dir(path);
     if let Err(err) = fs::File::open(dir).and_then(|d| d.sync_all()) {
         warn!(target: LOG_TARGET, "Could not sync directory '{}' after writing the identity file: {err}", dir.display());
     }
@@ -615,7 +613,7 @@ fn write_identity_file<P: AsRef<Path>>(path: P, header: &[u8], contents: &[u8]) 
 fn write_identity_temp_file(path: &Path, header: &[u8], contents: &[u8]) -> io::Result<PathBuf> {
     use std::{
         io::Write,
-        os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        os::unix::fs::{OpenOptionsExt, PermissionsExt},
     };
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
@@ -625,25 +623,15 @@ fn write_identity_temp_file(path: &Path, header: &[u8], contents: &[u8]) -> io::
         Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
         _ => {},
     }
-    // `mode()` and `chmod` only take the permission bits, so mask off the file type bits.
-    let mode = REQUIRED_IDENTITY_PERMS & 0o7777;
     // `create_new` refuses to follow a symlink planted at the temp path.
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(mode)
+        .mode(IDENTITY_FILE_MODE)
         .open(&tmp)?;
     let result = (|| {
         // `mode()` is reduced by the umask, so set the exact permissions while the file is still empty.
-        file.set_permissions(fs::Permissions::from_mode(mode))?;
-        // The rename installs a new inode, so keep the existing file's owner (e.g. when run via sudo) or the node
-        // may no longer be able to read its own identity. The group is irrelevant at 0600 and an unprivileged owner
-        // may not be allowed to set it, so only a different owner triggers the change.
-        if let Ok(existing) = fs::metadata(path) &&
-            existing.uid() != file.metadata()?.uid()
-        {
-            std::os::unix::fs::fchown(&file, Some(existing.uid()), Some(existing.gid()))?;
-        }
+        file.set_permissions(fs::Permissions::from_mode(IDENTITY_FILE_MODE))?;
         file.write_all(header)?;
         file.write_all(contents)?;
         file.sync_all()
@@ -656,7 +644,7 @@ fn write_identity_temp_file(path: &Path, header: &[u8], contents: &[u8]) -> io::
 }
 
 #[cfg(target_family = "windows")]
-fn write_identity_file<P: AsRef<Path>>(path: P, header: &[u8], contents: &[u8]) -> io::Result<()> {
+fn write_identity_file(path: &Path, header: &[u8], contents: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let mut file = fs::File::create(path)?;
     file.write_all(header)?;
@@ -664,32 +652,98 @@ fn write_identity_file<P: AsRef<Path>>(path: P, header: &[u8], contents: &[u8]) 
     Ok(())
 }
 
-/// Check that the given path exists, is a file and has the correct file permissions (mac/linux only)
-fn check_identity_file<P: AsRef<Path>>(path: P) -> Result<(), IdentityError> {
-    if !path.as_ref().exists() {
-        return Err(IdentityError::NotFound);
-    }
+/// Reads the identity file after checking, on the open file, that only its owner can read or replace it.
+fn read_identity_file(path: &Path) -> Result<Zeroizing<String>, IdentityError> {
+    let (mut file, metadata) = open_identity_file(path)?;
+    check_owner_only_mode(&metadata)?;
+    check_identity_dir(path)?;
+    let mut contents = Zeroizing::new(String::new());
+    file.read_to_string(&mut contents)?;
+    Ok(contents)
+}
 
-    if !path.as_ref().metadata()?.is_file() {
+/// Opens the identity file without following a symlink at `path` and checks the open file, so the file checked is
+/// the one read: a regular file owned by this user with no other hard links (another name for it could be swapped
+/// or written by whoever controls that name).
+#[cfg(target_family = "unix")]
+fn open_identity_file(path: &Path) -> Result<(fs::File, fs::Metadata), IdentityError> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    // O_NONBLOCK keeps a FIFO planted at the path from blocking the open; it has no effect on regular files.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|err| match err.raw_os_error() {
+            Some(libc::ELOOP) => IdentityError::Symlink,
+            _ if err.kind() == io::ErrorKind::NotFound => IdentityError::NotFound,
+            _ => err.into(),
+        })?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Err(IdentityError::NotFile);
     }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if metadata.uid() != euid {
+        return Err(IdentityError::WrongOwner {
+            owner: metadata.uid(),
+            euid,
+        });
+    }
+    if metadata.nlink() != 1 {
+        return Err(IdentityError::HardLinked);
+    }
+    Ok((file, metadata))
+}
 
-    if !has_permissions(&path, REQUIRED_IDENTITY_PERMS)? && !has_permissions(&path, READ_ONLY_IDENTITY_PERMS)? {
+#[cfg(target_family = "windows")]
+fn open_identity_file(path: &Path) -> Result<(fs::File, fs::Metadata), IdentityError> {
+    static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+    WARN_ONCE.call_once(|| {
+        warn!(target: LOG_TARGET, "Identity file permissions are not enforced on this platform");
+    });
+    let metadata = fs::metadata(path).map_err(|err| match err.kind() {
+        io::ErrorKind::NotFound => IdentityError::NotFound,
+        _ => err.into(),
+    })?;
+    if !metadata.is_file() {
+        return Err(IdentityError::NotFile);
+    }
+    Ok((fs::File::open(path)?, metadata))
+}
+
+/// Accepts any owner-only mode, including a read-only 0400 file the operator never wants rewritten.
+#[cfg(target_family = "unix")]
+fn check_owner_only_mode(metadata: &fs::Metadata) -> Result<(), IdentityError> {
+    use std::os::unix::fs::MetadataExt;
+    if metadata.mode() & 0o077 != 0 {
         return Err(IdentityError::InvalidPermissions);
     }
     Ok(())
 }
 
+#[cfg(target_family = "windows")]
+fn check_owner_only_mode(_: &fs::Metadata) -> Result<(), IdentityError> {
+    Ok(())
+}
+
+/// The identity file's directory must be owned by this user and closed to everyone else, or another user could
+/// replace the file or plant a symlink or hard link in its place.
 #[cfg(target_family = "unix")]
-fn has_permissions<P: AsRef<Path>>(path: P, perms: u32) -> io::Result<bool> {
-    use std::os::unix::fs::PermissionsExt;
-    let metadata = fs::metadata(path)?;
-    Ok(metadata.permissions().mode() == perms)
+fn check_identity_dir(path: &Path) -> Result<(), IdentityError> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = identity_dir(path);
+    let metadata = fs::metadata(dir)?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+        return Err(IdentityError::InsecureDirectory(dir.to_path_buf()));
+    }
+    Ok(())
 }
 
 #[cfg(target_family = "windows")]
-fn has_permissions<P: AsRef<Path>>(_: P, _: u32) -> io::Result<bool> {
-    Ok(true)
+fn check_identity_dir(_: &Path) -> Result<(), IdentityError> {
+    Ok(())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -700,6 +754,18 @@ pub enum IdentityError {
     NotFound,
     #[error("Path is not a file")]
     NotFile,
+    #[error("Identity file is a symbolic link; configure the path of the real file instead")]
+    Symlink,
+    #[error("Identity file has more than one hard link")]
+    HardLinked,
+    #[error("Identity file is owned by uid {owner}, not by the current user (uid {euid})")]
+    WrongOwner { owner: u32, euid: u32 },
+    #[error(
+        "Identity directory '{dir}' must be owned by the current user and accessible only by them; run `chmod 700 \
+         {dir}`",
+        dir = .0.display()
+    )]
+    InsecureDirectory(PathBuf),
     #[error("Malformed identity file at line {line}, column {column}")]
     Malformed { line: usize, column: usize },
     #[error("Public key does not match secret key")]
@@ -738,10 +804,21 @@ mod test {
 
     use super::*;
 
-    fn temp_path() -> (tempfile::TempDir, PathBuf) {
+    /// The identity directory must not be accessible by others, which tempfile does not ensure under every umask.
+    fn owner_only_tempdir() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn temp_path() -> (tempfile::TempDir, PathBuf) {
+        let dir = owner_only_tempdir();
         let path = dir.path().join("identity.json");
         (dir, path)
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
     }
 
     #[test]
@@ -751,8 +828,8 @@ mod test {
 
         save_as_json(&path, &"identity").unwrap();
 
-        assert!(has_permissions(&path, REQUIRED_IDENTITY_PERMS).unwrap());
-        check_identity_file(&path).unwrap();
+        assert_eq!(mode(&path), 0o600);
+        read_identity_file(&path).unwrap();
     }
 
     #[test]
@@ -763,7 +840,7 @@ mod test {
 
         save_as_json(&path, &"identity").unwrap();
 
-        assert!(has_permissions(&path, REQUIRED_IDENTITY_PERMS).unwrap());
+        assert_eq!(mode(&path), 0o600);
         let contents = fs::read_to_string(&path).unwrap();
         assert!(contents.ends_with("\"identity\""), "unexpected contents: {contents}");
     }
@@ -789,17 +866,15 @@ mod test {
         assert!(matches!(err.exit_code, ExitCode::ConfigError));
         let details = err.details.unwrap();
         assert!(
-            details.contains(&format!("chmod 600 {}", path.to_string_lossy())),
+            details.contains(&format!(
+                "must be readable only by its owner; run `chmod 600 {path}` or `chmod 400 {path}`",
+                path = path.to_string_lossy()
+            )),
             "expected path and chmod hint, got: {details}"
         );
-
         assert!(
             !details.to_lowercase().contains("delete"),
             "permission error message must not advise deleting the identity file: {details}"
-        );
-        assert!(
-            details.contains("or move the identity file aside"),
-            "permission error message must advise moving the identity file aside: {details}"
         );
 
         // File with strict permissions (0600) succeeds to pass permission gate
@@ -850,7 +925,7 @@ mod test {
 
     #[test]
     fn truncated_identity_file_is_backed_up_and_regenerated_with_error_log() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = owner_only_tempdir();
         let dir = tmp.path();
         let path = dir.join("identity.json");
 
@@ -1049,7 +1124,7 @@ mod test {
 
     #[test]
     fn directory_at_identity_path_returns_exit_error_and_creates_nothing() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = owner_only_tempdir();
         let dir = tmp.path();
         let identity_dir = dir.join("identity.json");
         fs::create_dir_all(&identity_dir).unwrap();
@@ -1078,7 +1153,7 @@ mod test {
 
     #[test]
     fn missing_identity_file_creates_new_without_backup() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = owner_only_tempdir();
         let dir = tmp.path();
         let path = dir.join("identity.json");
 
@@ -1108,7 +1183,7 @@ mod test {
 
     #[test]
     fn failed_backup_rename_in_unwritable_parent_dir_aborts_without_overwriting() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = owner_only_tempdir();
         let dir = tmp.path();
         let path = dir.join("identity.json");
 
@@ -1150,7 +1225,7 @@ mod test {
 
     #[test]
     fn multiple_backups_in_same_second_do_not_overwrite_each_other() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = owner_only_tempdir();
         let dir = tmp.path();
         let path = dir.join("identity.json");
 
@@ -1198,7 +1273,7 @@ mod test {
 
     #[test]
     fn missing_identity_with_eof_on_stdin_creates_identity_while_corrupt_aborts() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = owner_only_tempdir();
         let dir = tmp.path();
         let path = dir.join("identity.json");
 
@@ -1243,7 +1318,7 @@ mod test {
     }
 
     fn fresh_identity_file(signed: bool) -> (tempfile::TempDir, PathBuf, NodeIdentity) {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = owner_only_tempdir();
         let dir = tmp.path();
         let path = dir.join("identity.json");
         let id = NodeIdentity::with_signature_unchecked(
@@ -1296,7 +1371,7 @@ mod test {
             "file must be replaced by rename"
         );
         assert!(!tmp_path(&path).exists(), "no temp file may remain");
-        assert!(has_permissions(&path, REQUIRED_IDENTITY_PERMS).unwrap());
+        assert_eq!(mode(&path), 0o600);
     }
 
     #[test]
@@ -1422,7 +1497,7 @@ mod test {
 
     #[test]
     fn read_only_signed_identity_with_different_formatting_loads_without_writing() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = owner_only_tempdir();
         let path = tmp.path().join("identity.json");
         let id = NodeIdentity::random(
             &mut rand::rng(),
@@ -1445,33 +1520,19 @@ mod test {
     }
 
     #[test]
-    fn symlinked_identity_is_updated_through_the_link() {
-        let (dir, real, id) = fresh_identity_file(false);
+    fn symlink_at_identity_path_is_rejected_on_load_and_save() {
+        let (dir, real, id) = fresh_identity_file(true);
+        let original = fs::read(&real).unwrap();
         let link = dir.path().join("link.json");
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
-        let loaded = load_node_identity(&link, TransportType::Tcp, true).unwrap();
-
-        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
-        assert!(!tmp_path(&link).exists() && !tmp_path(&real).exists());
-        let reloaded = load_node_identity(&real, TransportType::Tcp, false).unwrap();
-        assert_eq!(reloaded.public_key(), id.public_key());
-        assert_eq!(
-            *reloaded.identity_signature_read(),
-            *loaded.identity_signature_read(),
-            "the new signature must be written to the real file"
-        );
-    }
-
-    #[test]
-    fn dangling_symlinked_identity_is_created_at_the_link_target() {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::create_dir_all(tmp.path().join("secrets")).unwrap();
-        let link = tmp.path().join("identity.json");
-        let real = tmp.path().join("secrets").join("identity.json");
-        std::os::unix::fs::symlink("secrets/identity.json", &link).unwrap();
-
-        let id = setup_node_identity(
+        let err = load_node_identity(&link, TransportType::Tcp, true).unwrap_err();
+        assert!(matches!(err, IdentityError::Symlink), "got {err:?}");
+        let err = load_from_json::<_, NodeIdentity>(&link).unwrap_err();
+        assert!(matches!(err, IdentityError::Symlink), "got {err:?}");
+        let err = save_as_json(&link, &"other").unwrap_err();
+        assert!(matches!(err, IdentityError::Symlink), "got {err:?}");
+        let err = setup_node_identity(
             &link,
             Vec::new(),
             true,
@@ -1479,17 +1540,114 @@ mod test {
             TransportType::Tcp,
             true,
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(matches!(err.exit_code, ExitCode::ConfigError));
 
+        // The link target is never truncated or replaced, and the link is not moved aside.
+        assert_eq!(fs::read(&real).unwrap(), original);
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
-        assert!(has_permissions(&real, REQUIRED_IDENTITY_PERMS).unwrap());
-        assert!(!tmp_path(&link).exists() && !tmp_path(&real).exists());
         assert_eq!(
             load_node_identity(&real, TransportType::Tcp, false)
                 .unwrap()
                 .public_key(),
             id.public_key()
         );
+
+        // A dangling symlink is not followed either.
+        let dangling = dir.path().join("dangling.json");
+        std::os::unix::fs::symlink("missing.json", &dangling).unwrap();
+        let err = save_as_json(&dangling, &"other").unwrap_err();
+        assert!(matches!(err, IdentityError::Symlink), "got {err:?}");
+        assert!(!dir.path().join("missing.json").exists());
+    }
+
+    #[test]
+    fn hard_linked_identity_is_rejected_on_load_and_save() {
+        let (dir, path, _id) = fresh_identity_file(true);
+        let original = fs::read(&path).unwrap();
+        fs::hard_link(&path, dir.path().join("other.json")).unwrap();
+
+        let err = load_node_identity(&path, TransportType::Tcp, true).unwrap_err();
+        assert!(matches!(err, IdentityError::HardLinked), "got {err:?}");
+        let err = save_as_json(&path, &"other").unwrap_err();
+        assert!(matches!(err, IdentityError::HardLinked), "got {err:?}");
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn identity_owned_by_another_user_is_rejected() {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            // Only root can give a file to another user.
+            return;
+        }
+        let (_dir, path, _id) = fresh_identity_file(true);
+        std::os::unix::fs::chown(&path, Some(1), None).unwrap();
+
+        let err = load_node_identity(&path, TransportType::Tcp, true).unwrap_err();
+        assert!(
+            matches!(err, IdentityError::WrongOwner { owner: 1, euid: 0 }),
+            "got {err:?}"
+        );
+        let err = save_as_json(&path, &"other").unwrap_err();
+        assert!(matches!(err, IdentityError::WrongOwner { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn only_owner_only_modes_are_accepted() {
+        let (_dir, path, _id) = fresh_identity_file(true);
+        for accepted in [0o400, 0o600] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(accepted)).unwrap();
+            load_node_identity(&path, TransportType::Tcp, false)
+                .unwrap_or_else(|e| panic!("mode {accepted:o} must be accepted: {e:?}"));
+        }
+        for rejected in [0o640, 0o644] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(rejected)).unwrap();
+            let err = load_node_identity(&path, TransportType::Tcp, false).unwrap_err();
+            assert!(
+                matches!(err, IdentityError::InvalidPermissions),
+                "mode {rejected:o}: got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_identity_directory_is_created_owner_only() {
+        let tmp = owner_only_tempdir();
+        let path = tmp.path().join("a").join("b").join("identity.json");
+
+        save_as_json(&path, &"identity").unwrap();
+
+        assert_eq!(mode(&tmp.path().join("a")), 0o700);
+        assert_eq!(mode(&tmp.path().join("a").join("b")), 0o700);
+        assert_eq!(mode(&path), 0o600);
+    }
+
+    #[test]
+    fn existing_identity_directory_accessible_by_others_is_rejected() {
+        let (dir, path, _id) = fresh_identity_file(true);
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let expected = format!("chmod 700 {}", dir.path().display());
+
+        let err = load_node_identity(&path, TransportType::Tcp, true).unwrap_err();
+        assert!(
+            matches!(&err, IdentityError::InsecureDirectory(d) if d == dir.path()),
+            "got {err:?}"
+        );
+        assert!(err.to_string().contains(&expected), "got {err}");
+        let err = save_as_json(dir.path().join("new.json"), &"identity").unwrap_err();
+        assert!(err.to_string().contains(&expected), "got {err}");
+        let err = setup_node_identity(
+            &path,
+            Vec::new(),
+            true,
+            PeerFeatures::COMMUNICATION_NODE,
+            TransportType::Tcp,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.details.unwrap().contains(&expected));
+        assert!(!dir.path().join("new.json").exists());
     }
 
     #[test]
@@ -1563,7 +1721,7 @@ mod test {
     #[test]
     fn read_only_corrupt_identity_is_not_replaced() {
         for corrupt in [b"// corrupt identity\n{broken".as_slice(), b"\xff\xfe{".as_slice()] {
-            let tmp = tempfile::tempdir().unwrap();
+            let tmp = owner_only_tempdir();
             let path = tmp.path().join("identity.json");
             fs::write(&path, corrupt).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();

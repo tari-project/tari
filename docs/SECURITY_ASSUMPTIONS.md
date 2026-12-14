@@ -356,6 +356,24 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   `base_layer/transaction_components` (`consensus_constants`).
 - **Recorded:** 2026-12-14.
 
+### A-IDENTITY-01: The account that runs the node, and whoever can write above the identity directory, are trusted
+
+- **Assumption:** The node and Tor identity files hold secret keys. On Unix the node only accepts an identity file
+  that is a regular file (not a symlink), owned by the process's effective user (root included, with no exemption),
+  with one hard link and no group or other permissions, in a directory owned by that user with no group or other
+  permissions. Every account that runs as that user, and every account that can rename or replace the directories
+  above the identity directory, is trusted. On Windows none of this is checked: the node logs a warning and relies on
+  the operator's file ACLs.
+- **What that means:** Another process running as the same user, or one that can swap an ancestor directory, can read
+  or replace the identity. Running several applications as one user (as the Docker image does with uid 1000) puts
+  them all inside this boundary. On Windows any account the ACLs allow can read or replace the identity.
+- **Not covered:** On Unix, another user must not be able to make the node load an identity they chose, or make it
+  write through a symlink or hard link to truncate or replace some other file, by writing to the identity file or its
+  directory.
+- **Where:** `applications/minotari_app_utilities` (`identity_management`), `applications/minotari_node`,
+  `applications/minotari_peer_sync`.
+- **Recorded:** 2026-12-14.
+
 ## Withdrawn entries
 
 None.

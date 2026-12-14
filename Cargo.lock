@@ -4349,6 +4349,7 @@ dependencies = [
  "dialoguer 0.11.0",
  "futures 0.3.32",
  "json5 1.3.3",
+ "libc",
  "log",
  "minotari_app_grpc",
  "minotari_node_grpc_client",
