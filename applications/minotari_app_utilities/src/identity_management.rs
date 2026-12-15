@@ -468,7 +468,7 @@ pub fn load_tor_identity<P: AsRef<Path>>(path: P, persist: bool) -> Result<Optio
     match identity {
         Ok(identity) => {
             if let Some(id) = &identity {
-                info!(target: LOG_TARGET, "Tor identity loaded with onion service id {}", id.service_id);
+                info!(target: LOG_TARGET, "Tor identity loaded with onion service id {:?}", id.service_id);
             }
             Ok(identity)
         },
@@ -825,14 +825,22 @@ fn check_identity_dir(path: &Path, tighten: bool) -> Result<(), IdentityError> {
             warn!(
                 target: LOG_TARGET,
                 "Identity directory '{}' (mode {mode:04o}) can be listed by group or others and was left unchanged; \
-                 run `chown {euid} {} && chmod 700 {}` as root to silence this",
+                 to silence this, {}",
                 dir.display(),
-                dir.display(),
-                dir.display()
+                dir_fix_hint(dir, euid)
             );
         }
     }
     Ok(())
+}
+
+/// How to make an identity directory private without handing a shared directory (e.g. `/opt`) to the node user.
+fn dir_fix_hint(dir: &Path, euid: u32) -> String {
+    format!(
+        "move the identity files into a directory only this user owns (`mkdir -m 700 <new dir>`), or if '{dir}' is \
+         dedicated to this node, run `chown {euid} '{dir}' && chmod 700 '{dir}'` as root",
+        dir = dir.display()
+    )
 }
 
 /// Whether an identity directory left with this owner and mode (after any tightening) is safe: owned by this user or
@@ -868,8 +876,8 @@ pub enum IdentityError {
     WrongOwner { owner: u32, euid: u32 },
     #[error(
         "Identity directory '{}' (owner uid {owner}, mode {mode:04o}) must be owned by the current user (uid {euid}) \
-         and not writable by group or others; run `chown {euid} {} && chmod 700 {}` as root",
-        dir.display(), dir.display(), dir.display()
+         and not writable by group or others; {}",
+        dir.display(), dir_fix_hint(dir, *euid)
     )]
     InsecureDirectory {
         dir: PathBuf,
@@ -1226,7 +1234,7 @@ mod test {
         for contents in [truncated_after(&saved_json(&tor_id), key), untagged] {
             let (_dir, path) = temp_path();
             write_fixture(&path, &contents);
-            // The Tor loader logs nothing itself; the marker proves the logs were captured at all.
+            // A failed Tor load logs nothing itself; the marker proves the logs were captured at all.
             let (res, logs) = with_captured_logs(|| {
                 info!(target: LOG_TARGET, "capture marker");
                 load_tor_identity(&path, true)
@@ -1961,7 +1969,10 @@ mod test {
             .filter(|(level, _, msg)| *level == Level::Warn && msg.contains("can be listed by group or others"))
             .count();
         assert_eq!(warnings, 1, "{logs:?}");
-        assert!(logs.iter().any(|(_, _, msg)| msg.contains("as root to silence this")));
+        assert!(
+            logs.iter()
+                .any(|(_, _, msg)| msg.contains("to silence this, move the identity files"))
+        );
     }
 
     #[test]
@@ -1994,7 +2005,9 @@ mod test {
         assert_eq!(
             err.to_string(),
             "Identity directory '/data/config' (owner uid 0, mode 0777) must be owned by the current user (uid 1000) \
-             and not writable by group or others; run `chown 1000 /data/config && chmod 700 /data/config` as root"
+             and not writable by group or others; move the identity files into a directory only this user owns \
+             (`mkdir -m 700 <new dir>`), or if '/data/config' is dedicated to this node, run `chown 1000 \
+             '/data/config' && chmod 700 '/data/config'` as root"
         );
     }
 

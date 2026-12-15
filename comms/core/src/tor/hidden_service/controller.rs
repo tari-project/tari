@@ -76,6 +76,8 @@ pub enum HiddenServiceControllerError {
     UnrecognizedAuthenticationMethod(String),
     #[error("Failed to load tor cookie file: {0}")]
     FailedToLoadCookieFile(io::Error),
+    #[error("The Tor identity's service id {expected:?} does not match its private key (Tor reports {actual:?})")]
+    ServiceIdMismatch { expected: String, actual: String },
 }
 
 pub struct HiddenServiceController {
@@ -432,6 +434,14 @@ impl HiddenServiceController {
         match self.identity.clone() {
             Some(identity) => {
                 let resp = self.create_or_reuse_onion(&identity).await?;
+                // The service id is stored next to the key, so a tampered or mismatched file would otherwise make the
+                // node advertise an onion address it does not serve.
+                if resp.service_id != identity.service_id {
+                    return Err(HiddenServiceControllerError::ServiceIdMismatch {
+                        expected: identity.service_id,
+                        actual: resp.service_id,
+                    });
+                }
                 self.identity = Some(TorIdentity {
                     onion_port: resp.onion_port,
                     ..identity
@@ -585,6 +595,38 @@ mod test {
             .expect("identity must be retained on error");
         assert_eq!(retained.service_id, saved_identity.service_id);
         assert_eq!(retained.private_key, saved_identity.private_key);
+    }
+
+    #[tokio::test]
+    async fn identity_with_mismatched_service_id_is_rejected() {
+        let (client_io, server_io) = duplex(1024);
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(server_io);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            reader
+                .get_mut()
+                .write_all(b"250-ServiceID=qigbgbs4ue3ghbupsotgh73cmmkjrin2aprlyxsrnrvpmcmzy3g4wbid\r\n250 OK\r\n")
+                .await
+                .unwrap();
+        });
+
+        let identity = TorIdentity {
+            private_key: PrivateKey::Ed25519V3("saved-key-blob".to_string()),
+            service_id: "someoneelsesserviceid".to_string(),
+            onion_port: 9090,
+        };
+        let (mut controller, _shutdown) = build_test_controller(client_io, Some(identity));
+
+        let err = controller
+            .create_hidden_service_from_identity()
+            .await
+            .err()
+            .expect("a mismatched service id must be rejected");
+        assert!(
+            matches!(err, HiddenServiceControllerError::ServiceIdMismatch { .. }),
+            "unexpected error: {err:?}"
+        );
     }
 
     #[tokio::test]
