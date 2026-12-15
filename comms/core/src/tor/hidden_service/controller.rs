@@ -20,7 +20,14 @@
 // WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 // USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use std::{io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    fs,
+    io,
+    net::SocketAddr,
+    path::{Component, Path, PathBuf, Prefix},
+    sync::Arc,
+    time::Duration,
+};
 
 use futures::{StreamExt, future, future::Either};
 use log::*;
@@ -86,7 +93,8 @@ pub enum HiddenServiceControllerError {
     )]
     ServiceIdMismatch { expected: String, actual: String },
     #[error(
-        "Tor named the cookie file '{}', which is not named 'control_auth_cookie' or 'control.authcookie'; configure \
+        "Tor named the cookie file '{}', which 'auto' does not trust: it must be an absolute, non-symlink \
+         'control_auth_cookie' or 'control.authcookie' file in a directory that only its owner can write; configure \
          'cookie=@<path>' explicitly if this is intended",
         .0.display()
     )]
@@ -106,6 +114,8 @@ pub struct HiddenServiceController {
     proxy_opts: TorProxyOpts,
     reconnect_retry_interval: Duration,
     auth_rejection_warned: bool,
+    /// The cookie file path came from PROTOCOLINFO (`Auto`), so it gets the [check_server_named_cookie_path] checks.
+    cookie_named_by_server: bool,
     shutdown_signal: ShutdownSignal,
 }
 
@@ -134,6 +144,7 @@ impl HiddenServiceController {
             proxy_opts,
             reconnect_retry_interval: DEFAULT_RECONNECT_RETRY_INTERVAL,
             auth_rejection_warned: false,
+            cookie_named_by_server: false,
             shutdown_signal,
         }
     }
@@ -414,15 +425,26 @@ impl HiddenServiceController {
     /// then pinned, so a reconnect never re-runs PROTOCOLINFO detection against whatever now owns the control port.
     async fn authenticate(&mut self) -> Result<(), HiddenServiceControllerError> {
         let auth = match &self.control_server_auth {
-            Authentication::Auto => self.detect_authentication().await?,
+            Authentication::Auto => {
+                self.cookie_named_by_server = true;
+                self.detect_authentication().await?
+            },
             other => other.clone(),
         };
         let wire_auth = match &auth {
-            Authentication::CookieFile(path) => Authentication::CookieBytes(
-                read_cookie_file(path)
-                    .await
-                    .map_err(HiddenServiceControllerError::FailedToLoadCookieFile)?,
-            ),
+            Authentication::CookieFile(path) => {
+                if self.cookie_named_by_server {
+                    let path = path.clone();
+                    tokio::task::spawn_blocking(move || check_server_named_cookie_path(&path))
+                        .await
+                        .map_err(|err| HiddenServiceControllerError::FailedToLoadCookieFile(io::Error::other(err)))??;
+                }
+                Authentication::CookieBytes(
+                    read_cookie_file(path)
+                        .await
+                        .map_err(HiddenServiceControllerError::FailedToLoadCookieFile)?,
+                )
+            },
             other => other.clone(),
         };
         self.client_mut()?.authenticate(&wire_auth).await?;
@@ -566,6 +588,41 @@ impl HiddenServiceController {
             }
         }
     }
+}
+
+/// Checks a cookie path named by the control server. Whoever answers PROTOCOLINFO chooses it, so only a file that
+/// Tor itself would plausibly have written is accepted: an absolute local path, not a symlink, in a directory that
+/// group and others cannot write and that root or the cookie's owner owns. The regular-file and length checks of
+/// `read_cookie_file` still apply.
+fn check_server_named_cookie_path(path: &Path) -> Result<(), HiddenServiceControllerError> {
+    let untrusted = || HiddenServiceControllerError::UntrustedCookieFile(path.to_path_buf());
+    if !path.is_absolute() || is_remote_or_device_path(path) {
+        return Err(untrusted());
+    }
+    let metadata = fs::symlink_metadata(path).map_err(HiddenServiceControllerError::FailedToLoadCookieFile)?;
+    if metadata.file_type().is_symlink() {
+        return Err(untrusted());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // shortcut: comms has no libc/nix to read the effective uid, so a directory owned by the node user but not
+        // by the cookie's owner is refused; add the euid alternative if such a dependency arrives.
+        let dir = fs::metadata(path.parent().ok_or_else(untrusted)?)
+            .map_err(HiddenServiceControllerError::FailedToLoadCookieFile)?;
+        if dir.mode() & 0o022 != 0 || (dir.uid() != 0 && dir.uid() != metadata.uid()) {
+            return Err(untrusted());
+        }
+    }
+    Ok(())
+}
+
+/// True for Windows UNC, verbatim UNC and device paths, which can reach other hosts or devices.
+fn is_remote_or_device_path(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix)) if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    )
 }
 
 fn next_retry_interval(current: Duration) -> Duration {
@@ -1151,6 +1208,67 @@ mod test {
         let err = ctl.reinitialize_after_reconnect().await.unwrap_err();
         assert!(matches!(err, HiddenServiceControllerError::FailedToLoadCookieFile(_)));
         assert!(ctl.auth_rejection_warned);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_refuses_symlinked_cookie_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let real_cookie = temp_dir.path().join("real_cookie");
+        let cookie = [0x12u8; 32];
+        fs::write(&real_cookie, cookie).unwrap();
+        let cookie_path = temp_dir.path().join("control_auth_cookie");
+        std::os::unix::fs::symlink(&real_cookie, &cookie_path).unwrap();
+
+        let (server, _add_onion_rx) = MockControlServer::spawn(cookie, cookie_path.clone()).await;
+        let shutdown = Shutdown::new();
+        let ctl = build_reconnect_test_controller(server.addr.clone(), Authentication::Auto, shutdown.to_signal());
+
+        let err = ctl.create_hidden_service().await.err().unwrap();
+        assert!(
+            matches!(&err, HiddenServiceControllerError::UntrustedCookieFile(path) if *path == cookie_path),
+            "unexpected error: {err:?}"
+        );
+        let commands = server.recorded_commands().await;
+        assert!(commands.iter().all(|cmd| !cmd.starts_with("AUTH")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_named_cookie_in_a_shared_directory_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cookie_path = temp_dir.path().join("control_auth_cookie");
+        fs::write(&cookie_path, [0x34u8; 32]).unwrap();
+        check_server_named_cookie_path(&cookie_path).unwrap();
+
+        for mode in [0o777, 0o720, 0o702] {
+            fs::set_permissions(temp_dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+            let err = check_server_named_cookie_path(&cookie_path).unwrap_err();
+            assert!(matches!(err, HiddenServiceControllerError::UntrustedCookieFile(_)));
+        }
+        fs::set_permissions(temp_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn server_named_cookie_must_be_an_absolute_path() {
+        let err = check_server_named_cookie_path(Path::new("control_auth_cookie")).unwrap_err();
+        assert!(matches!(err, HiddenServiceControllerError::UntrustedCookieFile(_)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remote_and_device_paths_are_detected() {
+        assert!(is_remote_or_device_path(Path::new(
+            r"\\server\share\control_auth_cookie"
+        )));
+        assert!(is_remote_or_device_path(Path::new(
+            r"\\?\UNC\server\share\control_auth_cookie"
+        )));
+        assert!(is_remote_or_device_path(Path::new(r"\\.\pipe\control_auth_cookie")));
+        assert!(!is_remote_or_device_path(Path::new(r"C:\tor\control_auth_cookie")));
+        assert!(!is_remote_or_device_path(Path::new(r"\\?\C:\tor\control_auth_cookie")));
     }
 
     #[test]

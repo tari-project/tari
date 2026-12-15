@@ -397,20 +397,29 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
 ### A-TOR-01: The Tor control port the node is configured with is the operator's Tor
 
 - **Assumption:** The Tor control server at `tor.control_address` is the operator's own Tor, reached over loopback or
-  a unix socket. The node sends it `ADD_ONION` with the onion service private key in plaintext, and trusts it to
-  report the SOCKS address. With `tor.allow_non_loopback_control_address = true` the operator also vouches for the
-  network path to a remote control port.
-- **What that means:** Whoever answers on the control port with valid authentication learns the onion private key and
-  can impersonate the node's onion address or point it at another SOCKS proxy. With `control_auth = "none"` (or `Auto`
-  against a Tor that offers `NULL`) any local process that can bind the port before Tor does is trusted.
-- **Not covered:** Cookie bytes must never be sent over the control connection: cookie authentication is SAFECOOKIE
-  only, and a server whose `SERVERHASH` does not prove it knows the cookie is refused before `AUTHENTICATE`. `Auto`
-  must not read any file the server names other than a regular file called `control_auth_cookie` or
-  `control.authcookie` (Debian/Ubuntu packaged Tor) of exactly 32 bytes, and must not fall back to plain `COOKIE` or
-  `HASHEDPASSWORD`. After the first successful authentication the detected method
-  is pinned, so a process that takes over the port after a Tor restart cannot make the node re-detect or read a new
-  path. A non-loopback `control_address` is refused unless explicitly allowed. A control password containing CR or LF
-  is rejected, so it cannot inject control commands.
+  a unix socket. The node sends it `ADD_ONION` with the onion service private key in plaintext and, at startup, takes
+  the SOCKS address from it. With `tor.allow_non_loopback_control_address = true` the operator also vouches for the
+  network path to a remote control port. The node only authenticates the server with SAFECOOKIE against a cookie the
+  server cannot choose: `cookie=@<path>` or `cookie=<hex>`.
+- **What that means:** In every other mode, whoever answers on the control port is trusted: password authentication
+  (including the libtor default on unix, a password on a loopback TCP port that is probed and then bound, so another
+  process can take the port in between), `none`, and the first contact under `auto`. That party learns the onion
+  private key, can supply the SOCKS address at startup, and on a first run (no persisted Tor identity) the key it
+  generates through `ADD_ONION` is the one the node persists. `auto` is trust on first use at every process start,
+  because the pinned method is held in memory only. Even with the cookie path checks below, a process holding the
+  port can name the legitimate cookie of another Tor instance that the node user can read and relay the SAFECOOKIE
+  exchange to that Tor, since SAFECOOKIE has no channel binding. Operators who need the server authenticated should set
+  `cookie=@<path>` or use a unix-socket control port. Moving libtor to a unix socket with cookie authentication is a
+  known follow-up.
+- **Not covered:** Cookie bytes are never sent over the control connection: cookie authentication is SAFECOOKIE only,
+  and a server whose `SERVERHASH` does not prove it knows the cookie is refused before `AUTHENTICATE`. `auto` does
+  not fall back to plain `COOKIE` or `HASHEDPASSWORD`, and reads a server-named cookie file only if the path is
+  absolute (not a Windows UNC or device path), is not a symlink, is named `control_auth_cookie` or
+  `control.authcookie`, and is a regular file of exactly 32 bytes. On unix its directory must also not be writable by
+  group or others and must be owned by root or by the cookie file's owner. After the first successful authentication
+  the detected method is pinned, so a process that takes over the port after a Tor restart cannot make the node
+  re-detect or read a new path. A non-loopback `control_address` is refused unless explicitly allowed. A control
+  password containing CR or LF is rejected, so it cannot inject control commands.
 - **Where:** `comms/core/src/tor`, `base_layer/p2p` (`tor_authentication.rs`, `transport.rs`, `initialization.rs`),
   `infrastructure/libtor`.
 - **Recorded:** 2026-12-14, in the pull request that added SAFECOOKIE and pinned Tor control authentication.

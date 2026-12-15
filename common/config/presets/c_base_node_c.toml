@@ -287,6 +287,7 @@ listener_self_liveness_check_interval = 15
 #tor.socks_address_override =
 # Authentication to use for the tor control server (default = "auto")
 #tor.control_auth = "auto" # or "password=xxxxxx", "cookie=@<path>" or "cookie=<64 hex chars>"
+# "auto" trusts whichever process answers on the control port at startup; for a hardened setup use "cookie=@<path>".
 # The onion port to use.
 #tor.onion_port = 18141
 # When these peer addresses are encountered when dialing another peer, the tor proxy is bypassed and the connection is
