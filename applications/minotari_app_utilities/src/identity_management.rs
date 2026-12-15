@@ -777,8 +777,8 @@ fn check_owner_only_mode(_: &fs::Metadata) -> Result<(), IdentityError> {
 
 /// Another user able to write the identity file's directory could replace the file or plant a symlink or hard link
 /// in its place. With `tighten` (only for a process that writes the identity), a directory owned by this user is
-/// tightened to 0700. Otherwise, or if that fails (e.g. a fixed-mode filesystem), the directory is accepted only if it
-/// is owned by this user or root and no one else can write to it.
+/// made owner-only (0700, keeping setgid and sticky bits where allowed). Otherwise, or if that fails (e.g. a fixed-mode
+/// filesystem), the directory is accepted only if it is owned by this user or root and no one else can write to it.
 #[cfg(target_family = "unix")]
 fn check_identity_dir(path: &Path, tighten: bool) -> Result<(), IdentityError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -790,15 +790,19 @@ fn check_identity_dir(path: &Path, tighten: bool) -> Result<(), IdentityError> {
     if tighten && metadata.uid() == euid && original_mode & 0o077 != 0 {
         // Keep setgid and sticky bits; only the group and other permissions are removed.
         let tightened = original_mode & !0o077 | 0o700;
-        match fs::set_permissions(dir, fs::Permissions::from_mode(tightened)).and_then(|()| fs::metadata(dir)) {
+        // macOS/BSD refuse to keep setgid unless the user is in the directory's group, so fall back to plain 0700.
+        match fs::set_permissions(dir, fs::Permissions::from_mode(tightened))
+            .or_else(|_| fs::set_permissions(dir, fs::Permissions::from_mode(0o700)))
+            .and_then(|()| fs::metadata(dir))
+        {
             Ok(m) if m.mode() & 0o077 == 0 => {
                 if original_mode & 0o022 == 0 {
-                    warn!(target: LOG_TARGET, "Tightened permissions of identity directory '{}' to 0700", dir.display());
+                    warn!(target: LOG_TARGET, "Made identity directory '{}' owner-only (0700)", dir.display());
                 } else {
                     warn!(
                         target: LOG_TARGET,
                         "Identity directory '{}' was writable by group or others (mode {original_mode:04o}) and has \
-                         been tightened to 0700; its contents may have been changed by another user - verify that the \
+                         been made owner-only (0700); its contents may have been changed by another user - verify that the \
                          identity files in it are the ones you expect.",
                         dir.display()
                     );
@@ -842,7 +846,8 @@ fn dir_fix_hint(dir: &Path, euid: u32) -> String {
         "as the node user, `mkdir -m 700 <new dir>`, move the identity files there and point `identity_file` / \
          `tor_identity_file` at it, or if '{dir}' is dedicated to this node, run `chown {euid} '{dir}' && chmod 700 \
          '{dir}'` as root",
-        dir = absolute_path(dir).display()
+        // The kernel resolved `..` after any symlink, so name the directory it actually checked.
+        dir = fs::canonicalize(dir).unwrap_or_else(|_| absolute_path(dir)).display()
     )
 }
 
@@ -1915,10 +1920,7 @@ mod test {
     #[test]
     fn existing_identity_directory_accessible_by_others_is_tightened() {
         let (dir, path, id) = fresh_identity_file(true);
-        let readable = format!(
-            "Tightened permissions of identity directory '{}' to 0700",
-            dir.path().display()
-        );
+        let readable = format!("Made identity directory '{}' owner-only (0700)", dir.path().display());
         let writable = format!("Identity directory '{}' was writable", dir.path().display());
         for (loose, expect_writable) in [(0o755, false), (0o777, true)] {
             fs::set_permissions(dir.path(), fs::Permissions::from_mode(loose)).unwrap();
@@ -1966,6 +1968,22 @@ mod test {
         load_node_identity(&path, TransportType::Tcp, true).unwrap();
 
         assert_eq!(mode(dir.path()), 0o1700);
+    }
+
+    #[test]
+    fn fix_hint_names_the_directory_the_kernel_resolves() {
+        let tmp = owner_only_tempdir();
+        let real = tmp.path().join("a");
+        fs::create_dir_all(real.join("b")).unwrap();
+        std::os::unix::fs::symlink(real.join("b"), tmp.path().join("link")).unwrap();
+
+        // `link/..` is `a` to the kernel but `tmp` to a lexical clean-up.
+        let hint = dir_fix_hint(&tmp.path().join("link").join(".."), 1000);
+
+        assert!(
+            hint.contains(&format!("'{}'", fs::canonicalize(&real).unwrap().display())),
+            "{hint}"
+        );
     }
 
     #[test]
