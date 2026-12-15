@@ -4,7 +4,7 @@
 #![cfg(unix)]
 
 use std::{
-    fs,
+    fs::{self, File},
     path::Path,
     process::{Child, Command, Stdio},
     thread,
@@ -33,7 +33,17 @@ fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
     false
 }
 
-fn spawn_node(base_path: &Path, network: &str, watch: Option<&str>) -> Child {
+/// Kills and reaps the node if the test panics, so a failure does not leave it running.
+struct NodeGuard(Child);
+
+impl Drop for NodeGuard {
+    fn drop(&mut self) {
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
+}
+
+fn spawn_node(base_path: &Path, stdout_file: &Path, network: &str, watch: Option<&str>) -> NodeGuard {
     // With the `dhat-heap` feature the node writes its heap profile into the working directory on exit.
     let init = Command::new(env!("CARGO_BIN_EXE_minotari_node"))
         .current_dir(base_path)
@@ -61,51 +71,39 @@ fn spawn_node(base_path: &Path, network: &str, watch: Option<&str>) -> Child {
             "-p",
             "base_node.http_wallet_query_service.listen_ip=127.0.0.1",
         ])
-        .stdout(Stdio::null())
+        .stdout(File::create(stdout_file).unwrap())
         .stderr(Stdio::null());
     if let Some(line) = watch {
         cmd.args(["--watch", line]);
     }
-    cmd.spawn().expect("failed to spawn minotari_node")
+    NodeGuard(cmd.spawn().expect("failed to spawn minotari_node"))
 }
 
 fn assert_sigint_shuts_down(watch: Option<&str>) {
     let network = test_network();
     let temp_dir = tempdir().unwrap();
-    let mut node = spawn_node(temp_dir.path(), &network, watch);
+    let stdout_file = temp_dir.path().join("stdout.txt");
+    let mut node = spawn_node(temp_dir.path(), &stdout_file, &network, watch);
 
-    let log_file = temp_dir
-        .path()
-        .join(&network)
-        .join("log")
-        .join("base_node")
-        .join("base_layer.log");
+    // Printed once the CLI loop has taken over SIGINT.
     let started = wait_until(Duration::from_secs(120), || {
-        fs::read_to_string(&log_file).is_ok_and(|log| log.contains("Minotari base node has STARTED"))
+        fs::read_to_string(&stdout_file).is_ok_and(|out| out.contains("Node started in non-interactive mode"))
     });
-    if !started {
-        node.kill().ok();
-        panic!("node did not start");
-    }
-    // Let the CLI loop install its Ctrl-C listener; a SIGINT before that terminates the process by default.
-    thread::sleep(Duration::from_secs(2));
+    assert!(started, "node did not start");
 
     let kill = Command::new("kill")
-        .args(["-INT", &node.id().to_string()])
+        .args(["-INT", &node.0.id().to_string()])
         .status()
         .unwrap();
     assert!(kill.success());
 
     let mut status = None;
     wait_until(Duration::from_secs(60), || {
-        status = node.try_wait().unwrap();
+        status = node.0.try_wait().unwrap();
         status.is_some()
     });
-    if status.is_none() {
-        node.kill().ok();
-        panic!("node ignored SIGINT in non-interactive mode");
-    }
-    assert!(status.unwrap().success(), "node exited with {status:?}");
+    let status = status.expect("node ignored SIGINT in non-interactive mode");
+    assert!(status.success(), "node exited with {status:?}");
 }
 
 #[test]

@@ -41,7 +41,7 @@ mod utils;
 
 mod http;
 mod xmrig_proxy;
-use std::{process, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use commands::{cli_loop::CliLoop, command::CommandContext};
 use futures::FutureExt;
@@ -68,7 +68,6 @@ use tari_comms::{NodeIdentity, multiaddr::Multiaddr, utils::multiaddr::multiaddr
 use tari_core::base_node::{StateMachineHandle, state_machine_service::states::StatusInfo};
 use tari_shutdown::{Shutdown, ShutdownSignal};
 use tokio::{
-    signal,
     task::{self, JoinHandle},
     time::timeout,
 };
@@ -335,9 +334,7 @@ pub async fn run_base_node_with_cli(
     }
 
     let main_loop = CliLoop::new(context, cli.watch, cli.non_interactive_mode);
-    if cli.non_interactive_mode {
-        println!("Node started in non-interactive mode (pid = {})", process::id());
-    } else {
+    if !cli.non_interactive_mode {
         info!(
             target: LOG_TARGET,
             "Node has been successfully configured and initialized. Starting CLI loop."
@@ -352,16 +349,7 @@ pub async fn run_base_node_with_cli(
 
     info!(target: LOG_TARGET, "Minotari base node has STARTED");
     main_loop.cli_loop(cli.disable_splash_screen).await;
-    tokio::select! {
-        _ = ctx.wait_for_shutdown() => {},
-        // The CLI loop's Ctrl-C listener keeps SIGINT from terminating the process, so a repeat interrupt during a
-        // stuck shutdown is the user's only way out short of SIGKILL.
-        _ = signal::ctrl_c() => {
-            warn!(target: LOG_TARGET, "Second interrupt received during shutdown. Exiting immediately.");
-            println!("Forced exit.");
-            process::exit(130);
-        },
-    }
+    ctx.wait_for_shutdown().await;
 
     println!("Goodbye!");
     Ok(())

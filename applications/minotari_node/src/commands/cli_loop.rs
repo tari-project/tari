@@ -1,7 +1,7 @@
 // Copyright 2022 The Tari Project
 // SPDX-License-Identifier: BSD-3-Clause
 
-use std::{io, time::Duration};
+use std::{io, process, time::Duration};
 
 use crossterm::{
     cursor,
@@ -181,6 +181,9 @@ impl CliLoop {
     async fn watch_loop_non_interactive(&mut self) {
         if let Some(command) = self.watch_task.take() {
             let mut interrupt = signal::ctrl_c().fuse().boxed();
+            // The SIGINT handler is only installed on first poll; until then Ctrl-C kills the process outright.
+            self.done = (&mut interrupt).now_or_never().is_some();
+            println!("Node started in non-interactive mode (pid = {})", process::id());
             let config = &self.context.config;
             let line = command.line();
             let interval = command

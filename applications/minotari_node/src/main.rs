@@ -76,6 +76,7 @@ use std::{
     path::Path,
     process,
     sync::Arc,
+    thread,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -87,7 +88,7 @@ use tari_common::{display_path, exit_codes::ExitError, initialize_logging, load_
 use tari_comms::peer_manager::PeerFeatures;
 #[cfg(all(unix, feature = "libtor"))]
 use tari_libtor::tor::Tor;
-use tari_shutdown::Shutdown;
+use tari_shutdown::{Shutdown, ShutdownSignal};
 #[cfg(feature = "dhat-heap")]
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
@@ -266,10 +267,36 @@ fn main_inner() -> Result<(), ExitError> {
         );
     }
 
+    spawn_force_exit_on_interrupt_during_shutdown(shutdown.to_signal());
+
     // Run the base node
     runtime.block_on(run_base_node_with_cli(node_identity, Arc::new(config), cli, shutdown))?;
 
     Ok(())
+}
+
+/// Once shutdown has started, a further Ctrl-C exits the process immediately. The CLI loop's Ctrl-C listener stops
+/// SIGINT from terminating the process, so without this a stuck shutdown (including the main runtime's drop, which
+/// waits on blocking tasks) could only be ended with SIGKILL. It runs on its own thread and runtime so it outlives the
+/// main runtime.
+fn spawn_force_exit_on_interrupt_during_shutdown(shutdown_signal: ShutdownSignal) {
+    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            warn!(target: LOG_TARGET, "Could not start the forced-exit Ctrl-C listener: {err}");
+            return;
+        },
+    };
+    thread::spawn(move || {
+        runtime.block_on(async {
+            shutdown_signal.await;
+            if tokio::signal::ctrl_c().await.is_ok() {
+                warn!(target: LOG_TARGET, "Second interrupt received during shutdown. Exiting immediately.");
+                println!("Forced exit.");
+                process::exit(130);
+            }
+        })
+    });
 }
 
 fn home_fallback_in_use(fallback_dir: &Path, cli_base_path: &Path) -> bool {
