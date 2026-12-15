@@ -187,33 +187,39 @@ impl CliLoop {
                 .interval
                 .map(Duration::from_secs)
                 .unwrap_or(config.base_node.status_line_interval);
-            if let Err(err) = self.context.handle_command_str(line).await {
-                println!("Wrong command to watch `{line}`. Failed with: {err}");
-            } else {
-                while !self.done {
-                    let interval = time::sleep(interval);
-                    tokio::select! {
-                        _ = interval => {
-                            if let Err(err) = self.context.handle_command_str(line).await {
-                                println!("Watched command `{line}` failed: {err}");
-                            } else {
-                                let args: Result<Args, _> = line.parse();
-                                if let Ok(command) = args
-                                    && command.is_quit()
-                                {
-                                    self.done = true;
-                                }
+            // A bad watch command only disables the status output; the node keeps running until interrupted.
+            let watching = match self.context.handle_command_str(line).await {
+                Ok(_) => true,
+                Err(err) => {
+                    println!("Wrong command to watch `{line}`. Failed with: {err}");
+                    false
+                },
+            };
+            while !self.done {
+                tokio::select! {
+                    _ = time::sleep(interval), if watching => {
+                        if let Err(err) = self.context.handle_command_str(line).await {
+                            println!("Watched command `{line}` failed: {err}");
+                        } else {
+                            let args: Result<Args, _> = line.parse();
+                            if let Ok(command) = args
+                                && command.is_quit()
+                            {
+                                self.done = true;
                             }
-                            continue;
-                        },
-                        _ = &mut interrupt => {
-                            break;
-                        },
-                        _ = self.shutdown_signal.wait() => {
-                            self.done = true;
                         }
+                    },
+                    _ = &mut interrupt => {
+                        println!("Interrupt received. Shutting down... (press Ctrl-C again to force exit)");
+                        self.done = true;
+                    },
+                    _ = self.shutdown_signal.wait() => {
+                        self.done = true;
                     }
                 }
+            }
+            if !self.shutdown_signal.is_triggered() {
+                self.context.shutdown.trigger();
             }
         }
     }

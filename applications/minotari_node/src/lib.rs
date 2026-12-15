@@ -68,6 +68,7 @@ use tari_comms::{NodeIdentity, multiaddr::Multiaddr, utils::multiaddr::multiaddr
 use tari_core::base_node::{StateMachineHandle, state_machine_service::states::StatusInfo};
 use tari_shutdown::{Shutdown, ShutdownSignal};
 use tokio::{
+    signal,
     task::{self, JoinHandle},
     time::timeout,
 };
@@ -351,7 +352,16 @@ pub async fn run_base_node_with_cli(
 
     info!(target: LOG_TARGET, "Minotari base node has STARTED");
     main_loop.cli_loop(cli.disable_splash_screen).await;
-    ctx.wait_for_shutdown().await;
+    tokio::select! {
+        _ = ctx.wait_for_shutdown() => {},
+        // The CLI loop's Ctrl-C listener keeps SIGINT from terminating the process, so a repeat interrupt during a
+        // stuck shutdown is the user's only way out short of SIGKILL.
+        _ = signal::ctrl_c() => {
+            warn!(target: LOG_TARGET, "Second interrupt received during shutdown. Exiting immediately.");
+            println!("Forced exit.");
+            process::exit(130);
+        },
+    }
 
     println!("Goodbye!");
     Ok(())
