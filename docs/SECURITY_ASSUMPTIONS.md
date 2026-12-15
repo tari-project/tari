@@ -427,8 +427,9 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   make the node re-detect, read a new path or send `ADD_ONION` to it. Control-port replies are bounded: 64 KiB per
   line and 1 MiB per reply, whether a `250+` body or a run of `250-` lines, with every line (empty ones included)
   charged a fixed overhead. A reply over the limit drops the connection. At most 4 replies are queued for the client
-  (reading pauses when the queue is full), so one connection holds roughly 5 MiB of reply data at most and the server
-  cannot exhaust memory before it is authenticated. Credentials and onion keys are redacted from trace logs. A non-loopback `control_address` is refused unless explicitly allowed. A
+  (reading pauses when the queue is full), and events keep only a short name, so one connection holds a few MiB of
+  reply data at most (the queued replies, one being assembled and the one the client is reading) and the server
+  cannot exhaust memory before it is authenticated. Malformed lines are logged truncated. Credentials and onion keys are redacted from trace logs. A non-loopback `control_address` is refused unless explicitly allowed. A
   control password containing CR or LF is rejected, so it cannot inject control commands.
 - **Where:** `comms/core/src/tor`, `base_layer/p2p` (`tor_authentication.rs`, `transport.rs`, `initialization.rs`),
   `infrastructure/libtor`.

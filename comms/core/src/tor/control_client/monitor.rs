@@ -195,9 +195,11 @@ fn redact(line: &str) -> Cow<'_, str> {
 }
 
 fn log_server_response_error<E: fmt::Debug>(err: E) {
-    error!(
+    // The error can carry the rest of the server's line (up to 64 KiB), so only a short prefix is logged.
+    let err: String = format!("{err:?}").chars().take(128).collect();
+    warn!(
         target: LOG_TARGET,
-        "Error processing response from tor control server: '{err:?}'"
+        "Error processing response from tor control server: '{err}'"
     );
 }
 
