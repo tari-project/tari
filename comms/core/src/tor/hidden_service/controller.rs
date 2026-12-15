@@ -412,10 +412,7 @@ impl HiddenServiceController {
         })?);
         // Anyone who can listen on the control port can name any file here; limiting the name keeps a squatter from
         // using the node to read arbitrary files.
-        if cookie_path
-            .file_name()
-            .is_none_or(|name| TOR_COOKIE_FILE_NAMES.iter().all(|allowed| name != *allowed))
-        {
+        if !has_allowed_cookie_name(&cookie_path) {
             return Err(HiddenServiceControllerError::UntrustedCookieFile(cookie_path));
         }
         Ok(Authentication::CookieFile(cookie_path))
@@ -424,18 +421,19 @@ impl HiddenServiceController {
     /// Authenticates with the configured method. `Auto` is detected on the first successful authentication only and
     /// then pinned, so a reconnect never re-runs PROTOCOLINFO detection against whatever now owns the control port.
     async fn authenticate(&mut self) -> Result<(), HiddenServiceControllerError> {
-        let auth = match &self.control_server_auth {
+        let mut auth = match &self.control_server_auth {
             Authentication::Auto => {
                 self.cookie_named_by_server = true;
                 self.detect_authentication().await?
             },
             other => other.clone(),
         };
-        let wire_auth = match &auth {
+        let wire_auth = match &mut auth {
             Authentication::CookieFile(path) => {
                 if self.cookie_named_by_server {
-                    let path = path.clone();
-                    tokio::task::spawn_blocking(move || check_server_named_cookie_path(&path))
+                    // The checked (canonical) path is the one read now and pinned for reconnects.
+                    let named = path.clone();
+                    *path = tokio::task::spawn_blocking(move || check_server_named_cookie_path(&named))
                         .await
                         .map_err(|err| HiddenServiceControllerError::FailedToLoadCookieFile(io::Error::other(err)))??;
                 }
@@ -590,11 +588,13 @@ impl HiddenServiceController {
     }
 }
 
-/// Checks a cookie path named by the control server. Whoever answers PROTOCOLINFO chooses it, so this limits which
-/// files the node will read and use as HMAC key material: an absolute local path, not a symlink, in a directory that
-/// group and others cannot write and that root or the cookie's owner owns. It does not prove the file belongs to the
-/// real Tor. The regular-file and length checks of `read_cookie_file` still apply.
-fn check_server_named_cookie_path(path: &Path) -> Result<(), HiddenServiceControllerError> {
+/// Checks a cookie path named by the control server and returns the path to read and pin. Whoever answers
+/// PROTOCOLINFO chooses it, so this limits which files the node will read and use as HMAC key material: an absolute
+/// local path whose file is not a symlink. On unix the path is canonicalised so no intermediate symlink can later
+/// redirect it, the cookie's directory must not be writable by group or others, and every ancestor must be owned by
+/// root or the cookie's owner and be writable by group or others only if sticky. It does not prove the file belongs
+/// to the real Tor. The regular-file and length checks of `read_cookie_file` still apply.
+fn check_server_named_cookie_path(path: &Path) -> Result<PathBuf, HiddenServiceControllerError> {
     let untrusted = || HiddenServiceControllerError::UntrustedCookieFile(path.to_path_buf());
     if !path.is_absolute() || is_remote_or_device_path(path) {
         return Err(untrusted());
@@ -606,15 +606,31 @@ fn check_server_named_cookie_path(path: &Path) -> Result<(), HiddenServiceContro
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        // shortcut: comms has no libc/nix to read the effective uid, so a directory owned by the node user but not
-        // by the cookie's owner is refused; add the euid alternative if such a dependency arrives.
-        let dir = fs::metadata(path.parent().ok_or_else(untrusted)?)
-            .map_err(HiddenServiceControllerError::FailedToLoadCookieFile)?;
-        if dir.mode() & 0o022 != 0 || (dir.uid() != 0 && dir.uid() != metadata.uid()) {
+        let canonical = fs::canonicalize(path).map_err(HiddenServiceControllerError::FailedToLoadCookieFile)?;
+        if !has_allowed_cookie_name(&canonical) {
             return Err(untrusted());
         }
+        // shortcut: comms has no libc/nix to read the effective uid, so a directory owned by the node user but not
+        // by the cookie's owner is refused; add the euid alternative if such a dependency arrives.
+        for (depth, dir) in canonical.ancestors().skip(1).enumerate() {
+            let dir_metadata =
+                fs::symlink_metadata(dir).map_err(HiddenServiceControllerError::FailedToLoadCookieFile)?;
+            let shared = dir_metadata.mode() & 0o022 != 0;
+            let sticky = dir_metadata.mode() & 0o1000 != 0;
+            let owner_ok = dir_metadata.uid() == 0 || dir_metadata.uid() == metadata.uid();
+            if !owner_ok || (shared && (depth == 0 || !sticky)) {
+                return Err(untrusted());
+            }
+        }
+        Ok(canonical)
     }
-    Ok(())
+    #[cfg(not(unix))]
+    Ok(path.to_path_buf())
+}
+
+fn has_allowed_cookie_name(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| TOR_COOKIE_FILE_NAMES.iter().any(|allowed| name == *allowed))
 }
 
 /// True for Windows UNC, verbatim UNC and device paths, which can reach other hosts or devices.
@@ -1251,6 +1267,51 @@ mod test {
             assert!(matches!(err, HiddenServiceControllerError::UntrustedCookieFile(_)));
         }
         fs::set_permissions(temp_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_pins_the_canonical_cookie_path() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let real_dir = temp_dir.path().join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        let cookie = [0x21u8; 32];
+        fs::write(real_dir.join("control_auth_cookie"), cookie).unwrap();
+        let link = temp_dir.path().join("current");
+        std::os::unix::fs::symlink(&real_dir, &link).unwrap();
+
+        let (server, _add_onion_rx) = MockControlServer::spawn(cookie, link.join("control_auth_cookie")).await;
+        let shutdown = Shutdown::new();
+        let mut ctl = build_reconnect_test_controller(server.addr.clone(), Authentication::Auto, shutdown.to_signal());
+        ctl.connect().await.unwrap();
+        ctl.authenticate().await.unwrap();
+
+        let canonical = fs::canonicalize(&real_dir).unwrap().join("control_auth_cookie");
+        assert_eq!(ctl.control_server_auth, Authentication::CookieFile(canonical));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_named_cookie_under_a_shared_ancestor_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let shared = temp_dir.path().join("shared");
+        let cookie_dir = shared.join("tor");
+        fs::create_dir_all(&cookie_dir).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&cookie_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let cookie_path = cookie_dir.join("control_auth_cookie");
+        fs::write(&cookie_path, [0x56u8; 32]).unwrap();
+        check_server_named_cookie_path(&cookie_path).unwrap();
+
+        // A writable ancestor lets others swap the cookie's directory; sticky (like /tmp) prevents that.
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        let err = check_server_named_cookie_path(&cookie_path).unwrap_err();
+        assert!(matches!(err, HiddenServiceControllerError::UntrustedCookieFile(_)));
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+        check_server_named_cookie_path(&cookie_path).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]

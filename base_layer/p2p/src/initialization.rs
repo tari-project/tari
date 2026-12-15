@@ -92,6 +92,8 @@ use crate::{
 };
 
 const LOG_TARGET: &str = "p2p::initialization";
+/// How long startup waits for the Tor control port to connect and authenticate.
+const TOR_CONTROL_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// ProtocolId for minotari messaging protocol
 pub static MESSAGING_PROTOCOL_ID: ProtocolId = ProtocolId::from_static(b"t/msg/0.1");
@@ -128,6 +130,8 @@ pub enum CommsInitializationError {
     NonLoopbackTorControlAddress(Multiaddr),
     #[error("Invalid tor.control_auth: {0}")]
     InvalidTorControlAuth(std::io::Error),
+    #[error("The Tor control port did not complete authentication within {0:.0?}")]
+    TorControlTimeout(Duration),
 }
 
 impl CommsInitializationError {
@@ -135,14 +139,15 @@ impl CommsInitializationError {
         #[allow(clippy::enum_glob_use)]
         use HiddenServiceControllerError::*;
         match self {
-            CommsInitializationError::HiddenServiceControllerError(TorControlPortOffline) => {
-                ExitError::new(ExitCode::TorOffline, self)
-            },
+            CommsInitializationError::HiddenServiceControllerError(TorControlPortOffline) |
+            CommsInitializationError::TorControlTimeout(_) => ExitError::new(ExitCode::TorOffline, self),
             CommsInitializationError::HiddenServiceControllerError(
                 HashedPasswordAuthAutoNotSupported |
                 UntrustedCookieFile(_) |
                 TorClientError(
-                    tor::TorClientError::SafeCookieServerHashMismatch | tor::TorClientError::PasswordContainsLineBreak,
+                    tor::TorClientError::SafeCookieServerHashMismatch |
+                    tor::TorClientError::PasswordContainsLineBreak |
+                    tor::TorClientError::AuthenticationRejected(_),
                 ),
             ) => ExitError::new(ExitCode::TorAuthConfiguration, self),
             CommsInitializationError::HiddenServiceControllerError(FailedToLoadCookieFile(_)) => {
@@ -269,7 +274,12 @@ pub async fn spawn_comms_using_transport<F: Fn(TorIdentity) + Send + Sync + Unpi
             let mut hidden_service_ctl = initialize_hidden_service(tor_config, comms.shutdown_signal())?;
             // Connect and authenticate here so Tor control errors keep their type (and exit code); the transport
             // only reports them as strings.
-            hidden_service_ctl.connect_and_auth().await?;
+            connect_hidden_service(
+                &mut hidden_service_ctl,
+                comms.shutdown_signal(),
+                TOR_CONTROL_STARTUP_TIMEOUT,
+            )
+            .await?;
             // Set the listener address to be the address (usually local) to which tor will forward all traffic
             let instant = Instant::now();
             let transport = HiddenServiceTransport::new(hidden_service_ctl, after_comms)
@@ -324,6 +334,22 @@ fn initialize_hidden_service(
 
     let hidden_svc_ctl = builder.build()?;
     Ok(hidden_svc_ctl)
+}
+
+/// Connects and authenticates to the Tor control port, giving up on shutdown or after `timeout` so a control port that
+/// accepts but never answers cannot stall startup.
+async fn connect_hidden_service(
+    hidden_service_ctl: &mut tor::HiddenServiceController,
+    mut shutdown_signal: ShutdownSignal,
+    connect_timeout: Duration,
+) -> Result<(), CommsInitializationError> {
+    tokio::select! {
+        biased;
+        _ = &mut shutdown_signal => Err(HiddenServiceControllerError::ShutdownSignalInterrupt.into()),
+        result = timeout(connect_timeout, hidden_service_ctl.connect_and_auth()) => {
+            result.map_err(|_| CommsInitializationError::TorControlTimeout(connect_timeout))?.map_err(Into::into)
+        },
+    }
 }
 
 /// Rejects inbound listener limits that would refuse every inbound connection.
@@ -833,6 +859,31 @@ mod test {
     }
 
     #[tokio::test]
+    async fn silent_control_port_times_out_as_tor_offline() {
+        // Accepts the control connection and never replies.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut sockets = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                sockets.push(socket);
+            }
+        });
+        let shutdown = tari_shutdown::Shutdown::new();
+        let config = TorTransportConfig {
+            control_address: format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap(),
+            ..Default::default()
+        };
+        let mut ctl = initialize_hidden_service(config, shutdown.to_signal()).unwrap();
+
+        let err = connect_hidden_service(&mut ctl, shutdown.to_signal(), Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CommsInitializationError::TorControlTimeout(_)));
+        assert!(matches!(err.to_exit_error().exit_code, ExitCode::TorOffline));
+    }
+
+    #[tokio::test]
     async fn unusable_cookie_file_exits_with_unreadable_cookie_code() {
         // Accepts the control connection; cookie files are read before anything is sent, so no replies are needed.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -886,6 +937,7 @@ mod test {
         for err in [
             tor::TorClientError::SafeCookieServerHashMismatch,
             tor::TorClientError::PasswordContainsLineBreak,
+            tor::TorClientError::AuthenticationRejected("515 Authentication failed".to_string()),
         ] {
             let err = CommsInitializationError::from(HiddenServiceControllerError::TorClientError(err));
             assert!(matches!(err.to_exit_error().exit_code, ExitCode::TorAuthConfiguration));

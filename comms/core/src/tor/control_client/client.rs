@@ -121,9 +121,10 @@ impl TorControlPortClient {
             },
         }
 
-        self.recv_ok().await?;
-
-        Ok(())
+        self.recv_ok().await.map_err(|err| match err {
+            TorClientError::TorCommandFailed(reply) => TorClientError::AuthenticationRejected(reply),
+            err => err,
+        })
     }
 
     /// Runs the SAFECOOKIE challenge (control-spec 3.24) and sends the resulting AUTHENTICATE line. The cookie is only
@@ -684,6 +685,44 @@ mod test {
             .await
             .expect("the desynced connection must be closed")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_authenticate_is_an_authentication_error() {
+        let (mut tor, mock_state) = setup_test().await;
+        mock_state
+            .set_canned_response(&["515 Authentication failed: Password did not match HashedControlPassword"])
+            .await;
+
+        let err = tor
+            .authenticate(&Authentication::HashedPassword("wrong".to_string()))
+            .await
+            .unwrap_err();
+        unpack_enum!(TorClientError::AuthenticationRejected(_reply) = err);
+    }
+
+    /// Computed independently (Python `hmac`/`hashlib`) to pin the key strings and the cookie | client nonce |
+    /// server nonce order.
+    #[test]
+    fn safecookie_hmac_matches_independent_vector() {
+        let cookie: [u8; 32] = core::array::from_fn(|i| u8::try_from(i).unwrap());
+        let client_nonce = [0xaa; 32];
+        let server_nonce = [0x55; 32];
+        let hash = |key| {
+            to_hex(
+                &safecookie_hmac(key, &cookie, &client_nonce, &server_nonce)
+                    .finalize()
+                    .into_bytes(),
+            )
+        };
+        assert_eq!(
+            hash(SAFECOOKIE_SERVER_KEY),
+            "5f7cb5569957c99373e329258545940f029af175da225f4a3125eebf30c24bba"
+        );
+        assert_eq!(
+            hash(SAFECOOKIE_CLIENT_KEY),
+            "9f99f2c4b75c91123ca5c6c6e3f76a9ef7fbd9471053cbe34454a4269cc39f7c"
+        );
     }
 
     #[test]
