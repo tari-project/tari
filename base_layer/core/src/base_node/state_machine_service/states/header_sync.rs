@@ -115,6 +115,7 @@ impl HeaderSyncState {
         }
 
         let mut chain_changes = std::mem::take(&mut shared.header_sync_chain_changes);
+        let mut unavailable_peers = std::mem::take(&mut shared.sync_peers_unavailable);
         let mut synchronizer = HeaderSynchronizer::new(
             shared.config.blockchain_sync_config.clone(),
             shared.db.clone(),
@@ -124,6 +125,7 @@ impl HeaderSyncState {
             shared.randomx_factory.clone(),
             self.local_metadata.clone(),
             &mut chain_changes,
+            &mut unavailable_peers,
         );
 
         let status_event_sender = shared.status_event_sender.clone();
@@ -169,6 +171,7 @@ impl HeaderSyncState {
         let result = synchronizer.synchronize().await;
         drop(synchronizer);
         shared.header_sync_chain_changes = chain_changes;
+        shared.sync_peers_unavailable = unavailable_peers;
         match result {
             Ok((sync_peer, sync_result)) => {
                 info!(

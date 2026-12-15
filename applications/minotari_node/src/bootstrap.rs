@@ -33,7 +33,7 @@ use tari_comms::{
     UnspawnedCommsNode,
     multiaddr::{Error as MultiaddrError, Multiaddr},
     peer_manager::{NodeId, Peer},
-    protocol::rpc::RpcServer,
+    protocol::rpc::{PeerDecodeTokenBucket, RpcServer},
     tor::TorIdentity,
 };
 use tari_comms_dht::Dht;
@@ -85,6 +85,11 @@ use crate::{
 const LOG_TARGET: &str = "c::bn::initialization";
 /// The minimum buffer size for the base node pubsub_connector channel
 const BASE_NODE_BUFFER_MIN_SIZE: usize = 30;
+/// Per-peer RPC decode budget: room for two of the largest requests back to back, then about one every four seconds.
+/// The largest is a body request at the 6 MiB `RPC_MAX_REQUEST_SIZE` cap (the 8 MiB frame size applies only to
+/// responses) carrying its 262,144-item budget, charged 6 MiB + 262,144 x 256 bytes, about 70 MiB.
+const RPC_PEER_DECODE_BURST_BYTES: u64 = 160 * 1024 * 1024;
+const RPC_PEER_DECODE_BYTES_PER_SEC: u64 = 16 * 1024 * 1024;
 
 pub struct BaseNodeBootstrapper<'a, B> {
     pub app_config: &'a ApplicationConfig,
@@ -139,8 +144,9 @@ where B: BlockchainBackend + 'static
         let mempool_sync = MempoolSyncInitializer::new(mempool_config, self.mempool.clone());
         let mempool_protocol = mempool_sync.get_protocol_extension();
 
-        let tor_identity = load_tor_identity(&base_node_config.tor_identity_file)?;
-        p2p_config.transport.tor.identity = tor_identity;
+        if p2p_config.transport.transport_type.uses_tor_hidden_service() {
+            p2p_config.transport.tor.identity = load_tor_identity(&base_node_config.tor_identity_file, true)?;
+        }
 
         let user_agent = format!("tari/basenode/{}", consts::APP_VERSION_NUMBER);
         let mut stack = StackBuilder::new(self.interrupt_signal.clone())
@@ -304,6 +310,10 @@ where B: BlockchainBackend + 'static
             .with_cull_oldest_peer_rpc_connection_on_full(p2p_config.cull_oldest_peer_rpc_connection_on_full)
             .with_idle_session_timeout(p2p_config.rpc_idle_session_timeout)
             .with_maximum_client_deadline(p2p_config.rpc_maximum_client_deadline)
+            .with_admission(Arc::new(PeerDecodeTokenBucket::new(
+                RPC_PEER_DECODE_BURST_BYTES,
+                RPC_PEER_DECODE_BYTES_PER_SEC,
+            )))
             .finish();
 
         // Add your RPC services here ‍🏴‍☠️️☮️🌊

@@ -55,6 +55,7 @@ use crate::{
             Response,
             RpcError,
             RpcServer,
+            RpcServerBuilder,
             RpcStatus,
             Streaming,
             context::{RequestContext, RpcCommsBackend, RpcCommsProvider},
@@ -87,7 +88,7 @@ impl RpcRequestMock {
     }
 
     pub fn request_with_context<T>(&self, node_id: NodeId, msg: T) -> Request<T> {
-        let context = RequestContext::new(0, node_id, Box::new(self.comms_provider.clone()));
+        let context = RequestContext::new(0, node_id, Box::new(self.comms_provider.clone()), None);
         Request::with_context(context, 0.into(), msg)
     }
 
@@ -227,12 +228,17 @@ where
     TSvc::Future: Send + 'static,
 {
     pub fn new(service: TSvc, our_node: Arc<NodeIdentity>) -> Self {
+        Self::with_builder(service, our_node, RpcServer::builder())
+    }
+
+    /// As [Self::new], with the server configured by `builder` (e.g. its session limits)
+    pub fn with_builder(service: TSvc, our_node: Arc<NodeIdentity>, builder: RpcServerBuilder) -> Self {
         let (protocol_tx, protocol_rx) = mpsc::channel(1);
         let (request_tx, request_rx) = mpsc::channel(1);
 
         Self {
             inner: Some(PeerRpcServer::new(
-                RpcServer::builder(),
+                builder,
                 service,
                 protocol_rx,
                 MockCommsProvider,

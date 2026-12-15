@@ -181,7 +181,8 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   for the bind address, authentication, TLS and the list of enabled methods.
 - **What that means:** An authenticated wallet gRPC client can spend funds, and can release the inputs locked by a
   prepared offline-signing payload with `CancelTransaction`. An authenticated base node gRPC client
-  can call every enabled method, including expensive ones.
+  can call every enabled method, including expensive ones. Loopback gRPC listeners (`127.0.0.1`, `::1`, `localhost`)
+  are exempt from the plaintext Basic authentication check and rely on local host isolation.
 - **Not covered:** Reaching a method without the configured credentials, reaching a method the operator disabled,
   and anything an unauthenticated or remote peer-to-peer party can cause through these interfaces. Read-only methods
   the operator exposes publicly must stay bounded in cost.
@@ -228,6 +229,31 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
 - **Where:** `applications/minotari_node` (`http`, `bootstrap.rs`, `config.rs`).
 - **Recorded:** 2026-11-17, issue #7998.
 
+### A-P2PRPC-01: A peer's Busy reply is taken at its word, and RPC decode-rate limits are per node id
+
+- **Assumption:** A peer-to-peer RPC client accepts a `Busy` status that is the first reply to a request without
+  checking it, and does not ban the peer for it: an honest server sends `Busy` when its admission hook refuses a
+  request before decoding it. The base node's admission hook is a decode-bytes token bucket keyed by the requesting
+  peer's node id.
+- **What that means:** `Busy` is benign per request: a sync or discovery peer can answer some requests and decline
+  any of them, including a later one in the same sync, with `Busy`, and is only dropped for that round, without a
+  ban. A first-reply `Busy` also makes header, block and horizon sync try that peer after the others for 30 minutes;
+  it never counts towards a ban. Horizon sync keeps the outputs already synced up to its checkpoint when a peer answers
+  `Busy`, as it does on a timeout. Outputs are only verified once the set is complete, so a peer that streamed bad
+  outputs and then answers a later request with `Busy` is tried last rather than short-banned; the next attempt's final
+  check fails and restarts from height 1. A peer with many node ids gets one bucket per id; there is no global limit
+  across peers.
+- **Not covered:** A `Busy` status after the server has sent any response data for the request: the client turns it
+  into a protocol error, which is banned as before. Decode memory per request, which the decode budget and session
+  limits still bound. The bucket charges only the bytes and items admitted, or scanned for the decode budget; the
+  cost of handling a request or streaming its reply (e.g. `sync_blocks`, `sync_utxos`) and requests for unsupported
+  method ids are not charged. A handshake refusal for lack of sessions does not demote a peer, because a third party
+  can cause it. Peers running older releases decode `Busy` as an unknown status and may short-ban a node that rate
+  limits them; this is accepted.
+- **Where:** `comms/core` (`protocol/rpc`: `admission.rs`, `client`), `comms/dht` (`network_discovery`),
+  `base_layer/core` (`base_node/sync`), `applications/minotari_node` (`bootstrap.rs`).
+- **Recorded:** 2026-12-14, in the pull request that added the RPC admission hook.
+
 ### A-MCP-01: The MCP caller acts for the operator within the tools the server exposes
 
 - **Assumption:** The client of the base node and wallet MCP servers (normally an AI agent) is acting for the
@@ -248,9 +274,12 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   may have left the wallet is still charged, as is a call the wallet accepts but reports as failed, so failed or
   unconfirmed attempts can also use up the budget. The budget is held in memory and a server restart resets it. It
   only limits calls made through the MCP server: an agent or process that can reach the wallet's gRPC interface
-  directly (the MCP server does not yet authenticate to it, so it must be left open to local clients; see A-GRPC-01),
-  or that can restart the MCP server, can bypass or reset it. The node MCP server, unlike the wallet one, can
-  authenticate to its base node (Basic credentials from the environment or a password file, and TLS); see A-GRPC-02.
+  directly (with the wallet's gRPC credentials if Basic authentication is enabled; see A-GRPC-01), or that can restart
+  the MCP server, can bypass or reset it. The wallet MCP server authenticates to its wallet with Basic credentials when
+  auto-launching (using configured credentials or a per-run generated password) or when credentials are configured
+  (from the environment or a password file; with the defaults and no credentials configured, it still adopts an
+  existing unauthenticated wallet on the configured port), and the node MCP server can authenticate to its base node
+  (Basic credentials from the environment or a password file, and TLS); see A-GRPC-02.
 - **Not covered:** Reaching a control tool when control operations are disabled, calling a gRPC method the server does
   not list as a tool, passing a discovered tool arguments its input schema does not accept, moving more than the
   configured spend budget or paying more than the fee ceiling through the MCP server, and making the server use
@@ -307,6 +336,63 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   does with them.
 - **Where:** `base_layer/transaction_components` (`transaction_builder`, `multisig`), `base_layer/wallet`.
 - **Recorded:** 2026-11-25.
+
+### A-CONSENSUS-01: Nodes trust the pre-fork checkpoints and target caps shipped with the release
+
+- **Assumption:** On MainNet and Esmeralda, the base node accepts a chain below the derived Monero coinbase activation
+  height only if it has the block hashes listed in `base_layer/core/src/consensus/checkpoints/` (every 2,000 blocks on
+  MainNet and every 200 on Esmeralda, plus the last block below the activation height), and only if no block between
+  checkpoints has a RandomXM or Cuckaroo target above the pre-fork caps in the consensus constants. The lists and caps
+  are generated from the canonical chain by `base_layer/core/examples/generate_pre_fork_checkpoints.rs` and are
+  trusted as shipped. A node whose stored chain does not match is rewound to the last checkpoint it matches when it
+  starts.
+- **What that means:** Whoever controls the release decides which pre-fork history is valid. A wrong hash or a cap
+  below a canonical block's target would make every upgraded node reject the canonical chain, so both are checked
+  against a synced node's database, and the hashes against public nodes, before a release.
+- **Not covered:** A peer must not be able to get a chain that misses a checkpoint, or exceeds a cap between
+  checkpoints, accepted; nor get a header with no proof of work recorded as a bad block for missing a checkpoint.
+  LocalNet, Igor, StageNet and NextNet have no checkpoints and no caps, so this protection does not extend to them.
+- **Where:** `base_layer/core` (`consensus::checkpoints`, `validation::header`, `chain_storage` startup),
+  `base_layer/transaction_components` (`consensus_constants`).
+- **Recorded:** 2026-12-14.
+
+### A-IDENTITY-01: The account that runs the node, and whoever can write above the identity directory, are trusted
+
+- **Assumption:** The node and Tor identity files hold secret keys. On Unix the node only accepts an identity file that
+  is a regular file, owned by the process's effective user or by root, with no other hard link and no group or other
+  permissions. A symlink is followed: the checks apply to its target, and saves write next to the target so the link
+  stays. A process running as root accepts an identity file of any owner, and rewriting it keeps that owner. A process that writes the identity (the node, not
+  `minotari_peer_sync`) makes a directory holding it that is owned by that user owner-only (0700, keeping any setgid or
+  sticky bit where the OS allows), including an operator-chosen shared directory such as `$HOME`; if the directory was
+  writable by group or other it logs a louder warning asking the operator to verify the identity. A directory that is
+  not tightened (owned by root, on a fixed-mode filesystem, or loaded by a process that does not write the identity) is
+  accepted if it is owned by that user or root (any owner when running as root) and not writable by group or other.
+  One that stays writable, or is owned by another non-root user, only gets a warning, so existing shared setups keep
+  starting. Saving an identity is refused when the new file's reported mode is not
+  owner-only after it is set to 0600. Every account that runs as that user, and every account that can rename or replace
+  the directories above the identity directory, is trusted. On Windows none of this is checked: the node logs a warning
+  and relies on the operator's file ACLs.
+- **What that means:** Another process running as the same user, or one that can swap an ancestor directory, can read
+  or replace the identity. So can another user who can write the identity directory, or a directory that a symlink to
+  the identity passes through: the node only warns about such a directory. A node running as root trusts the
+  identity files and directory of whichever user owns them. Running several applications as one user (as the Docker image does with uid 1000) puts
+  them all inside this boundary. On Windows any account the ACLs allow can read or replace the identity. The Unix
+  checks look only at the owner and mode bits: on macOS, extended ACLs (for example inherited from an ancestor
+  directory) are not checked and can give other users access despite 0600/0700 modes, so the base path must not be
+  under a directory with inheritable ACLs. Linux POSIX ACLs show up in the group bits through the mask, so such a
+  file is refused and such a directory is tightened. When a root-owned or fixed-mode directory is accepted, other
+  users can still list it and, on platforms without hard-link protection (macOS, BSD), hard-link the file, which
+  makes startup refuse it (`HardLinked`). On network or fixed-mode filesystems (NFS with AUTH_SYS, CIFS, sshfs and
+  other FUSE mounts, 9p/virtiofs) the owner and mode the node checks come from the server or mount options, not from
+  a check the node can trust, so anyone with server-side access to the share is trusted too. Changes other users
+  made to a previously writable directory before the first start that tightened it are not detected; the warning
+  asks the operator to verify the identity files in it (the node id and onion service id are logged on load).
+- **Not covered:** On Unix, another non-root user who cannot write the identity directory, or any directory a symlink
+  to the identity passes through, must not be able to read the identity, make the node load an identity they chose,
+  or make it truncate or replace some other file.
+- **Where:** `applications/minotari_app_utilities` (`identity_management`), `applications/minotari_node`,
+  `applications/minotari_peer_sync`.
+- **Recorded:** 2026-12-14.
 
 ## Withdrawn entries
 

@@ -22,8 +22,8 @@
 
 use std::{
     convert::{TryFrom, TryInto},
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 use futures::{Stream, pin_mut, stream::StreamExt};
@@ -48,6 +48,8 @@ use tari_transaction_components::BanPeriod;
 use tari_utilities::hex::Hex;
 use tokio::{
     sync::{
+        AcquireError,
+        OwnedSemaphorePermit,
         Semaphore,
         mpsc,
         mpsc::{Receiver, Sender, UnboundedReceiver},
@@ -94,10 +96,30 @@ const MAX_PENDING_INBOUND_BLOCKS_TOTAL: usize = 64;
 /// blocks at once, each of which can ask us for the full block, and a request we drop makes that peer time out and ban
 /// us.
 ///
-/// There is deliberately no total across peers: slots are held while replies wait in the outbound queue, so peers that
-/// never read could pin any total cap and make us drop honest peers' requests, which those peers then time out and
-/// blame on us.
+/// There is deliberately no total across peers on these slots: they are held while replies wait in the outbound queue,
+/// so peers that never read could pin any total cap and make us drop honest peers' requests, which those peers then
+/// time out and blame on us. The total is bounded only while replies are built, by [MAX_CONCURRENT_REQUEST_BUILDS]: a
+/// build permit is held for our own work and round trips to local actors (the connectivity manager and the DHT
+/// outbound service), none of which waits on the requester reading. Each peer identity gets at most
+/// [MAX_REQUEST_BUILDS_PER_PEER] of them; enough identities (up to our connection limits) can still fill the shared
+/// permits, but only by giving us real work to do, never by not reading.
 const MAX_INFLIGHT_REQUESTS_PER_PEER: usize = MAX_PENDING_INBOUND_BLOCKS_PER_PEER;
+/// The maximum number of replies to inbound `BaseNodeRequest`s, from all peers together, being built at once (from
+/// handling the request until the DHT outbound service accepts the reply, with its body encoded and its peer
+/// selected). A reply can be up to the messaging frame size and is held in a few forms while it is built, so this
+/// bounds the memory building replies takes. A permit covers our own work and round trips to local actors (the
+/// connectivity check and handing the reply to the DHT outbound service), not the reply's wait for the requester to
+/// read it. Wrapping the reply in its envelope and queueing it for the peer come after, bounded by the outbound
+/// pipeline rather than by this cap.
+const MAX_CONCURRENT_REQUEST_BUILDS: usize = 16;
+/// The most of [MAX_CONCURRENT_REQUEST_BUILDS] one peer holds or waits on at once. Its other requests wait behind
+/// these, so a few peers with many requests in flight cannot crowd others out of the shared permits.
+const MAX_REQUEST_BUILDS_PER_PEER: usize = 2;
+/// How long a request waits to start building its reply before it is dropped. Half the default request timeout, so a
+/// reply is not built after its requester has stopped waiting for it.
+const REQUEST_BUILD_PERMIT_WAIT: Duration = Duration::from_secs(30);
+/// How often, at most, requests dropped for want of a build permit are logged
+const BUILD_PERMIT_TIMEOUT_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 /// A convenience struct to hold all the BaseNode streams
 pub(super) struct BaseNodeStreams<SOutReq, SInReq, SInRes, SBlockIn, SLocalReq, SLocalBlock> {
@@ -135,6 +157,10 @@ pub(super) struct BaseNodeService<B> {
     block_decode_permits: Arc<Semaphore>,
     pending_inbound_blocks: PendingByPeer,
     inflight_inbound_requests: PendingByPeer,
+    request_build_permits: Arc<Semaphore>,
+    request_build_permit_wait: Duration,
+    /// When requests dropped for want of a build permit were last logged, and how many were dropped since
+    build_permit_timeouts: Arc<Mutex<(Option<Instant>, u64)>>,
 }
 
 impl<B> BaseNodeService<B>
@@ -172,7 +198,11 @@ where B: BlockchainBackend + 'static
                 usize::MAX,
                 "base node request",
                 LOG_TARGET,
-            ),
+            )
+            .with_permits_per_peer(MAX_REQUEST_BUILDS_PER_PEER),
+            request_build_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUEST_BUILDS)),
+            request_build_permit_wait: REQUEST_BUILD_PERMIT_WAIT,
+            build_permit_timeouts: Arc::new(Mutex::new((None, 0))),
         }
     }
 
@@ -335,16 +365,38 @@ where B: BlockchainBackend + 'static
         let mut connectivity = self.connectivity.clone();
         let short_ban = self.base_node_config.blockchain_sync_config.short_ban_period;
         let long_ban = self.base_node_config.blockchain_sync_config.ban_period;
+        let peer_permits = inflight_guard.peer_permits();
+        let request_build_permits = self.request_build_permits.clone();
+        let request_build_permit_wait = self.request_build_permit_wait;
+        let build_permit_timeouts = self.build_permit_timeouts.clone();
         task::spawn(async move {
             // Held until the reply has been sent (or failed), so it covers the reply's time in the outbound queue
             let _inflight_guard = inflight_guard;
-            let result = handle_incoming_request(
-                inbound_nch,
-                outbound_message_service,
-                connectivity.clone(),
-                state_machine_handle,
-                domain_msg.clone(),
-            )
+            let source_node_id = domain_msg.source_peer.node_id.clone();
+            let result = async {
+                // An invalid request is banned straight away, and only the converted request waits for permits
+                let request = decode_incoming_request(domain_msg)?;
+                // The peer's own permit first, so that its requests queue behind each other rather than in the shared
+                // queue. Dropped without a reply or a ban if no permits free up in time.
+                let permits = async {
+                    let peer_permit = peer_permits.acquire_owned().await?;
+                    let build_permit = request_build_permits.acquire_owned().await?;
+                    Ok::<_, AcquireError>((peer_permit, build_permit))
+                };
+                let Ok(Ok(build_permits)) = tokio::time::timeout(request_build_permit_wait, permits).await else {
+                    log_build_permit_timeout(&build_permit_timeouts, &source_node_id);
+                    return Ok(());
+                };
+                handle_incoming_request(
+                    inbound_nch,
+                    outbound_message_service,
+                    connectivity.clone(),
+                    state_machine_handle,
+                    request,
+                    build_permits,
+                )
+                .await
+            }
             .await;
             if let Err(e) = result {
                 if let Some(ban_reason) = e.get_ban_reason() {
@@ -353,7 +405,7 @@ where B: BlockchainBackend + 'static
                         BanPeriod::Long => long_ban,
                     };
                     let _drop = connectivity
-                        .ban_peer_until(domain_msg.source_peer.node_id.clone(), duration, ban_reason.reason)
+                        .ban_peer_until(source_node_id, duration, ban_reason.reason)
                         .await
                         .map_err(|e| error!(target: LOG_TARGET, "Failed to ban peer: {e:?}"));
                 }
@@ -559,13 +611,17 @@ where B: BlockchainBackend + 'static
     }
 }
 
-async fn handle_incoming_request<B: BlockchainBackend + 'static>(
-    inbound_nch: InboundNodeCommsHandlers<B>,
-    mut outbound_message_service: OutboundMessageRequester,
-    mut connectivity: ConnectivityRequester,
-    state_machine_handle: StateMachineHandle,
+/// A validated inbound request, with what is needed to answer it
+struct IncomingRequest {
+    request_key: u64,
+    request: NodeCommsRequest,
+    reply_node_id: NodeId,
+    reply_public_key: CommsPublicKey,
+}
+
+fn decode_incoming_request(
     domain_request_msg: DomainMessage<Result<proto::BaseNodeServiceRequest, prost::DecodeError>>,
-) -> Result<(), BaseNodeServiceError> {
+) -> Result<IncomingRequest, BaseNodeServiceError> {
     // Reply to the connected peer that sent the request, not to the request's authenticated origin. The origin is
     // whatever identity signed the message: anyone can sign a cheap request with a made-up identity, and replying to
     // it would make us dial that identity (and run DHT discovery for it) to deliver a large reply. Our own requests
@@ -605,6 +661,28 @@ async fn handle_incoming_request<B: BlockchainBackend + 'static>(
         },
     };
 
+    Ok(IncomingRequest {
+        request_key: inner_msg.request_key,
+        request,
+        reply_node_id,
+        reply_public_key,
+    })
+}
+
+async fn handle_incoming_request<B: BlockchainBackend + 'static>(
+    inbound_nch: InboundNodeCommsHandlers<B>,
+    mut outbound_message_service: OutboundMessageRequester,
+    mut connectivity: ConnectivityRequester,
+    state_machine_handle: StateMachineHandle,
+    request: IncomingRequest,
+    build_permits: (OwnedSemaphorePermit, OwnedSemaphorePermit),
+) -> Result<(), BaseNodeServiceError> {
+    let IncomingRequest {
+        request_key,
+        request,
+        reply_node_id,
+        reply_public_key,
+    } = request;
     let response = inbound_nch.handle_request(request).await?;
 
     // Determine if we are synced
@@ -615,7 +693,7 @@ async fn handle_incoming_request<B: BlockchainBackend + 'static>(
     };
 
     let message = proto::BaseNodeServiceResponse {
-        request_key: inner_msg.request_key,
+        request_key,
         response: Some(response.try_into().map_err(BaseNodeServiceError::InvalidResponse)?),
         is_synced,
     };
@@ -623,7 +701,7 @@ async fn handle_incoming_request<B: BlockchainBackend + 'static>(
     trace!(
         target: LOG_TARGET,
         "Attempting outbound message in response to inbound request ({})",
-        inner_msg.request_key
+        request_key
     );
 
     // Only answer a peer that is still connected. A direct send to a peer that has gone would dial it, holding the
@@ -637,7 +715,7 @@ async fn handle_incoming_request<B: BlockchainBackend + 'static>(
             debug!(
                 target: LOG_TARGET,
                 "Not answering request ({}) from peer '{}': it is no longer connected",
-                inner_msg.request_key,
+                request_key,
                 reply_node_id.short_str()
             );
             return Ok(());
@@ -647,7 +725,7 @@ async fn handle_incoming_request<B: BlockchainBackend + 'static>(
                 target: LOG_TARGET,
                 "Could not check whether peer '{}' is still connected ({err}); answering request ({}) anyway",
                 reply_node_id.short_str(),
-                inner_msg.request_key
+                request_key
             );
         },
     }
@@ -659,9 +737,11 @@ async fn handle_incoming_request<B: BlockchainBackend + 'static>(
             "Outbound response message from base node".to_string(),
         )
         .await?;
+    // The DHT outbound service has accepted the reply; the rest of its way out is bounded by the outbound pipeline, and
+    // waiting for it must not hold up other replies' builds
+    drop(build_permits);
 
     // Wait for the response to be sent and log the result
-    let request_key = inner_msg.request_key;
     match send_message_response.resolve().await {
         Err(err) => {
             error!(
@@ -682,6 +762,24 @@ async fn handle_incoming_request<B: BlockchainBackend + 'static>(
     };
 
     Ok(())
+}
+
+fn log_build_permit_timeout(timeouts: &Mutex<(Option<Instant>, u64)>, peer: &NodeId) {
+    let now = Instant::now();
+    let mut state = timeouts.lock().unwrap_or_else(PoisonError::into_inner);
+    let (last, count) = &mut *state;
+    *count = count.saturating_add(1);
+    if last.is_some_and(|last| now.saturating_duration_since(last) < BUILD_PERMIT_TIMEOUT_LOG_INTERVAL) {
+        return;
+    }
+    *last = Some(now);
+    debug!(
+        target: LOG_TARGET,
+        "No reply build permit in time (at most {MAX_CONCURRENT_REQUEST_BUILDS} in total, \
+         {MAX_REQUEST_BUILDS_PER_PEER} per peer); dropped {} base node request(s) since the last report, most recently \
+         from peer {peer}",
+        std::mem::take(count)
+    );
 }
 
 /// True if the message was encrypted, or signed by an identity other than the peer that delivered it. Honest nodes
@@ -1027,6 +1125,14 @@ mod test {
         Arc::new(Semaphore::new(MAX_CONCURRENT_BLOCK_DECODES))
     }
 
+    fn build_permits() -> (OwnedSemaphorePermit, OwnedSemaphorePermit) {
+        let permits = Arc::new(Semaphore::new(2));
+        (
+            permits.clone().try_acquire_owned().unwrap(),
+            permits.try_acquire_owned().unwrap(),
+        )
+    }
+
     fn test_state_machine_handle() -> StateMachineHandle {
         use tokio::sync::watch;
 
@@ -1094,7 +1200,8 @@ mod test {
                 outbound_requester,
                 connectivity,
                 test_state_machine_handle(),
-                domain_msg,
+                decode_incoming_request(domain_msg).unwrap(),
+                build_permits(),
             )
             .await
             .unwrap();
@@ -1157,7 +1264,8 @@ mod test {
             outbound_requester,
             connectivity,
             test_state_machine_handle(),
-            domain_msg,
+            decode_incoming_request(domain_msg).unwrap(),
+            build_permits(),
         )
         .await
         .unwrap();
@@ -1188,7 +1296,8 @@ mod test {
             outbound_requester,
             connectivity,
             test_state_machine_handle(),
-            domain_msg,
+            decode_incoming_request(domain_msg).unwrap(),
+            build_permits(),
         )
         .await
         .unwrap();
@@ -1260,6 +1369,291 @@ mod test {
             service.inflight_inbound_requests.pending_for(&peer_a.node_id),
             MAX_INFLIGHT_REQUESTS_PER_PEER
         );
+    }
+
+    /// A service answering `peer`, whose replies go to an outbound mock
+    async fn service_answering(
+        peer: &tari_comms::peer_manager::Peer,
+    ) -> (
+        BaseNodeService<TempDatabase>,
+        BlockchainDatabase<TempDatabase>,
+        tari_comms_dht::outbound::mock::OutboundServiceMockState,
+    ) {
+        let (inbound_nch, db, _mempool, _requests) = create_handlers();
+        let (outbound_requester, outbound_mock) = tari_comms_dht::outbound::mock::create_outbound_service_mock();
+        let outbound_state = outbound_mock.get_state();
+        task::spawn(outbound_mock.run());
+        let service = BaseNodeService::new(
+            outbound_requester,
+            inbound_nch,
+            Duration::from_secs(60),
+            test_state_machine_handle(),
+            connected_to(peer).await,
+            BaseNodeStateMachineConfig::default(),
+        );
+        (service, db, outbound_state)
+    }
+
+    #[tokio::test]
+    async fn a_request_waits_for_a_reply_build_permit() {
+        use tari_comms::{peer_manager::PeerFeatures, test_utils::node_identity::build_node_identity};
+
+        let peer = build_node_identity(PeerFeatures::COMMUNICATION_NODE).to_peer();
+        let (mut service, db, outbound_state) = service_answering(&peer).await;
+        let all_permits = service
+            .request_build_permits
+            .clone()
+            .acquire_many_owned(u32::try_from(MAX_CONCURRENT_REQUEST_BUILDS).unwrap())
+            .await
+            .unwrap();
+
+        service.spawn_handle_incoming_request(block_request(&db, peer.clone(), None));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(outbound_state.call_count().await, 0);
+        assert_eq!(service.inflight_inbound_requests.pending_for(&peer.node_id), 1);
+
+        drop(all_permits);
+        outbound_state
+            .wait_call_count(1, Duration::from_secs(10))
+            .await
+            .expect("the reply was not sent once a permit was free");
+    }
+
+    /// An invalid request is banned without waiting for a build permit
+    #[tokio::test]
+    async fn an_invalid_request_is_banned_without_waiting_for_a_build_permit() {
+        use tari_comms::{peer_manager::PeerFeatures, test_utils::node_identity::build_node_identity};
+
+        let (mut service, db, mut connectivity, connectivity_state, outbound_state) = service_recording_bans();
+        let _all_permits = service
+            .request_build_permits
+            .clone()
+            .acquire_many_owned(u32::try_from(MAX_CONCURRENT_REQUEST_BUILDS).unwrap())
+            .await
+            .unwrap();
+        let peer = build_node_identity(PeerFeatures::COMMUNICATION_NODE).to_peer();
+        let mut no_inner_request = block_request(&db, peer.clone(), None);
+        no_inner_request.inner = Ok(proto::BaseNodeServiceRequest {
+            request_key: 123,
+            request: None,
+        });
+        let mut undecodable = block_request(&db, peer.clone(), None);
+        undecodable.inner = Err(prost::DecodeError::new("undecodable"));
+
+        for request in [no_inner_request, undecodable] {
+            service.spawn_handle_incoming_request(request);
+            let mut banned = vec![];
+            for _ in 0..50 {
+                connectivity.get_connectivity_status().await.unwrap();
+                banned.extend(connectivity_state.take_banned_peers().await);
+                if !banned.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            // Well within the permit wait
+            let [(node_id, duration, _)] = banned.as_slice() else {
+                panic!("expected one ban, got {banned:?}");
+            };
+            assert_eq!(*node_id, peer.node_id);
+            assert_eq!(
+                *duration,
+                BaseNodeStateMachineConfig::default().blockchain_sync_config.ban_period
+            );
+            for _ in 0..50 {
+                if service.inflight_inbound_requests.pending_for(&peer.node_id) == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(service.inflight_inbound_requests.pending_for(&peer.node_id), 0);
+        }
+        assert_eq!(outbound_state.call_count().await, 0);
+    }
+
+    /// A request that waits too long for its peer's share of the build permits is dropped without a ban, even with
+    /// shared permits free
+    #[tokio::test]
+    async fn a_request_that_gets_no_permit_from_its_peers_share_in_time_is_dropped_without_a_ban() {
+        use tari_comms::{
+            peer_manager::PeerFeatures,
+            test_utils::{mocks::create_peer_connection_mock_pair, node_identity::build_node_identity},
+        };
+        use tari_comms_dht::outbound::mock::create_outbound_service_mock;
+
+        let (inbound_nch, db, _mempool, _requests) = create_handlers();
+        // The outbound service never answers, so a request holds its build permits while handing over its reply
+        let (outbound_requester, _outbound_mock) = create_outbound_service_mock();
+        let peer = build_node_identity(PeerFeatures::COMMUNICATION_NODE).to_peer();
+        let (mut connectivity, connectivity_mock) = create_connectivity_mock();
+        let connectivity_state = connectivity_mock.spawn();
+        let ourselves = build_node_identity(PeerFeatures::COMMUNICATION_NODE).to_peer();
+        let (conn, _, _, _) = create_peer_connection_mock_pair(ourselves, peer.clone()).await;
+        connectivity_state.add_active_connection(conn).await;
+        let mut service = BaseNodeService::new(
+            outbound_requester,
+            inbound_nch,
+            Duration::from_secs(60),
+            test_state_machine_handle(),
+            connectivity.clone(),
+            BaseNodeStateMachineConfig::default(),
+        );
+        service.request_build_permit_wait = Duration::from_millis(50);
+        let held = |service: &BaseNodeService<TempDatabase>| {
+            MAX_CONCURRENT_REQUEST_BUILDS - service.request_build_permits.available_permits()
+        };
+
+        for _ in 0..MAX_REQUEST_BUILDS_PER_PEER {
+            service.spawn_handle_incoming_request(block_request(&db, peer.clone(), None));
+        }
+        for _ in 0..100 {
+            if held(&service) == MAX_REQUEST_BUILDS_PER_PEER {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(held(&service), MAX_REQUEST_BUILDS_PER_PEER);
+
+        service.spawn_handle_incoming_request(block_request(&db, peer.clone(), None));
+        assert_eq!(
+            service.inflight_inbound_requests.pending_for(&peer.node_id),
+            MAX_REQUEST_BUILDS_PER_PEER + 1
+        );
+        for _ in 0..100 {
+            if service.inflight_inbound_requests.pending_for(&peer.node_id) == MAX_REQUEST_BUILDS_PER_PEER {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            service.inflight_inbound_requests.pending_for(&peer.node_id),
+            MAX_REQUEST_BUILDS_PER_PEER
+        );
+        assert_eq!(held(&service), MAX_REQUEST_BUILDS_PER_PEER);
+        assert!(banned_peers(&mut connectivity, &connectivity_state, 0).await.is_empty());
+    }
+
+    /// One peer holds or waits on at most its share of the build permits; its other requests wait behind those, out of
+    /// the way of other peers' requests
+    #[tokio::test]
+    async fn a_peer_holds_at_most_its_share_of_reply_build_permits() {
+        use tari_comms::{peer_manager::PeerFeatures, test_utils::node_identity::build_node_identity};
+        use tari_comms_dht::outbound::mock::create_outbound_service_mock;
+
+        let (inbound_nch, db, _mempool, _requests) = create_handlers();
+        let (outbound_requester, _outbound_mock) = create_outbound_service_mock();
+        // The connectivity manager never answers, so a request holds its build permits at the connection check
+        let (connectivity, _connectivity_mock) = create_connectivity_mock();
+        let mut service = BaseNodeService::new(
+            outbound_requester,
+            inbound_nch,
+            Duration::from_secs(60),
+            test_state_machine_handle(),
+            connectivity,
+            BaseNodeStateMachineConfig::default(),
+        );
+        const POOL: usize = 100;
+        service.request_build_permits = Arc::new(Semaphore::new(POOL));
+        let held = |service: &BaseNodeService<TempDatabase>| POOL - service.request_build_permits.available_permits();
+
+        let busy = build_node_identity(PeerFeatures::COMMUNICATION_NODE).to_peer();
+        for _ in 0..MAX_INFLIGHT_REQUESTS_PER_PEER {
+            service.spawn_handle_incoming_request(block_request(&db, busy.clone(), None));
+        }
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            assert!(
+                held(&service) <= MAX_REQUEST_BUILDS_PER_PEER,
+                "{} permits held",
+                held(&service)
+            );
+        }
+        assert_eq!(held(&service), MAX_REQUEST_BUILDS_PER_PEER);
+        assert_eq!(
+            service.inflight_inbound_requests.pending_for(&busy.node_id),
+            MAX_INFLIGHT_REQUESTS_PER_PEER
+        );
+
+        let other = build_node_identity(PeerFeatures::COMMUNICATION_NODE).to_peer();
+        service.spawn_handle_incoming_request(block_request(&db, other, None));
+        for _ in 0..100 {
+            if held(&service) > MAX_REQUEST_BUILDS_PER_PEER {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(held(&service), MAX_REQUEST_BUILDS_PER_PEER + 1);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_gets_no_reply_build_permit_in_time_is_dropped_without_a_ban() {
+        use tari_comms::{peer_manager::PeerFeatures, test_utils::node_identity::build_node_identity};
+
+        let (mut service, db, mut connectivity, connectivity_state, outbound_state) = service_recording_bans();
+        service.request_build_permit_wait = Duration::from_millis(50);
+        let _all_permits = service
+            .request_build_permits
+            .clone()
+            .acquire_many_owned(u32::try_from(MAX_CONCURRENT_REQUEST_BUILDS).unwrap())
+            .await
+            .unwrap();
+        let peer = build_node_identity(PeerFeatures::COMMUNICATION_NODE).to_peer();
+
+        service.spawn_handle_incoming_request(block_request(&db, peer.clone(), None));
+        // The request takes a slot until it times out waiting for a permit
+        for _ in 0..100 {
+            if service.inflight_inbound_requests.pending_for(&peer.node_id) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(service.inflight_inbound_requests.pending_for(&peer.node_id), 0);
+        assert_eq!(outbound_state.call_count().await, 0);
+        assert!(banned_peers(&mut connectivity, &connectivity_state, 0).await.is_empty());
+    }
+
+    /// Both build permits are released once the reply is handed to the outbound service, before waiting for it to be
+    /// queued (`resolve`, which waits out discovery) or sent (`wait_single`)
+    #[tokio::test]
+    async fn a_reply_waiting_to_be_sent_holds_no_reply_build_permit() {
+        use tari_comms::{
+            message::MessageTag,
+            peer_manager::PeerFeatures,
+            test_utils::node_identity::build_node_identity,
+        };
+        use tari_comms_dht::outbound::{MessageSendState, SendMessageResponse};
+        use tokio::sync::oneshot;
+
+        for pending_discovery in [false, true] {
+            let peer = build_node_identity(PeerFeatures::COMMUNICATION_NODE).to_peer();
+            let (mut service, db, outbound_state) = service_answering(&peer).await;
+            service.request_build_permits = Arc::new(Semaphore::new(1));
+            // More requests from one peer than either its share or the shared pool, each reply stuck for good
+            let mut never_answered = vec![];
+            let mut never_sent = vec![];
+            for n in 1..=MAX_REQUEST_BUILDS_PER_PEER + 1 {
+                let stuck = if pending_discovery {
+                    let (tx, rx) = oneshot::channel();
+                    never_answered.push(tx);
+                    SendMessageResponse::PendingDiscovery(rx)
+                } else {
+                    let (tx, rx) = oneshot::channel();
+                    never_sent.push(tx);
+                    SendMessageResponse::Queued(vec![MessageSendState::new(MessageTag::new(), rx)].into())
+                };
+                outbound_state.set_next_response(stuck).await;
+                service.spawn_handle_incoming_request(block_request(&db, peer.clone(), None));
+                outbound_state
+                    .wait_call_count(n, Duration::from_secs(10))
+                    .await
+                    .unwrap_or_else(|_| panic!("reply {n} was not built (pending discovery: {pending_discovery})"));
+            }
+            // All still in flight, waiting on their replies
+            assert_eq!(
+                service.inflight_inbound_requests.pending_for(&peer.node_id),
+                MAX_REQUEST_BUILDS_PER_PEER + 1
+            );
+        }
     }
 
     /// Runs `handle_outbound_request` with an outbound mock whose send of the request resolves to whatever is sent on

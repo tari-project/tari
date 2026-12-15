@@ -38,6 +38,7 @@ use tari_p2p::services::liveness::error::LivenessError;
 use tari_script::ScriptError;
 use tari_service_framework::reply_channel::TransportChannelError;
 use tari_transaction_components::{
+    MicroMinotari,
     TransactionBuilderError,
     key_manager::error::KeyManagerError,
     transaction_components::{EncryptedDataError, TransactionError},
@@ -220,6 +221,14 @@ pub enum TransactionServiceError {
     InvalidTransactionInputs,
     #[error("Fee increase is zero")]
     ZeroFeeIncrease,
+    #[error(
+        "The replacement needs a total fee of {required}, but the original inputs only leave {available} after the \
+         amount"
+    )]
+    FeeIncreaseExceedsChange {
+        available: MicroMinotari,
+        required: MicroMinotari,
+    },
     #[error("Error signing sidechain data: `{0}`")]
     SidechainSigningError(String),
     #[error("Invalid data for a burn transaction: `{0}`")]

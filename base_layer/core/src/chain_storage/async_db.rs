@@ -363,6 +363,11 @@ impl<B: BlockchainBackend + 'static> AsyncBlockchainDb<B> {
     );
 
     make_async_fn!(
+        fetch_header_by_block_hash_with_metadata(hash: HashOutput) -> (Option<BlockHeader>, ChainMetadata),
+        "fetch_header_by_block_hash_with_metadata"
+    );
+
+    make_async_fn!(
         fetch_header_containing_kernel_mmr(mmr_position: u64) -> ChainHeader,
         "fetch_header_containing_kernel_mmr"
     );
@@ -411,6 +416,16 @@ impl<B: BlockchainBackend + 'static> AsyncBlockchainDb<B> {
     make_async_fn!(
         fetch_vm_key_for_held_ancestry(header: BlockHeader, oldest_key_height: u64) -> CandidateVmKey,
         "fetch_vm_key_for_held_ancestry"
+    );
+
+    make_async_fn!(
+        fetch_held_header(hash: HashOutput) -> Option<ChainHeader>,
+        "fetch_held_header"
+    );
+
+    make_async_fn!(
+        fetch_monero_seed_height(seed: Vec<u8>) -> Option<u64>,
+        "fetch_monero_seed_height"
     );
 
     make_async_fn!(

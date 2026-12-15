@@ -19,7 +19,10 @@
 // SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
 // WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 // USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-use tari_common_types::{epoch::VnEpoch, types::HashOutput};
+use tari_common_types::{
+    epoch::VnEpoch,
+    types::{FixedHash, HashOutput},
+};
 use tari_node_components::blocks::{BlockHeaderValidationError, BlockValidationError};
 use tari_transaction_components::{
     BanPeriod,
@@ -100,6 +103,12 @@ pub enum ValidationError {
     IncorrectPreviousHash { expected: String, block_hash: String },
     #[error("Bad block with hash '{hash}' and reason '{reason}' found")]
     BadBlockFound { hash: String, reason: String },
+    #[error("Block at checkpoint height {height} has hash {actual}, but the checkpoint is {expected}")]
+    CheckpointMismatch {
+        height: u64,
+        expected: FixedHash,
+        actual: FixedHash,
+    },
     #[error("Consensus Error: {0}")]
     ConsensusError(String),
     #[error("Duplicate kernel error: {0}")]
@@ -207,6 +216,7 @@ impl ValidationError {
             // A sync peer whose chain contains a block we hold as bad. (Block propagation, where the peer only relays
             // a hash, maps this to `CommsInterfaceError::KnownBadBlock` instead, which is not a ban.)
             err @ ValidationError::BadBlockFound { .. } |
+            err @ ValidationError::CheckpointMismatch { .. } |
             err @ ValidationError::ConsensusError(_) |
             err @ ValidationError::DuplicateKernelError(_) |
             err @ ValidationError::KernelExcessAlreadyInChain(_) |

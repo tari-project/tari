@@ -117,6 +117,15 @@ impl BlockSyncError {
 }
 
 impl BlockSyncError {
+    /// Whether the peer answered Busy: it is rate limiting us, which is not misbehaviour
+    pub fn is_peer_busy(&self) -> bool {
+        matches!(
+            self,
+            BlockSyncError::RpcError(RpcError::RequestFailed(status)) | BlockSyncError::RpcRequestError(status)
+                if status.is_busy()
+        )
+    }
+
     pub fn get_ban_reason(&self) -> Option<BanReason> {
         match self {
             // no ban
@@ -128,6 +137,7 @@ impl BlockSyncError {
             BlockSyncError::PeerNotFound |
             BlockSyncError::PeerDoesNotHaveHeaderTipBlocks(_) |
             BlockSyncError::SyncRoundFailed => None,
+            _ if self.is_peer_busy() => None,
             BlockSyncError::ChainStorageError(e) => e.get_ban_reason(),
             // short ban
             err @ BlockSyncError::MaxLatencyExceeded { .. } |
@@ -151,5 +161,29 @@ impl BlockSyncError {
 
             BlockSyncError::ValidationError(err) => ValidationError::get_ban_reason(err),
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn a_busy_status_is_not_banned() {
+        assert!(
+            BlockSyncError::RpcRequestError(RpcStatus::busy("later"))
+                .get_ban_reason()
+                .is_none()
+        );
+        assert!(
+            BlockSyncError::RpcError(RpcError::RequestFailed(RpcStatus::busy("later")))
+                .get_ban_reason()
+                .is_none()
+        );
+        assert!(
+            BlockSyncError::RpcRequestError(RpcStatus::general("x"))
+                .get_ban_reason()
+                .is_some()
+        );
     }
 }

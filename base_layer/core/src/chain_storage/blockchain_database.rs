@@ -385,6 +385,8 @@ where B: BlockchainBackend
             );
         }
 
+        self.rewind_off_non_checkpointed_chain()?;
+
         if config.cleanup_orphans_at_startup {
             match self.cleanup_all_orphans() {
                 Ok(_) => info!(target: LOG_TARGET, "Orphan database cleaned out at startup.",),
@@ -432,6 +434,24 @@ where B: BlockchainBackend
         self.initialize_blockchain_check_tasks()?;
         self.prune_database_background_task()?;
 
+        Ok(())
+    }
+
+    /// Rewinds a stored chain that this release no longer accepts below the derived Monero coinbase activation height
+    /// (see `consensus::checkpoints`): one that misses a checkpoint, or that has a block above the last checkpoint
+    /// with a target over the pre-fork cap. Such a chain was accepted by an older release; it is rewound to the last
+    /// checkpoint it does have, so that sync can replace the rest.
+    fn rewind_off_non_checkpointed_chain(&self) -> Result<(), ChainStorageError> {
+        let mut db = self.db_write_access()?;
+        let Some(height) = non_checkpointed_chain_rewind_height(&*db, &self.consensus_manager)? else {
+            return Ok(());
+        };
+        warn!(
+            target: LOG_TARGET,
+            "The stored chain does not match this release's checkpoints below the derived Monero coinbase activation \
+             height. Rewinding to height {height}, the last checkpoint it matches."
+        );
+        rewind_to_height(&mut *db, height)?;
         Ok(())
     }
 
@@ -1911,6 +1931,16 @@ where B: BlockchainBackend
         fetch_header_by_block_hash(&*db, hash)
     }
 
+    /// As [`Self::fetch_header_by_block_hash`], together with the chain metadata read under the same lock, so that the
+    /// header height can be compared with the tip consistently
+    pub fn fetch_header_by_block_hash_with_metadata(
+        &self,
+        hash: HashOutput,
+    ) -> Result<(Option<BlockHeader>, ChainMetadata), ChainStorageError> {
+        let db = self.db_read_access()?;
+        Ok((fetch_header_by_block_hash(&*db, hash)?, db.fetch_chain_metadata()?))
+    }
+
     /// Returns a connected header in the main chain by block hash
     pub fn fetch_chain_header_by_block_hash(&self, hash: HashOutput) -> Result<Option<ChainHeader>, ChainStorageError> {
         let db = self.db_read_access()?;
@@ -2466,10 +2496,8 @@ where B: BlockchainBackend
         oldest_key_height: u64,
     ) -> Result<CandidateVmKey, ChainStorageError> {
         let db = self.db_read_access()?;
-        let parent = match db.fetch_chain_header_in_all_chains(&header.prev_hash) {
-            Ok(parent) => parent,
-            Err(ChainStorageError::ValueNotFound { .. }) => return Ok(CandidateVmKey::UnknownAncestry),
-            Err(e) => return Err(e),
+        let Some(parent) = fetch_header_if_held(&*db, &header.prev_hash)? else {
+            return Ok(CandidateVmKey::UnknownAncestry);
         };
         if header.height != parent.height().saturating_add(1) {
             return Ok(CandidateVmKey::WrongHeight {
@@ -2485,6 +2513,18 @@ where B: BlockchainBackend
             Err(ChainStorageError::ValueNotFound { .. }) => Ok(CandidateVmKey::UnknownAncestry),
             Err(e) => Err(e),
         }
+    }
+
+    /// The header with `hash`, on the main chain or in the orphan pool, if we hold it
+    pub fn fetch_held_header(&self, hash: HashOutput) -> Result<Option<ChainHeader>, ChainStorageError> {
+        let db = self.db_read_access()?;
+        fetch_header_if_held(&*db, &hash)
+    }
+
+    /// The lowest height at which a committed header used the monero `seed`, or `None` if none has
+    pub fn fetch_monero_seed_height(&self, seed: Vec<u8>) -> Result<Option<u64>, ChainStorageError> {
+        let db = self.db_read_access()?;
+        db.fetch_monero_seed_height(&seed)
     }
 
     /// Returns true if this block exists in the chain, or is orphaned.
@@ -3732,7 +3772,7 @@ where
     let mut header = start_header;
     let mut prev_hash;
     loop {
-        let algo = header.header().pow_algo();
+        let algo = header.header().pow.pow_algo;
         let (in_window, is_full) = take(algo);
         if in_window {
             walk.window.push(WindowHeader {
@@ -4090,6 +4130,85 @@ fn check_for_valid_height<T: BlockchainBackend>(db: &T, height: u64) -> Result<(
     Ok((tip_height, height < pruned_height))
 }
 
+/// The height to rewind the stored chain to so that it matches the checkpoints, or `None` if it already does. See
+/// `BlockchainDatabase::rewind_off_non_checkpointed_chain`.
+fn non_checkpointed_chain_rewind_height<T: BlockchainBackend>(
+    db: &T,
+    rules: &BaseNodeConsensusManager,
+) -> Result<Option<u64>, ChainStorageError> {
+    let header_tip = db.fetch_last_header()?.height;
+    let checkpoints = rules.checkpoints();
+    let stored = checkpoints
+        .get(..checkpoints.partition_point(|c| c.height <= header_tip))
+        .unwrap_or_default();
+    let matches = |index: usize| -> Result<bool, ChainStorageError> {
+        let checkpoint = stored
+            .get(index)
+            .ok_or_else(|| ChainStorageError::InvalidOperation(format!("Checkpoint index {index} out of range")))?;
+        Ok(fetch_header(db, checkpoint.height)?.hash() == checkpoint.hash)
+    };
+    let checkpoint_height_before =
+        |index: usize| index.checked_sub(1).and_then(|i| stored.get(i)).map_or(0, |c| c.height);
+
+    // Each header commits to the one before it, so once a stored header misses a checkpoint every later checkpoint is
+    // missed too, and the first miss can be found by bisection
+    if let Some(last) = stored.len().checked_sub(1) &&
+        !matches(last)?
+    {
+        if !matches(0)? {
+            return Ok(Some(0));
+        }
+        let (mut matched, mut missed) = (0usize, last);
+        while missed.saturating_sub(matched) > 1 {
+            let mid = matched.saturating_add(missed.saturating_sub(matched) / 2);
+            if matches(mid)? {
+                matched = mid;
+            } else {
+                missed = mid;
+            }
+        }
+        return Ok(Some(checkpoint_height_before(missed)));
+    }
+
+    // Above the last checkpoint and below the activation height, the caps are what bounds a chain's work. A network
+    // without checkpoints has no fork to protect and no caps.
+    if checkpoints.is_empty() {
+        return Ok(None);
+    }
+    let last_checkpoint_height = stored.last().map_or(0, |c| c.height);
+    let end = header_tip.min(rules.derived_monero_coinbase_activation_height().saturating_sub(1));
+    for height in last_checkpoint_height.saturating_add(1)..=end {
+        let header = db.fetch_chain_header_by_height(height)?;
+        if !meets_pre_fork_rules(rules, header.header(), header.accumulated_data()) {
+            return Ok(Some(last_checkpoint_height));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether a block has the checkpoint hash at its height, if there is one, and a target within the pre-fork cap if it
+/// is below the derived Monero coinbase activation height (see `consensus::checkpoints`). `HeaderFullValidator`
+/// enforces both on new headers; this is for blocks already held, which an older release may have accepted without
+/// them. A network without checkpoints has no caps either, so nothing is checked there.
+fn meets_pre_fork_rules(
+    rules: &BaseNodeConsensusManager,
+    header: &BlockHeader,
+    accumulated_data: &BlockHeaderAccumulatedData,
+) -> bool {
+    if rules.checkpoints().is_empty() {
+        return true;
+    }
+    let height = header.height;
+    if rules
+        .checkpoint_at(height)
+        .is_some_and(|checkpoint| checkpoint.hash != accumulated_data.hash)
+    {
+        return false;
+    }
+    height >= rules.derived_monero_coinbase_activation_height() ||
+        accumulated_data.target_difficulty <= rules.consensus_constants(height).max_pow_difficulty(header.pow_algo())
+}
+
 /// Removes blocks from the db from current tip to specified height.
 /// Returns the blocks removed, ordered from tip to height.
 ///
@@ -4384,6 +4503,11 @@ fn rewind_or_reset_to_hash<T: BlockchainBackend>(
 /// activation height, so an attacker able to mount it can mount it a day early and the anchor never sees it
 /// either way. What the anchor buys is that the pre-fork range is sealed permanently after the window closes,
 /// and buying that at the cost of partitioning honest nodes on routine reorgs would be a bad trade.
+///
+/// The anchor only protects a node whose own tip is past the window. A node still syncing the pre-fork range, or one
+/// whose tip is inside the window, is protected instead by the checkpoints in `consensus::checkpoints`, which fix the
+/// block hash at regular heights below the activation height, and by the caps on the pre-fork RandomXM and Cuckaroo
+/// targets in the consensus constants, which bound how much work a forged chain between two checkpoints can claim.
 pub const GHSA_DEEP_REORG_CONFIRMATION_WINDOW: u64 = 360;
 
 /// GHSA-3qmx-q9pv-f3m4 deep reorg anchor: is this reorg trying to put blocks written under the advisory's
@@ -4403,8 +4527,8 @@ pub const GHSA_DEEP_REORG_CONFIRMATION_WINDOW: u64 = 360;
 ///     (`blocks/accumulated_data.rs`), so a block that did no work still counts for the full target;
 ///   * fork choice is pure `total_accumulated_difficulty`, with height only a tiebreak
 ///     (`consensus/chain_strength_comparer.rs`);
-///   * there is no reorg depth cap and no consensus checkpoint, and MainNet RandomXM has `max_difficulty =
-///     Difficulty::max()`.
+///   * there is no reorg depth cap, and before the pre-fork checkpoints and caps (below) MainNet RandomXM had
+///     `max_difficulty = Difficulty::max()` and there was no consensus checkpoint.
 ///
 /// So an attacker forks below the activation height, re-uses one real high difficulty Monero solution to mint
 /// blocks for free under the legacy rules, ramps the LWMA target, out-accumulates the honest chain and unwinds
@@ -4441,7 +4565,8 @@ pub const GHSA_DEEP_REORG_CONFIRMATION_WINDOW: u64 = 360;
 ///     `u64::MAX`, so the (saturating) engagement height is `u64::MAX` too and no reachable tip reaches it, and on
 ///     LocalNet the activation height is 0, so `lowest_new_block_height < 0` is never true and it is equally inert. It
 ///     also keeps the rule inert for a node syncing history: a node below the engagement height applies the pre-fork
-///     rules and reorgs freely inside the pre-fork range, exactly as it must to reconstruct history.
+///     rules and reorgs freely inside the pre-fork range, exactly as it must to reconstruct history, with the
+///     checkpoints and the pre-fork caps (see [`GHSA_DEEP_REORG_CONFIRMATION_WINDOW`]) bounding what it can be fed.
 ///
 /// # This is a consensus rule
 ///
@@ -4995,6 +5120,31 @@ fn swap_to_strongest_orphan_tip<T: BlockchainBackend>(
         return Ok(SwapAttempt::Refused);
     }
 
+    // Orphans are held across restarts and a startup rewind moves the blocks it removes into the orphan pool, so a
+    // fork can contain blocks accepted before the pre-fork checkpoints and caps existed. `reorganize_chain` only
+    // checks bodies, so they are checked here, and the fork is dropped from the first block that fails.
+    if let Some(block) = reorg_chain
+        .iter()
+        .find(|block| !meets_pre_fork_rules(consensus_manager, block.header(), block.accumulated_data()))
+    {
+        warn!(
+            target: LOG_TARGET,
+            "Refusing fork tip #{} ({}): block #{} ({}) does not match this release's checkpoints or pre-fork target \
+             caps. Dropping it.",
+            best_fork_header.height(),
+            best_fork_header.hash(),
+            block.height(),
+            block.hash(),
+        );
+        let mut txn = DbTransaction::new();
+        for hash in orphan_subtree_hashes(db, *block.hash())?.iter().rev() {
+            txn.delete_orphan(*hash);
+        }
+        db.write(txn)?;
+        remove_non_canonical_headers(db)?;
+        return Ok(SwapAttempt::Refused);
+    }
+
     // A fork that resets a pruned node to the genesis block also has to beat everything we hold, so that a short fork
     // cannot wipe a stronger header chain we validated. Drop it as the deep reorg anchor does.
     let reset_reference = reset_reference(db, chain_strength_comparer, fork_hash)?;
@@ -5315,6 +5465,18 @@ fn get_vm_key_for_candidate_header<T: BlockchainBackend>(
 ) -> Result<(FixedHash, u64), ChainStorageError> {
     let parent = db.fetch_chain_header_in_all_chains(&header.prev_hash)?;
     get_vm_key_above_parent(db, header.height, parent)
+}
+
+/// The header with `hash`, on the main chain or in the orphan pool, or `None` if we do not hold it
+fn fetch_header_if_held<T: BlockchainBackend>(
+    db: &T,
+    hash: &HashOutput,
+) -> Result<Option<ChainHeader>, ChainStorageError> {
+    match db.fetch_chain_header_in_all_chains(hash) {
+        Ok(header) => Ok(Some(header)),
+        Err(ChainStorageError::ValueNotFound { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// As [`get_vm_key_for_candidate_header`], for a candidate at `height` whose parent has been fetched already
@@ -7327,6 +7489,149 @@ mod test {
             db.test_db_write_access().unwrap().repair_orphan_chain_tips().unwrap(),
             0
         );
+    }
+
+    mod non_checkpointed_chain {
+        use super::*;
+        use crate::{
+            consensus::{BaseNodeConsensusManager, checkpoints::Checkpoint},
+            test_helpers::blockchain::create_custom_blockchain_at_path,
+        };
+
+        /// LocalNet rules with the derived Monero coinbase activation at height 100, so that the chains here are
+        /// below it
+        fn rules(checkpoints: Vec<Checkpoint>) -> BaseNodeConsensusManager {
+            BaseNodeConsensusManager::builder(Network::LocalNet)
+                .add_consensus_constants(
+                    ConsensusConstantsBuilder::new(Network::LocalNet)
+                        .with_derive_monero_coinbase_hasher(false)
+                        .build(),
+                )
+                .add_consensus_constants(
+                    ConsensusConstantsBuilder::new(Network::LocalNet)
+                        .with_effective_from_height(100)
+                        .build(),
+                )
+                .with_checkpoints(checkpoints)
+                .build()
+                .unwrap()
+        }
+
+        /// A LocalNet chain of five blocks, and the hash at each height
+        fn chain() -> (BlockchainDatabase<TempDatabase>, Vec<FixedHash>) {
+            let db = create_new_blockchain();
+            create_main_chain(&db, block_specs!(["A->GB"], ["B->A"], ["C->B"], ["D->C"], ["E->D"]));
+            let hashes = (0..=5).map(|h| db.fetch_header(h).unwrap().unwrap().hash()).collect();
+            (db, hashes)
+        }
+
+        fn checkpoint(height: u64, hash: FixedHash) -> Checkpoint {
+            Checkpoint { height, hash }
+        }
+
+        fn rewind_height(db: &BlockchainDatabase<TempDatabase>, checkpoints: Vec<Checkpoint>) -> Option<u64> {
+            non_checkpointed_chain_rewind_height(&*db.db_read_access().unwrap(), &rules(checkpoints)).unwrap()
+        }
+
+        const WRONG: FixedHash = FixedHash::new([7u8; 32]);
+
+        #[test]
+        fn a_chain_matching_its_checkpoints_is_kept() {
+            let (db, hashes) = chain();
+            assert_eq!(
+                rewind_height(&db, vec![checkpoint(2, hashes[2]), checkpoint(4, hashes[4])]),
+                None
+            );
+            // Checkpoints above the header tip are not looked at
+            assert_eq!(
+                rewind_height(&db, vec![checkpoint(2, hashes[2]), checkpoint(9, WRONG)]),
+                None
+            );
+            // Nor are any on a network without them
+            assert_eq!(rewind_height(&db, vec![]), None);
+        }
+
+        #[test]
+        fn a_chain_is_rewound_to_the_last_checkpoint_it_matches() {
+            let (db, hashes) = chain();
+            assert_eq!(
+                rewind_height(&db, vec![checkpoint(2, hashes[2]), checkpoint(4, WRONG)]),
+                Some(2)
+            );
+            assert_eq!(
+                rewind_height(&db, vec![checkpoint(2, WRONG), checkpoint(4, WRONG)]),
+                Some(0)
+            );
+            // Found by bisection over many checkpoints
+            let checkpoints = (1u64..=5)
+                .zip(hashes.iter().skip(1))
+                .map(|(h, hash)| checkpoint(h, if h < 4 { *hash } else { WRONG }))
+                .collect();
+            assert_eq!(rewind_height(&db, checkpoints), Some(3));
+        }
+
+        #[test]
+        fn a_chain_with_a_target_over_the_cap_above_the_last_checkpoint_is_rewound_to_it() {
+            let db = create_new_blockchain();
+            let max = rules(vec![])
+                .consensus_constants(3)
+                .max_pow_difficulty(PowAlgorithm::Sha3x);
+            assert!(
+                max < Difficulty::from_u64(2).unwrap(),
+                "the test needs a block over the LocalNet cap"
+            );
+            create_main_chain(&db, block_specs!(["A->GB"], ["B->A"], ["C->B"], ["D->C"], ["E->D"]));
+            // Store block C as an older release would have accepted it, with a target over the cap
+            {
+                let write = db.db_write_access().unwrap();
+                let mut accum = write
+                    .fetch_chain_header_by_height(3)
+                    .unwrap()
+                    .accumulated_data()
+                    .clone();
+                accum.target_difficulty = Difficulty::from_u64(2).unwrap();
+                let last = write.fetch_chain_header_by_height(5).unwrap();
+                write.update_accumulated_difficulty(3, accum, last, false).unwrap();
+            }
+            let hash = |h| db.fetch_header(h).unwrap().unwrap().hash();
+
+            assert_eq!(rewind_height(&db, vec![checkpoint(1, hash(1))]), Some(1));
+            // A checkpoint above the block covers it
+            assert_eq!(rewind_height(&db, vec![checkpoint(4, hash(4))]), None);
+        }
+
+        /// A chain stored by a release without the checkpoints is rewound when the database is reopened with them,
+        /// headers and blocks alike, and the blocks removed cannot come back through the orphan pool, which this
+        /// store keeps across restarts (`cleanup_orphans_at_startup` is off)
+        #[test]
+        fn a_stored_chain_is_rewound_at_startup_and_stays_rewound() {
+            let path = tari_test_utils::paths::create_temporary_data_path();
+            let (hashes, next_block) = {
+                let db = create_custom_blockchain_at_path(&path, rules(vec![]), false);
+                let (_, chain) =
+                    create_main_chain(&db, block_specs!(["A->GB"], ["B->A"], ["C->B"], ["D->C"], ["E->D"]));
+                let (_, next) = create_chained_blocks(&db, block_specs!(["F->GB"]), chain["E"].clone());
+                let hashes: Vec<_> = (0..=5).map(|h| db.fetch_header(h).unwrap().unwrap().hash()).collect();
+                (hashes, next["F"].clone())
+            };
+
+            let db = create_custom_blockchain_at_path(
+                &path,
+                rules(vec![checkpoint(2, hashes[2]), checkpoint(4, WRONG)]),
+                true,
+            );
+            assert_eq!(db.fetch_last_header().unwrap().height, 2);
+            assert_eq!(db.get_height().unwrap(), 2);
+
+            // F extends the removed blocks C, D and E, which are held as orphans. The fork is cut at D, the first block
+            // that misses a checkpoint, and dropped from there; C breaks no rule and is taken.
+            db.add_block(next_block.to_arc_block()).unwrap();
+            assert_eq!(db.get_height().unwrap(), 3);
+            assert_eq!(db.fetch_tip_header().unwrap().hash(), &hashes[3]);
+            for hash in [hashes[4], hashes[5], next_block.hash().to_owned()] {
+                assert!(!db.chain_block_or_orphan_block_exists(hash).unwrap());
+            }
+        }
     }
 
     mod get_orphan_link_main_chain {

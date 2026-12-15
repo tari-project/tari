@@ -64,6 +64,7 @@ where D: serde::Deserializer<'de> {
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct WalletConfig {
     pub override_from: Option<String>,
     /// DEPRECATED: The p2p config settings
@@ -116,6 +117,9 @@ pub struct WalletConfig {
     pub grpc_authentication: GrpcAuthentication,
     /// GRPC tls enabled
     pub grpc_tls_enabled: bool,
+    /// Refuse to start if Basic gRPC authentication is used without TLS on a non-loopback address.
+    #[serde(default)]
+    pub grpc_require_secure_auth: bool,
     /// Allowed GRPC methods for the wallet server
     #[serde(default = "default_grpc_server_allow_methods")]
     pub grpc_server_allow_methods: ConfigList<WalletGrpcMethod>,
@@ -186,6 +190,7 @@ impl Default for WalletConfig {
             grpc_address: None,
             grpc_authentication: GrpcAuthentication::default(),
             grpc_tls_enabled: false,
+            grpc_require_secure_auth: false,
             grpc_server_allow_methods: default_grpc_server_allow_methods(),
             base_node_service_peers: StringList::default(),
             recovery_retry_limit: 3,
@@ -238,4 +243,46 @@ pub enum TransactionStage {
     MinedUnconfirmed,
     Mined,
     TimedOut,
+}
+
+#[cfg(test)]
+mod test {
+    use tari_common::{
+        DefaultConfigLoader,
+        config::{Config, Environment, Map},
+    };
+    use tari_common_types::grpc_authentication::GrpcAuthentication;
+
+    use super::WalletConfig;
+
+    #[test]
+    fn env_vars_populate_wallet_grpc_basic_authentication() {
+        let mut env = Map::new();
+        env.insert(
+            "TARI_WALLET__GRPC_AUTHENTICATION__USERNAME".to_string(),
+            "mcp_wallet".to_string(),
+        );
+        env.insert(
+            "TARI_WALLET__GRPC_AUTHENTICATION__PASSWORD".to_string(),
+            "per_run_secret_token".to_string(),
+        );
+        let cfg = Config::builder()
+            .add_source(
+                Environment::with_prefix("TARI")
+                    .prefix_separator("_")
+                    .separator("__")
+                    .source(Some(env)),
+            )
+            .build()
+            .unwrap();
+        let wallet_cfg = WalletConfig::load_from(&cfg).unwrap();
+
+        match wallet_cfg.grpc_authentication {
+            GrpcAuthentication::Basic { username, password } => {
+                assert_eq!(username, "mcp_wallet");
+                assert_eq!(password.reveal().as_slice(), b"per_run_secret_token");
+            },
+            other => panic!("Expected GrpcAuthentication::Basic, got {other:?}"),
+        }
+    }
 }

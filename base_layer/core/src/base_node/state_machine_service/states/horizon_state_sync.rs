@@ -90,6 +90,7 @@ impl HorizonStateSync {
         let rules = shared.consensus_rules.clone();
         let prover = CryptoFactories::default().range_proof;
         let validator = shared.sync_validators.final_horizon_state.clone();
+        let mut unavailable_peers = std::mem::take(&mut shared.sync_peers_unavailable);
         let mut horizon_sync = HorizonStateSynchronization::new(
             config,
             db,
@@ -99,6 +100,7 @@ impl HorizonStateSync {
             target_horizon_sync_height,
             prover,
             validator,
+            &mut unavailable_peers,
         );
 
         let status_event_sender = shared.status_event_sender.clone();
@@ -124,7 +126,10 @@ impl HorizonStateSync {
             });
         });
 
-        match horizon_sync.synchronize().await {
+        let result = horizon_sync.synchronize().await;
+        drop(horizon_sync);
+        shared.sync_peers_unavailable = unavailable_peers;
+        match result {
             Ok(()) => {
                 info!(target: LOG_TARGET, "Horizon state has synchronized.");
                 StateEvent::HorizonStateSynchronized

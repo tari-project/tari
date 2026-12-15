@@ -1171,12 +1171,13 @@ pub fn get_default_config(use_mining_config: bool) -> [&'static str; 12] {
 }
 
 /// Writes a single file concatenating all the provided sources to the specified path. If the parent directory does not
-/// exist, it is created. The file is created with `create_new`, so an existing file (or symlink) is never followed or
-/// overwritten: if one is already there, it is left untouched and will be loaded (and trust-checked) as an existing
-/// config file. Returns `Ok(true)` if a new file was created, or `Ok(false)` if the file already existed.
+/// exist, it is created with mode 0700 (unix). The file is created with `create_new`, so an existing file (or symlink)
+/// is never followed or overwritten: if one is already there, it is left untouched and will be loaded (and
+/// trust-checked) as an existing config file. Returns `Ok(true)` if a new file was created, or `Ok(false)` if the file
+/// already existed.
 pub fn write_config_to<P: AsRef<Path>>(path: P, sources: &[&str]) -> Result<bool, std::io::Error> {
     if let Some(d) = path.as_ref().parent() {
-        fs::create_dir_all(d)?
+        crate::dir_utils::create_private_dir_all(d)?
     };
     let mut file = match OpenOptions::new().write(true).create_new(true).open(path.as_ref()) {
         Ok(file) => file,
@@ -1953,6 +1954,12 @@ password = "scoped"
         assert!(write_config_to(&path, &["first"]).unwrap());
         assert!(!write_config_to(&path, &["second"]).unwrap());
         assert_eq!(fs::read_to_string(&path).unwrap(), "first\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(path.parent().unwrap()).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
     }
 
     #[test]

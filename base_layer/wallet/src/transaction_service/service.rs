@@ -36,6 +36,7 @@ use sha2::Sha256;
 use tari_common::configuration::Network;
 use tari_common_types::{
     burn_proof::PartialBurnClaimProof,
+    chain_metadata::ChainMetadata,
     epoch::VnEpoch,
     payment_reference::generate_payment_reference,
     tari_address::{TariAddress, TariAddressFeatures},
@@ -172,6 +173,33 @@ use crate::{
 };
 
 const LOG_TARGET: &str = "wallet::transaction_service::service";
+const HTLC_TIP_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PENDING_HTLC_TIP_LOOKUPS: usize = 1;
+
+#[derive(Clone, Copy, Debug)]
+pub enum HtlcTipSource {
+    Cached,
+    Lookup,
+}
+
+impl std::fmt::Display for HtlcTipSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cached => f.write_str("cached"),
+            Self::Lookup => f.write_str("lookup"),
+        }
+    }
+}
+
+struct PendingHtlcTipLookup {
+    destination: TariAddress,
+    amount: MicroMinotari,
+    selection_criteria: UtxoSelectionCriteria,
+    fee_per_gram: MicroMinotari,
+    payment_id: MemoField,
+    tip_height: Result<u64, TransactionServiceError>,
+    reply_channel: oneshot::Sender<Result<TransactionServiceResponse, TransactionServiceError>>,
+}
 
 /// TransactionService allows for the management of multiple inbound and outbound transaction protocols
 /// which are uniquely identified by a tx_id. The TransactionService generates and accepts the various protocol
@@ -194,6 +222,8 @@ pub struct TransactionService<TBackend, TWalletConnectivity, TKeyManagerInterfac
     active_transaction_broadcast_protocols: HashSet<TxId>,
     timeout_update_watch: Watch<Duration>,
     base_node_service: BaseNodeServiceHandle,
+    base_node_chain_metadata: Option<ChainMetadata>,
+    base_node_is_synced: Option<bool>,
     validation_in_progress: Arc<Mutex<()>>,
     in_flight_burn_proofs: Arc<std::sync::Mutex<HashSet<FixedHash>>>,
 }
@@ -265,6 +295,8 @@ where
             active_transaction_broadcast_protocols: HashSet::new(),
             timeout_update_watch,
             base_node_service,
+            base_node_chain_metadata: None,
+            base_node_is_synced: None,
             validation_in_progress: Arc::new(Mutex::new(())),
             in_flight_burn_proofs: Arc::new(std::sync::Mutex::new(HashSet::new())),
         })
@@ -297,6 +329,8 @@ where
             JoinHandle<Result<OperationId, TransactionServiceProtocolError<OperationId>>>,
         > = FuturesUnordered::new();
 
+        let mut pending_htlc_tip_lookups: FuturesUnordered<JoinHandle<PendingHtlcTipLookup>> = FuturesUnordered::new();
+
         let mut base_node_service_event_stream = self.base_node_service.get_event_stream();
         let mut utxo_scanner_events = self.resources.utxo_scanner_handle.get_event_receiver();
         let mut output_manager_event_stream = self.resources.output_manager_service.get_event_stream();
@@ -321,7 +355,15 @@ where
                 event = base_node_service_event_stream.recv() => {
                     match event {
                         Ok(msg) => self.handle_base_node_service_event(msg).await,
-                        Err(e) => debug!(target: LOG_TARGET, "Lagging read on base node event broadcast channel: {e}"),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            warn!(
+                                target: LOG_TARGET,
+                                "Lagging read on base node event broadcast channel ({n} missed); clearing cached chain metadata"
+                            );
+                            self.base_node_chain_metadata = None;
+                            self.base_node_is_synced = None;
+                        },
+                        Err(e) => debug!(target: LOG_TARGET, "Error reading from base node event broadcast channel: {e}"),
                     };
                 },
                 event = utxo_scanner_events.recv() => {
@@ -339,6 +381,7 @@ where
                     let _result = self.handle_request(request,
                         &mut transaction_broadcast_protocol_handles,
                         &mut transaction_validation_protocol_handles,
+                        &mut pending_htlc_tip_lookups,
                         reply_tx,
                     ).await.inspect_err(|e| {
                         warn!(target: LOG_TARGET, "Error handling request: {e:?}");
@@ -386,6 +429,42 @@ where
                         Err(e) => error!(target: LOG_TARGET, "Error resolving Transaction Validation protocol: {e:?}"),
                     };
                 }
+                Some(join_result) = pending_htlc_tip_lookups.next() => {
+                    match join_result {
+                        Ok(pending) => {
+                            if pending.reply_channel.is_closed() {
+                                warn!(
+                                    target: LOG_TARGET,
+                                    "send_sha_atomic_swap_transaction: caller dropped reply channel before HTLC tip lookup completed; skipping send"
+                                );
+                                continue;
+                            }
+                            let resp = match pending.tip_height {
+                                Ok(tip_height) => self
+                                    .send_sha_atomic_swap_transaction(
+                                        pending.destination,
+                                        pending.amount,
+                                        pending.selection_criteria,
+                                        pending.fee_per_gram,
+                                        pending.payment_id,
+                                        tip_height,
+                                        HtlcTipSource::Lookup,
+                                        &mut transaction_broadcast_protocol_handles,
+                                    )
+                                    .await
+                                    .map(TransactionServiceResponse::ShaAtomicSwapTransactionSent),
+                                Err(e) => Err(e),
+                            };
+                            if pending.reply_channel.send(resp).is_err() {
+                                warn!(
+                                    target: LOG_TARGET,
+                                    "send_sha_atomic_swap_transaction: service reply cancelled"
+                                );
+                            }
+                        },
+                        Err(e) => error!(target: LOG_TARGET, "Error resolving HTLC tip lookup task: {e:?}"),
+                    };
+                }
                  _ = shutdown.wait() => {
                     info!(target: LOG_TARGET, "Transaction service shutting down because it received the shutdown signal");
                     break;
@@ -407,6 +486,7 @@ where
         transaction_validation_join_handles: &mut FuturesUnordered<
             JoinHandle<Result<OperationId, TransactionServiceProtocolError<OperationId>>>,
         >,
+        pending_htlc_tip_lookups: &mut FuturesUnordered<JoinHandle<PendingHtlcTipLookup>>,
         reply_channel: oneshot::Sender<Result<TransactionServiceResponse, TransactionServiceError>>,
     ) -> Result<(), TransactionServiceError> {
         let mut reply_channel = Some(reply_channel);
@@ -1174,20 +1254,41 @@ where
                 fee_per_gram,
                 payment_id,
             ) => {
-                async {
-                    let res = self
-                        .send_sha_atomic_swap_transaction(
-                            destination,
-                            amount,
-                            selection_criteria,
-                            fee_per_gram,
-                            payment_id,
-                            transaction_broadcast_join_handles,
-                        )
-                        .await?;
-                    Ok(TransactionServiceResponse::ShaAtomicSwapTransactionSent(res))
+                if let Err(err) = self.validate_sha_atomic_swap_send(&destination, &selection_criteria) {
+                    Err(err)
+                } else if let (Some(true), Some(metadata)) =
+                    (self.base_node_is_synced, self.base_node_chain_metadata.as_ref())
+                {
+                    let tip_height = metadata.best_block_height();
+                    self.send_sha_atomic_swap_transaction(
+                        destination,
+                        amount,
+                        selection_criteria,
+                        fee_per_gram,
+                        payment_id,
+                        tip_height,
+                        HtlcTipSource::Cached,
+                        transaction_broadcast_join_handles,
+                    )
+                    .await
+                    .map(TransactionServiceResponse::ShaAtomicSwapTransactionSent)
+                } else if pending_htlc_tip_lookups.len() >= MAX_PENDING_HTLC_TIP_LOOKUPS {
+                    Err(TransactionServiceError::ServiceError(
+                        "Base node tip lookup already in progress for HTLC send".to_string(),
+                    ))
+                } else {
+                    let reply_channel = reply_channel.take().expect("reply_channel is Some");
+                    self.spawn_htlc_tip_lookup(
+                        destination,
+                        amount,
+                        selection_criteria,
+                        fee_per_gram,
+                        payment_id,
+                        reply_channel,
+                        pending_htlc_tip_lookups,
+                    );
+                    return Ok(());
                 }
-                .await
             },
 
             // Handled here rather than in the output manager so that it cannot interleave with a submit of the same
@@ -1880,8 +1981,15 @@ where
 
     async fn handle_base_node_service_event(&mut self, event: Arc<BaseNodeEvent>) {
         match (*event).clone() {
-            BaseNodeEvent::BaseNodeStateChanged(_state) => {
-                trace!(target: LOG_TARGET, "Received BaseNodeStateChanged event, but igoring",);
+            BaseNodeEvent::BaseNodeStateChanged(state) => {
+                trace!(
+                    target: LOG_TARGET,
+                    "Received BaseNodeStateChanged event (tip height: {:?}, is_synced: {:?})",
+                    state.chain_metadata.as_ref().map(|m| m.best_block_height()),
+                    state.is_synced,
+                );
+                self.base_node_chain_metadata = state.chain_metadata;
+                self.base_node_is_synced = state.is_synced;
             },
         }
     }
@@ -2222,23 +2330,11 @@ where
         Ok(tx_id)
     }
 
-    /// broadcasts a SHA-XTR atomic swap transaction
-    /// # Arguments
-    /// 'dest_pubkey': The Comms pubkey of the recipient node
-    /// 'amount': The amount of Tari to send to the recipient
-    /// 'fee_per_gram': The amount of fee per transaction gram to be included in transaction
-    #[allow(clippy::too_many_lines)]
-    pub async fn send_sha_atomic_swap_transaction(
-        &mut self,
-        destination: TariAddress,
-        amount: MicroMinotari,
-        selection_criteria: UtxoSelectionCriteria,
-        fee_per_gram: MicroMinotari,
-        payment_id: MemoField,
-        transaction_broadcast_join_handles: &mut FuturesUnordered<
-            JoinHandle<Result<TxId, TransactionServiceProtocolError<TxId>>>,
-        >,
-    ) -> Result<Box<(TxId, CompressedPublicKey, TransactionOutput)>, TransactionServiceError> {
+    fn validate_sha_atomic_swap_send(
+        &self,
+        destination: &TariAddress,
+        selection_criteria: &UtxoSelectionCriteria,
+    ) -> Result<(), TransactionServiceError> {
         // A ledger device signs an output's metadata only over the standard stealth script to the receiver, which it
         // builds itself, so it cannot sign the HTLC output's script. Refused here, before any input is selected,
         // rather than deep inside the build. Claiming or refunding an HTLC is not affected by this refusal.
@@ -2252,18 +2348,101 @@ where
                 reason: "Range limit coin-join cannot be set for send_sha_atomic_swap_transaction".to_string(),
             });
         }
+        self.verify_send(destination, TariAddressFeatures::create_one_sided_only())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_htlc_tip_lookup(
+        &self,
+        destination: TariAddress,
+        amount: MicroMinotari,
+        selection_criteria: UtxoSelectionCriteria,
+        fee_per_gram: MicroMinotari,
+        payment_id: MemoField,
+        reply_channel: oneshot::Sender<Result<TransactionServiceResponse, TransactionServiceError>>,
+        pending_htlc_tip_lookups: &mut FuturesUnordered<JoinHandle<PendingHtlcTipLookup>>,
+    ) {
+        let connectivity = self.resources.connectivity.clone();
+        let mut shutdown_signal = self.resources.shutdown_signal.clone();
+        pending_htlc_tip_lookups.push(tokio::spawn(async move {
+            let tip_height = tokio::select! {
+                biased;
+                _ = shutdown_signal.wait() => Err(TransactionServiceError::Shutdown),
+                res = tokio::time::timeout(HTLC_TIP_LOOKUP_TIMEOUT, async {
+                    let client = connectivity.obtain_base_node_wallet_rpc_client().await;
+                    let tip_info = client.get_tip_info().await.map_err(|e| {
+                        debug!(
+                            target: LOG_TARGET,
+                            "Failed to query base node tip height for HTLC refund lock height: {e}"
+                        );
+                        TransactionServiceError::ServiceError(
+                            "Failed to query base node tip height for HTLC refund lock height".to_string(),
+                        )
+                    })?;
+                    let metadata = tip_info.metadata.ok_or_else(|| {
+                        TransactionServiceError::ServiceError(
+                            "Base node tip info contains no chain metadata; cannot determine HTLC refund lock height"
+                                .to_string(),
+                        )
+                    })?;
+                    if !tip_info.is_synced {
+                        return Err(TransactionServiceError::ServiceError(
+                            "Base node is not synced; cannot determine HTLC refund lock height".to_string(),
+                        ));
+                    }
+                    Ok(metadata.best_block_height())
+                }) => match res {
+                    Ok(inner) => inner,
+                    Err(_) => Err(TransactionServiceError::ServiceError(
+                        "Timed out querying base node tip height for HTLC refund lock height".to_string(),
+                    )),
+                },
+            };
+            PendingHtlcTipLookup {
+                destination,
+                amount,
+                selection_criteria,
+                fee_per_gram,
+                payment_id,
+                tip_height,
+                reply_channel,
+            }
+        }));
+    }
+
+    /// Sends a SHA_XTR atomic swap transaction
+    /// # Arguments
+    /// 'dest_pubkey': The Comms pubkey of the recipient node
+    /// 'amount': The amount of Tari to send to the recipient
+    /// 'fee_per_gram': The amount of fee per transaction gram to be included in transaction
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    pub async fn send_sha_atomic_swap_transaction(
+        &mut self,
+        destination: TariAddress,
+        amount: MicroMinotari,
+        selection_criteria: UtxoSelectionCriteria,
+        fee_per_gram: MicroMinotari,
+        payment_id: MemoField,
+        tip_height: u64,
+        tip_source: HtlcTipSource,
+        transaction_broadcast_join_handles: &mut FuturesUnordered<
+            JoinHandle<Result<TxId, TransactionServiceProtocolError<TxId>>>,
+        >,
+    ) -> Result<Box<(TxId, CompressedPublicKey, TransactionOutput)>, TransactionServiceError> {
+        self.validate_sha_atomic_swap_send(&destination, &selection_criteria)?;
         let temp_tx_id = TxId::new_random();
-        self.verify_send(&destination, TariAddressFeatures::create_one_sided_only())?;
         // this can be anything, so lets generate a random private key
         let pre_image = CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng()));
         let hash: [u8; 32] = Sha256::digest(pre_image.as_bytes()).into();
 
-        // lets make the unlock height a day from now, 2 min blocks which gives us 30 blocks per hour * 24 hours
-
-        let tip_height = self.resources.db.get_last_scanned_height()?.unwrap_or(0);
-
+        // Anchor the refund unlock height a day ahead of the current chain tip (2 min blocks = 30 blocks/hour * 24h)
+        // rather than `last_scanned_height`, which can lag or be unset and would otherwise lock the refund in the past.
         const BLOCKS_PER_DAY: u64 = 24 * 30;
-        let height = tip_height.saturating_add(BLOCKS_PER_DAY);
+        let height = tip_height.checked_add(BLOCKS_PER_DAY).ok_or_else(|| {
+            TransactionServiceError::ServiceError(
+                "Base node tip height overflowed when computing HTLC refund lock height".to_string(),
+            )
+        })?;
 
         // lets create the HTLC script
         let script = htlc_script(
@@ -2375,6 +2554,14 @@ where
         .await?;
 
         let tx_output = output.to_transaction_output()?;
+        info!(
+            target: LOG_TARGET,
+            "Submitted HTLC transaction (TxId: {}, tip_height: {}, tip_source: {}, refund_lock_height: {})",
+            finalized.tx_id,
+            tip_height,
+            tip_source,
+            height,
+        );
 
         Ok(Box::new((finalized.tx_id, pre_image, tx_output)))
     }
@@ -2383,18 +2570,18 @@ where
     async fn send_one_sided_or_stealth(
         &mut self,
         dest_address: TariAddress,
-        amount: MicroMinotari,
-        selection_criteria: UtxoSelectionCriteria,
+        inputs: OneSidedInputs,
         output_features: OutputFeatures,
-        fee_per_gram: MicroMinotari,
         transaction_broadcast_join_handles: &mut FuturesUnordered<
             JoinHandle<Result<TxId, TransactionServiceProtocolError<TxId>>>,
         >,
         mut payment_id: MemoField,
     ) -> Result<TxId, TransactionServiceError> {
-        debug!(target: LOG_TARGET, "Sending one sided transaction to {dest_address} with amount {amount}");
+        debug!(target: LOG_TARGET, "Sending one sided transaction to {dest_address}");
         self.verify_send(&dest_address, TariAddressFeatures::create_one_sided_only())?;
-        if selection_criteria.range_limit.is_some() {
+        if let OneSidedInputs::Select { selection_criteria, .. } = &inputs &&
+            selection_criteria.range_limit.is_some()
+        {
             return Err(TransactionServiceError::RangeLimitError {
                 reason: "Range limit coin-join cannot be set for send_one_sided_or_stealth".to_string(),
             });
@@ -2422,33 +2609,80 @@ where
                 },
             )
             .map_err(TransactionServiceError::InvalidPaymentId)?;
-        let mut tx_builder = self
-            .resources
-            .output_manager_service
-            .prepare_transaction_to_send(
-                temp_tx_id,
+        let replacing = match &inputs {
+            OneSidedInputs::Select { replacing, .. } => *replacing,
+            OneSidedInputs::Sweep { .. } => None,
+        };
+        let (mut tx_builder, amount) = match inputs {
+            OneSidedInputs::Select {
                 amount,
-                selection_criteria.clone(),
-                output_features.clone(),
+                selection_criteria,
                 fee_per_gram,
-                script,
-                covenant,
-                payment_id.clone(),
-            )
-            .await?;
-        if let UtxoSelectionFilter::MustInclude { commitments } = selection_criteria.filter {
-            let inputs = tx_builder.inputs();
-            for commitment in commitments {
-                if !inputs.iter().any(|input| input.output.commitment() == &commitment) {
-                    return Err(TransactionServiceError::OutputManagerError(
-                        OutputManagerError::BuildError(format!(
-                            "The required UTXO with commitment {} was not selected",
-                            commitment.to_hex()
-                        )),
-                    ));
+                replacing,
+            } => {
+                let tx_builder = match replacing {
+                    // A replacement spends exactly the original's inputs, which stay locked to the original until the
+                    // swap
+                    Some(original) => {
+                        let UtxoSelectionFilter::MustInclude { commitments } = &selection_criteria.filter else {
+                            return Err(TransactionServiceError::InvalidTransactionInputs);
+                        };
+                        self.resources
+                            .output_manager_service
+                            .prepare_replacement_transaction_to_send(
+                                temp_tx_id,
+                                original,
+                                commitments.clone(),
+                                fee_per_gram,
+                            )
+                            .await?
+                    },
+                    None => {
+                        self.resources
+                            .output_manager_service
+                            .prepare_transaction_to_send(
+                                temp_tx_id,
+                                amount,
+                                selection_criteria.clone(),
+                                output_features.clone(),
+                                fee_per_gram,
+                                script,
+                                covenant,
+                                payment_id.clone(),
+                            )
+                            .await?
+                    },
+                };
+                if let UtxoSelectionFilter::MustInclude { commitments } = selection_criteria.filter {
+                    let inputs = tx_builder.inputs();
+                    for commitment in commitments {
+                        if !inputs.iter().any(|input| input.output.commitment() == &commitment) {
+                            return Err(TransactionServiceError::OutputManagerError(
+                                OutputManagerError::BuildError(format!(
+                                    "The required UTXO with commitment {} was not selected",
+                                    commitment.to_hex()
+                                )),
+                            ));
+                        }
+                    }
                 }
-            }
-        }
+                (tx_builder, amount)
+            },
+            OneSidedInputs::Sweep { commitments, fee } => {
+                // The memo as the recipient output will carry it, with the fee set below
+                let mut memo = payment_id.clone();
+                memo.set_fee(fee);
+                let tx_builder = self
+                    .resources
+                    .output_manager_service
+                    .prepare_sweep_to_recipient(temp_tx_id, commitments, fee, memo)
+                    .await?;
+                // The stored values the output manager checked the fee against, so nothing is left for change
+                let amount = tx_builder.get_total_input_value()?.saturating_sub(fee);
+                (tx_builder, amount)
+            },
+        };
+        debug!(target: LOG_TARGET, "One sided transaction to {dest_address} with amount {amount}");
         let fee_estimate = tx_builder.get_fee_estimate_without_change()?;
         payment_id.set_fee(fee_estimate);
 
@@ -2483,9 +2717,21 @@ where
         let change = finalized.change.clone().map(|change| vec![change]);
         self.resources
             .output_manager_service
-            .confirm_pending_transaction(temp_tx_id, Some(finalized.tx_id), change)
+            .confirm_replacement_transaction(temp_tx_id, Some(finalized.tx_id), replacing, change)
             .await
             .map_err(|e| TransactionServiceProtocolError::new(finalized.tx_id, e.into()))?;
+        if let Some(original) = replacing {
+            // The original's broadcast protocol stops on its next loop once it is cancelled.
+            // TODO: if the original is mined instead of the replacement it stays cancelled; reconcile it (un-cancel the
+            // original, cancel the replacement) - spec B, "replace_by_fee: build first, swap atomically".
+            if let Err(e) = self.resources.db.reject_completed_transaction(
+                original,
+                TxCancellationReason::Replaced,
+                Some(format!("Replaced by {}", finalized.tx_id)),
+            ) {
+                warn!(target: LOG_TARGET, "Failed to cancel TxId: {original} replaced by {}: {e:?}", finalized.tx_id);
+            }
+        }
         let sent_hashes = finalized.sent_output_hashes.clone();
         let change_hashes = finalized.change_output_hashes.clone();
         self.submit_transaction(
@@ -2948,10 +3194,13 @@ where
     ) -> Result<TxId, TransactionServiceError> {
         self.send_one_sided_or_stealth(
             destination,
-            amount,
-            selection_criteria,
+            OneSidedInputs::Select {
+                amount,
+                selection_criteria,
+                fee_per_gram,
+                replacing: None,
+            },
             output_features,
-            fee_per_gram,
             transaction_broadcast_join_handles,
             payment_id,
         )
@@ -3689,10 +3938,13 @@ where
     ) -> Result<TxId, TransactionServiceError> {
         self.send_one_sided_or_stealth(
             destination,
-            amount,
-            selection_criteria,
+            OneSidedInputs::Select {
+                amount,
+                selection_criteria,
+                fee_per_gram,
+                replacing: None,
+            },
             output_features,
-            fee_per_gram,
             transaction_broadcast_join_handles,
             payment_id,
         )
@@ -4400,6 +4652,10 @@ where
         let payment_id = original_transaction.payment_id.clone();
 
         let original_inputs = original_transaction.get_input_commitments_from_completed_transaction()?;
+        // The swap moves every input locked to the original, so the replacement must spend all of them
+        if original_inputs.len() != original_transaction.transaction.body.inputs().len() {
+            return Err(TransactionServiceError::InvalidTransactionInputs);
+        }
         let fee = original_transaction.fee.saturating_add(fee_increase);
 
         // Calculate transaction weight and fee_per_gram from total fee using original transaction
@@ -4418,19 +4674,42 @@ where
             "Replace-by-fee: Creating replacement for transaction {tx_id} with total fee {fee} (weight: {weight_in_grams} grams, fee_per_gram: {fee_per_gram})"
         );
 
-        // Cancel the original transaction to free its inputs in the output manager before creating the replacement
-        self.cancel_transaction(tx_id, TxCancellationReason::UserCancelled)
-            .await;
+        // The replacement spends exactly the original's inputs, so the fee can only come out of the original's change
+        let inputs = self
+            .resources
+            .output_manager_service
+            .get_outputs_by_commitments(original_inputs.clone())
+            .await?;
+        if inputs.len() != original_inputs.len() {
+            return Err(OutputManagerError::NoUtxosSelected {
+                criteria: UtxoSelectionCriteria::must_include(original_inputs),
+            }
+            .into());
+        }
+        let available = inputs
+            .iter()
+            .map(|o| o.wallet_output.value())
+            .sum::<MicroMinotari>()
+            .saturating_sub(original_amount);
+        if available < fee {
+            return Err(TransactionServiceError::FeeIncreaseExceedsChange {
+                available,
+                required: fee,
+            });
+        }
 
         let new_tx_id = self
-            .send_one_sided_transaction(
+            .send_one_sided_or_stealth(
                 destination,
-                original_amount,
-                UtxoSelectionCriteria::must_include(original_inputs),
+                OneSidedInputs::Select {
+                    amount: original_amount,
+                    selection_criteria: UtxoSelectionCriteria::must_include(original_inputs),
+                    fee_per_gram,
+                    replacing: Some(tx_id),
+                },
                 OutputFeatures::default(),
-                fee_per_gram,
-                payment_id,
                 transaction_broadcast_join_handles,
+                payment_id,
             )
             .await?;
 
@@ -4457,7 +4736,7 @@ where
     /// * `TransactionStorageError` - If the original transaction cannot be found
     /// * `TransactionAlreadyMined` - If the original transaction has already been mined
     /// * `KeyManagerServiceError` - If there are issues accessing cryptographic keys
-    #[allow(clippy::too_many_lines)]
+    /// * `OutputManagerError::FeeExceedsAvailable` - If the fee leaves less than dust of the outputs' value
     async fn user_pay_for_fee(
         &mut self,
         tx_id: TxId,
@@ -4508,40 +4787,43 @@ where
             total_amount
         );
 
-        let num_inputs = spendable_outputs.len();
-        let num_outputs = 2; // destination + change
-        let tip_height = self.db.get_last_scanned_height()?.unwrap_or(0);
-        let (weight_in_grams, fee_per_gram) = original_transaction.calculate_fee_per_gram_from_total_fee(
-            fee,
-            self.resources.consensus_manager.consensus_constants(tip_height),
-            num_inputs,
-            num_outputs,
-        )?;
+        // Only outputs the parent itself created: those received in it, or in another unmined record of the same
+        // transaction (one per recipient). A body that merely lists a wallet output, even under a copied kernel, does
+        // not make it the parent's to spend.
+        for output in self
+            .resources
+            .output_manager_service
+            .get_outputs_by_commitments(spendable_outputs.clone())
+            .await?
+        {
+            let received_in = output
+                .received_in_tx_id
+                .and_then(|id| self.db.get_completed_transaction(id).ok());
+            if received_in.is_none_or(|tx| tx.status.is_mined() || tx.transaction != original_transaction.transaction) {
+                return Err(TransactionServiceError::InvalidArgument(format!(
+                    "Output {} was not received in transaction {tx_id}",
+                    output.commitment.to_hex()
+                )));
+            }
+        }
 
-        debug!(
-            target: LOG_TARGET,
-            "user-pay-for-fee: Fee calculation - target_fee: {}, weight: {} grams, fee_per_gram: {} (calculated as {:.3} rounded)",
-            fee,
-            weight_in_grams,
-            fee_per_gram,
-            if weight_in_grams > 0 { fee.0 as f64 / weight_in_grams as f64 } else { 0.0 }
-        );
-
+        // The output manager refuses a fee the outputs cannot pay before anything is encumbered
         let new_tx_id = self
-            .send_one_sided_transaction(
+            .send_one_sided_or_stealth(
                 destination,
-                total_amount,
-                UtxoSelectionCriteria::must_include(spendable_outputs),
+                OneSidedInputs::Sweep {
+                    commitments: spendable_outputs,
+                    fee,
+                },
                 OutputFeatures::default(),
-                fee_per_gram,
-                original_transaction.payment_id,
                 transaction_broadcast_join_handles,
+                original_transaction.payment_id,
             )
             .await?;
 
         info!(
             target: LOG_TARGET,
-            "user-pay-for-fee: Created new transaction {new_tx_id} to spend outputs transaction with id: {tx_id}, weight: {weight_in_grams} grams"
+            "user-pay-for-fee: Created new transaction {new_tx_id} to spend outputs of transaction {tx_id} with fee {fee}"
         );
 
         Ok(new_tx_id)
@@ -5022,6 +5304,22 @@ where
 
         Ok(tx_ids)
     }
+}
+
+/// Where the inputs of a one-sided send come from.
+enum OneSidedInputs {
+    Select {
+        amount: MicroMinotari,
+        selection_criteria: UtxoSelectionCriteria,
+        fee_per_gram: MicroMinotari,
+        /// The unmined transaction this one replaces, spending exactly its inputs
+        replacing: Option<TxId>,
+    },
+    /// Exactly these outputs, paying exactly `fee`, with no change: the recipient gets everything else.
+    Sweep {
+        commitments: Vec<CompressedCommitment>,
+        fee: MicroMinotari,
+    },
 }
 
 /// This struct is a collection of the common resources that a protocol in the service requires.

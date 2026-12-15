@@ -52,6 +52,7 @@ impl BlockSync {
         shared: &mut BaseNodeStateMachine<B>,
     ) -> StateEvent {
         let mut attempts_without_block = std::mem::take(&mut shared.block_sync_attempts_without_block);
+        let mut unavailable_peers = std::mem::take(&mut shared.sync_peers_unavailable);
         let mut synchronizer = BlockSynchronizer::new(
             shared.config.blockchain_sync_config.clone(),
             shared.db.clone(),
@@ -59,6 +60,7 @@ impl BlockSync {
             &mut self.sync_peers,
             shared.sync_validators.block_body.clone(),
             &mut attempts_without_block,
+            &mut unavailable_peers,
         );
 
         let status_event_sender = shared.status_event_sender.clone();
@@ -108,6 +110,7 @@ impl BlockSync {
         let result = synchronizer.synchronize().await;
         drop(synchronizer);
         shared.block_sync_attempts_without_block = attempts_without_block;
+        shared.sync_peers_unavailable = unavailable_peers;
         match result {
             Ok(()) => {
                 info!(target: LOG_TARGET, "Blocks synchronized in {:.0?}", timer.elapsed());

@@ -78,12 +78,12 @@ axum = { version = "0.8.4", features = ["default", "http2"] }
 http = "0.2.12"
 utoipa = "6.0.0"
 utoipa-swagger-ui = { version = "10.0.2", features = ["axum"] }
-tower-http = { version = "0.6", features = ["limit"] }
+tower-http = { version = "0.6.7", features = ["limit", "timeout"] }
 # XMRig proxy dependencies
 bytes = "1.1"
 hex = "0.4.2"
 hyper = { version = "1.6.0", features = ["full"] }
-hyper-util = "0.1"
+hyper-util = { version = "0.1", features = ["http1", "server", "server-graceful", "service", "tokio"] }
 http-body-util = "0.1"
 
 [features]

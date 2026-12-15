@@ -23,6 +23,7 @@
 pub mod crossterm_events;
 pub mod db;
 pub mod events;
+pub mod secret_file;
 pub mod signal_handler;
 
 use std::sync::OnceLock;

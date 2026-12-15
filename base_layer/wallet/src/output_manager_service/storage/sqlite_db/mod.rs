@@ -24,7 +24,7 @@ use std::{ops::Range, str::FromStr};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use derivative::Derivative;
-use diesel::{connection::SimpleConnection, prelude::*, result::Error as DieselError};
+use diesel::{connection::SimpleConnection, dsl::not, prelude::*, result::Error as DieselError};
 use log::*;
 pub use new_output_sql::NewOutputSql;
 pub use output_sql::OutputSql;
@@ -1064,6 +1064,7 @@ impl OutputManagerBackend for OutputManagerSqliteDatabase {
     fn short_term_encumber_outputs(
         &self,
         tx_id: TxId,
+        replacing: Option<TxId>,
         outputs_to_send: &[DbWalletOutput],
         outputs_to_receive: &[DbWalletOutput],
     ) -> Result<(), OutputManagerStorageError> {
@@ -1077,39 +1078,50 @@ impl OutputManagerBackend for OutputManagerSqliteDatabase {
                 commitments.push(output.commitment.as_bytes());
             }
             conn.transaction::<_, _, _>(|conn| {
-                // Any output in the list without the `Unspent` or `EncumberedToBeReceived` status will invalidate the
-                // encumberance. `EncumberedToBeReceived` outputs are allowed because they represent pending
-                // transaction outputs that can be spent in chained transactions (e.g. user_pay_for_fee).
-                // Any output in the list without the `Unspent` or `EncumberedToBeReceived` status will invalidate the
-                // encumberance. `EncumberedToBeReceived` outputs are allowed because they represent pending
-                // transaction outputs that can be spent in chained transactions (e.g. user_pay_for_fee).
-                if !OutputSql::find_by_commitments_excluding_statuses(
-                    commitments.clone(),
-                    &[OutputStatus::Unspent, OutputStatus::EncumberedToBeReceived],
-                    conn,
-                )?
-                .is_empty()
-                {
-                    return Err(OutputManagerStorageError::OutputAlreadySpent);
-                };
+                if let Some(original) = replacing {
+                    // A replacement spends exactly the original's inputs. They stay locked to the original and only
+                    // move to the replacement when it is confirmed, so a replacement that fails leaves nothing behind.
+                    let locked: i64 = outputs::table
+                        .filter(outputs::commitment.eq_any(commitments))
+                        .filter(outputs::status.eq(OutputStatus::EncumberedToBeSpent as i32))
+                        .filter(outputs::spent_in_tx_id.eq(original.as_i64_wrapped()))
+                        .count()
+                        .get_result(conn)?;
+                    if usize::try_from(locked).ok() != Some(outputs_to_send.len()) {
+                        return Err(OutputManagerStorageError::OutputAlreadySpent);
+                    }
+                } else {
+                    // Any output in the list without the `Unspent` or `EncumberedToBeReceived` status will invalidate
+                    // the encumberance. `EncumberedToBeReceived` outputs are allowed because they represent pending
+                    // transaction outputs that can be spent in chained transactions (e.g. user_pay_for_fee).
+                    if !OutputSql::find_by_commitments_excluding_statuses(
+                        commitments.clone(),
+                        &[OutputStatus::Unspent, OutputStatus::EncumberedToBeReceived],
+                        conn,
+                    )?
+                    .is_empty()
+                    {
+                        return Err(OutputManagerStorageError::OutputAlreadySpent);
+                    };
 
-                let count = OutputSql::update_by_commitments(
-                    commitments,
-                    UpdateOutput {
-                        status: Some(OutputStatus::ShortTermEncumberedToBeSpent),
-                        spent_in_tx_id: Some(Some(tx_id)),
-                        ..Default::default()
-                    },
-                    conn,
-                )?;
-                if count != outputs_to_send.len() {
-                    let msg = format!(
-                        "Inconsistent short term encumbering! Lengths do not match - {} vs {}",
-                        count,
-                        outputs_to_send.len()
-                    );
-                    error!(target: LOG_TARGET, "{msg}");
-                    return Err(OutputManagerStorageError::UnexpectedResult(msg));
+                    let count = OutputSql::update_by_commitments(
+                        commitments,
+                        UpdateOutput {
+                            status: Some(OutputStatus::ShortTermEncumberedToBeSpent),
+                            spent_in_tx_id: Some(Some(tx_id)),
+                            ..Default::default()
+                        },
+                        conn,
+                    )?;
+                    if count != outputs_to_send.len() {
+                        let msg = format!(
+                            "Inconsistent short term encumbering! Lengths do not match - {} vs {}",
+                            count,
+                            outputs_to_send.len()
+                        );
+                        error!(target: LOG_TARGET, "{msg}");
+                        return Err(OutputManagerStorageError::UnexpectedResult(msg));
+                    }
                 }
 
                 // The change outputs are inserted in the same transaction as the encumbrance, so a failed attempt
@@ -1145,6 +1157,7 @@ impl OutputManagerBackend for OutputManagerSqliteDatabase {
         &self,
         tx_id: TxId,
         tx_id_update: Option<TxId>,
+        replacing: Option<TxId>,
         change_outputs_to_add: &[DbWalletOutput],
     ) -> Result<(), OutputManagerStorageError> {
         let start = Instant::now();
@@ -1153,6 +1166,43 @@ impl OutputManagerBackend for OutputManagerSqliteDatabase {
         let acquire_lock = start.elapsed();
 
         conn.immediate_transaction::<_, OutputManagerStorageError, _>(|conn| {
+            if let Some(original) = replacing {
+                // The original's change must not have been spent onwards (e.g. by a user_pay_for_fee child), as it
+                // can never exist once the replacement spends the original's inputs
+                let change_in_use: i64 = outputs::table
+                    .filter(outputs::received_in_tx_id.eq(original.as_i64_wrapped()))
+                    .filter(not(outputs::status.eq_any([
+                        OutputStatus::EncumberedToBeReceived as i32,
+                        OutputStatus::CancelledInbound as i32,
+                    ])))
+                    .count()
+                    .get_result(conn)?;
+                if change_in_use > 0 {
+                    return Err(OutputManagerStorageError::OutputAlreadySpent);
+                }
+                // The original's change can never exist once the replacement spends its inputs
+                update_outputs_with_tx_id_and_status_to_new_status(
+                    conn,
+                    original,
+                    OutputStatus::EncumberedToBeReceived,
+                    OutputStatus::CancelledInbound,
+                )?;
+                let moved = diesel::update(
+                    outputs::table
+                        .filter(outputs::spent_in_tx_id.eq(original.as_i64_wrapped()))
+                        .filter(outputs::status.eq(OutputStatus::EncumberedToBeSpent as i32)),
+                )
+                .set(outputs::spent_in_tx_id.eq(tx_id.as_i64_wrapped()))
+                .execute(conn)?;
+                // Any input left on the original is no longer pending: it was mined, cancelled or replaced already
+                let left: i64 = outputs::table
+                    .filter(outputs::spent_in_tx_id.eq(original.as_i64_wrapped()))
+                    .count()
+                    .get_result(conn)?;
+                if moved == 0 || left > 0 {
+                    return Err(OutputManagerStorageError::OutputAlreadySpent);
+                }
+            }
             if let Some(tx_id_new) = tx_id_update {
                 replace_tx_id(conn, tx_id, tx_id_new)?;
                 tx_id = tx_id_new;
@@ -1960,15 +2010,19 @@ mod test {
         test_helpers::{TestParams, create_wallet_output_with_data},
         transaction_components::{OutputFeatures, TransactionInput, WalletOutput},
     };
+    use tari_utilities::ByteArray;
     use tempfile::tempdir;
 
     use super::OutputManagerSqliteDatabase;
     use crate::{
-        output_manager_service::storage::{
-            OutputSource,
-            database::OutputManagerBackend,
-            models::DbWalletOutput,
-            sqlite_db::{OutputStatus, UpdateOutput, new_output_sql::NewOutputSql, output_sql::OutputSql},
+        output_manager_service::{
+            error::OutputManagerStorageError,
+            storage::{
+                OutputSource,
+                database::OutputManagerBackend,
+                models::DbWalletOutput,
+                sqlite_db::{OutputStatus, UpdateOutput, new_output_sql::NewOutputSql, output_sql::OutputSql},
+            },
         },
         storage::sqlite_utilities::run_migration_and_create_sqlite_memory_connection,
     };
@@ -2034,7 +2088,8 @@ mod test {
         let (change, _) = make_output(OutputStatus::Unspent);
 
         let tx_id = TxId::from(42u64);
-        db.short_term_encumber_outputs(tx_id, &to_send, &[change]).unwrap();
+        db.short_term_encumber_outputs(tx_id, None, &to_send, &[change])
+            .unwrap();
         // One failed attempt, one successful retry.
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
@@ -2046,6 +2101,138 @@ mod test {
         assert_eq!(received.len(), 1);
         assert_eq!(received[0].received_in_tx_id, Some(42));
         assert_eq!(OutputSql::index(&mut conn).unwrap().len(), 3);
+    }
+
+    /// Inserts `inputs` and locks them, with a change output, to `tx_id`, as a confirmed send does.
+    fn locked_to(db: &OutputManagerSqliteDatabase, tx_id: TxId, inputs: &[DbWalletOutput], change: &DbWalletOutput) {
+        {
+            let mut conn = db.database_connection.get_pooled_connection().unwrap();
+            for input in inputs {
+                NewOutputSql::new(input.clone(), Some(OutputStatus::Unspent), None)
+                    .unwrap()
+                    .commit(&mut conn)
+                    .unwrap();
+            }
+        }
+        db.short_term_encumber_outputs(tx_id, None, inputs, &[]).unwrap();
+        db.confirm_encumbered_outputs(tx_id, None, None, std::slice::from_ref(change))
+            .unwrap();
+    }
+
+    fn status_of(conn: &mut SqliteConnection, output: &DbWalletOutput) -> (OutputStatus, Option<i64>, Option<i64>) {
+        let o = OutputSql::find_by_commitment(output.commitment.as_bytes(), conn).unwrap();
+        (
+            OutputStatus::try_from(o.status).unwrap(),
+            o.spent_in_tx_id,
+            o.received_in_tx_id,
+        )
+    }
+
+    fn random_output(key_manager: &KeyManager) -> DbWalletOutput {
+        let (_, uo) = make_input(MicroMinotari::from(1000), key_manager);
+        DbWalletOutput::from_wallet_output(uo, None, OutputSource::Standard, None, None)
+    }
+
+    /// An output locked to another transaction is refused unless that is the transaction being replaced; it then stays
+    /// locked to it until the replacement is confirmed, which moves it and cancels the replaced transaction's change.
+    #[tokio::test]
+    async fn short_term_encumber_outputs_accepts_only_the_replaced_transactions_inputs() {
+        let connection = run_migration_and_create_sqlite_memory_connection().unwrap();
+        let db = OutputManagerSqliteDatabase::new(connection.clone());
+        let key_manager = KeyManager::new_random().unwrap();
+        let (input, change, new_change, free) = (
+            random_output(&key_manager),
+            random_output(&key_manager),
+            random_output(&key_manager),
+            random_output(&key_manager),
+        );
+        let (original, temp, replacement) = (TxId::from(1u64), TxId::from(2u64), TxId::from(3u64));
+        locked_to(&db, original, std::slice::from_ref(&input), &change);
+        NewOutputSql::new(free.clone(), Some(OutputStatus::Unspent), None)
+            .unwrap()
+            .commit(&mut connection.get_pooled_connection().unwrap())
+            .unwrap();
+        let status = |output: &DbWalletOutput| status_of(&mut connection.get_pooled_connection().unwrap(), output);
+
+        // A replacement may only spend the original's inputs, so a spendable output alongside them is refused too
+        assert!(matches!(
+            db.short_term_encumber_outputs(temp, Some(original), &[input.clone(), free.clone()], &[]),
+            Err(OutputManagerStorageError::OutputAlreadySpent)
+        ));
+        assert_eq!(status(&free), (OutputStatus::Unspent, None, None));
+
+        for replacing in [None, Some(TxId::from(9u64))] {
+            assert!(matches!(
+                db.short_term_encumber_outputs(temp, replacing, std::slice::from_ref(&input), &[]),
+                Err(OutputManagerStorageError::OutputAlreadySpent)
+            ));
+        }
+        db.short_term_encumber_outputs(temp, Some(original), std::slice::from_ref(&input), &[])
+            .unwrap();
+        assert_eq!(status(&input), (OutputStatus::EncumberedToBeSpent, Some(1), None));
+
+        db.confirm_encumbered_outputs(
+            temp,
+            Some(replacement),
+            Some(original),
+            std::slice::from_ref(&new_change),
+        )
+        .unwrap();
+        assert_eq!(status(&input), (OutputStatus::EncumberedToBeSpent, Some(3), None));
+        assert_eq!(status(&change), (OutputStatus::CancelledInbound, None, Some(1)));
+        assert_eq!(
+            status(&new_change),
+            (OutputStatus::EncumberedToBeReceived, None, Some(3))
+        );
+
+        // A second replacement of the same transaction finds nothing left to take over
+        assert!(matches!(
+            db.confirm_encumbered_outputs(TxId::from(4u64), Some(TxId::from(5u64)), Some(original), &[]),
+            Err(OutputManagerStorageError::OutputAlreadySpent)
+        ));
+    }
+
+    /// Confirming a replacement while one of the replaced transaction's inputs is no longer pending changes nothing.
+    #[tokio::test]
+    async fn confirming_a_replacement_of_a_partly_spent_transaction_changes_nothing() {
+        let connection = run_migration_and_create_sqlite_memory_connection().unwrap();
+        let db = OutputManagerSqliteDatabase::new(connection.clone());
+        let key_manager = KeyManager::new_random().unwrap();
+        let inputs = [random_output(&key_manager), random_output(&key_manager)];
+        let (change, new_change) = (random_output(&key_manager), random_output(&key_manager));
+        let original = TxId::from(1u64);
+        locked_to(&db, original, &inputs, &change);
+        let mut conn = connection.get_pooled_connection().unwrap();
+        OutputSql::update_by_commitments(
+            vec![inputs[1].commitment.as_bytes()],
+            UpdateOutput {
+                status: Some(OutputStatus::SpentMinedUnconfirmed),
+                ..Default::default()
+            },
+            &mut conn,
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(matches!(
+            db.confirm_encumbered_outputs(
+                TxId::from(2u64),
+                Some(TxId::from(3u64)),
+                Some(original),
+                std::slice::from_ref(&new_change)
+            ),
+            Err(OutputManagerStorageError::OutputAlreadySpent)
+        ));
+        let mut conn = connection.get_pooled_connection().unwrap();
+        assert_eq!(
+            status_of(&mut conn, &inputs[0]),
+            (OutputStatus::EncumberedToBeSpent, Some(1), None)
+        );
+        assert_eq!(
+            status_of(&mut conn, &change),
+            (OutputStatus::EncumberedToBeReceived, None, Some(1))
+        );
+        assert!(OutputSql::find_by_commitment(new_change.commitment.as_bytes(), &mut conn).is_err());
     }
 
     #[allow(clippy::too_many_lines)]
