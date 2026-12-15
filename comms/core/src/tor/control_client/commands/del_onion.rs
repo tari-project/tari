@@ -42,6 +42,9 @@ impl TorCommand for DelOnion<'_> {
     type Output = ();
 
     fn to_command_string(&self) -> Result<String, Self::Error> {
+        if self.service_id.is_empty() || self.service_id.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+            return Err(TorClientError::InvalidServiceId);
+        }
         Ok(format!("DEL_ONION {}", self.service_id))
     }
 
@@ -69,5 +72,13 @@ mod test {
     fn to_command_string() {
         let command = DelOnion::new("some-random-key");
         assert_eq!(command.to_command_string().unwrap(), "DEL_ONION some-random-key");
+    }
+
+    #[test]
+    fn to_command_string_rejects_empty_or_whitespace_service_id() {
+        for bad in ["", "id with spaces", "id\r\nQUIT", "id\nQUIT"] {
+            let err = DelOnion::new(bad).to_command_string().unwrap_err();
+            assert!(matches!(err, TorClientError::InvalidServiceId), "{bad:?}: {err:?}");
+        }
     }
 }
