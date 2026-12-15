@@ -58,26 +58,7 @@ pub fn initialize_logging(config_file: &Path, base_path: &Path, default: &str) -
         config_file.to_str().unwrap_or("[??]")
     );
 
-    if !config_file.exists() {
-        if let Some(d) = config_file.parent() {
-            fs::create_dir_all(d)
-                .map_err(|e| ConfigError::new("Could not create parent directory for log file", Some(e.to_string())))?
-        };
-        // `create_new` never follows or truncates a file (or symlink) that appeared after the `exists` check. If one
-        // did appear, it is treated as an existing file below.
-        match OpenOptions::new().write(true).create_new(true).open(config_file) {
-            Ok(mut file) => file
-                .write_all(default.as_ref())
-                .map_err(|e| ConfigError::new("Could not create default log file", Some(e.to_string())))?,
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {},
-            Err(e) => {
-                return Err(ConfigError::new(
-                    "Could not create default log file",
-                    Some(e.to_string()),
-                ));
-            },
-        }
-    }
+    create_default_log_config(config_file, default)?;
 
     // Always print the findings to stderr first: no logger exists yet, and the log config being checked could itself
     // silence them. Once logging is up they are also logged.
@@ -103,6 +84,32 @@ pub fn initialize_logging(config_file: &Path, base_path: &Path, default: &str) -
     }
     if choice.untrusted {
         warn!(target: LOG_TARGET, "⚠️  {ignored_message}");
+    }
+    Ok(())
+}
+
+/// Writes `default` to `config_file` if it does not exist yet, creating its directory private (it is usually inside the
+/// config directory, which holds the node identity files).
+fn create_default_log_config(config_file: &Path, default: &str) -> Result<(), ConfigError> {
+    if !config_file.exists() {
+        if let Some(d) = config_file.parent() {
+            crate::dir_utils::create_private_dir_all(d)
+                .map_err(|e| ConfigError::new("Could not create parent directory for log file", Some(e.to_string())))?
+        };
+        // `create_new` never follows or truncates a file (or symlink) that appeared after the `exists` check. If one
+        // did appear, it is treated as an existing file below.
+        match OpenOptions::new().write(true).create_new(true).open(config_file) {
+            Ok(mut file) => file
+                .write_all(default.as_ref())
+                .map_err(|e| ConfigError::new("Could not create default log file", Some(e.to_string())))?,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {},
+            Err(e) => {
+                return Err(ConfigError::new(
+                    "Could not create default log file",
+                    Some(e.to_string()),
+                ));
+            },
+        }
     }
     Ok(())
 }
@@ -545,6 +552,23 @@ mod test {
     };
 
     use super::{from_yaml, substitute_log_dir};
+
+    #[cfg(unix)]
+    #[test]
+    fn first_start_creates_the_config_directory_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base").join("mainnet");
+        // The order an application starts in: the log config is created before the main config file.
+        super::create_default_log_config(&base.join("config").join("base_node").join("log4rs.yml"), "default").unwrap();
+        crate::configuration::utils::write_config_to(base.join("config").join("config.toml"), &["x"]).unwrap();
+
+        for dir in [base.clone(), base.join("config"), base.join("config").join("base_node")] {
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
+        }
+    }
 
     #[cfg(unix)]
     #[test]

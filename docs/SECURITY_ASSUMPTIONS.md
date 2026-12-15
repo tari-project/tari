@@ -356,6 +356,40 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   `base_layer/transaction_components` (`consensus_constants`).
 - **Recorded:** 2026-12-14.
 
+### A-IDENTITY-01: The account that runs the node, and whoever can write above the identity directory, are trusted
+
+- **Assumption:** The node and Tor identity files hold secret keys. On Unix the node only accepts an identity file that
+  is a regular file (not a symlink), owned by the process's effective user (root included, with no exemption), with no
+  other hard link and no group or other permissions. A process that writes the identity (the node, not
+  `minotari_peer_sync`) makes a directory holding it that is owned by that user owner-only (0700, keeping any setgid or
+  sticky bit where the OS allows), including an operator-chosen shared directory such as `$HOME`; if the directory was
+  writable by group or other it logs a louder warning asking the operator to verify the identity. A directory that is
+  not tightened (owned by root, on a fixed-mode filesystem, or loaded by a process that does not write the identity) is
+  accepted if it is owned by that user or root and not writable by group or other. One that stays writable, or is owned
+  by another non-root user, is refused. Saving an identity is refused when the new file's reported mode is not
+  owner-only after it is set to 0600. Every account that runs as that user, and every account that can rename or replace
+  the directories above the identity directory, is trusted. On Windows none of this is checked: the node logs a warning
+  and relies on the operator's file ACLs.
+- **What that means:** Another process running as the same user, or one that can swap an ancestor directory, can read
+  or replace the identity. Running several applications as one user (as the Docker image does with uid 1000) puts
+  them all inside this boundary. On Windows any account the ACLs allow can read or replace the identity. The Unix
+  checks look only at the owner and mode bits: on macOS, extended ACLs (for example inherited from an ancestor
+  directory) are not checked and can give other users access despite 0600/0700 modes, so the base path must not be
+  under a directory with inheritable ACLs. Linux POSIX ACLs show up in the group bits through the mask, so such a
+  file is refused and such a directory is tightened. When a root-owned or fixed-mode directory is accepted, other
+  users can still list it and, on platforms without hard-link protection (macOS, BSD), hard-link the file, which
+  makes startup refuse it (`HardLinked`). On network or fixed-mode filesystems (NFS with AUTH_SYS, CIFS, sshfs and
+  other FUSE mounts, 9p/virtiofs) the owner and mode the node checks come from the server or mount options, not from
+  a check the node can trust, so anyone with server-side access to the share is trusted too. Changes other users
+  made to a previously writable directory before the first start that tightened it are not detected; the warning
+  asks the operator to verify the identity files in it (the node id and onion service id are logged on load).
+- **Not covered:** On Unix, another user must not be able to make the node load an identity they chose, or make it
+  write through a symlink or hard link to truncate or replace some other file, by writing to the identity file or its
+  directory.
+- **Where:** `applications/minotari_app_utilities` (`identity_management`), `applications/minotari_node`,
+  `applications/minotari_peer_sync`.
+- **Recorded:** 2026-12-14.
+
 ## Withdrawn entries
 
 None.
