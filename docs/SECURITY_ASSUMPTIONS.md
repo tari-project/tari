@@ -360,10 +360,13 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
 
 - **Assumption:** The node and Tor identity files hold secret keys. On Unix the node only accepts an identity file
   that is a regular file (not a symlink), owned by the process's effective user (root included, with no exemption),
-  with no other hard link and no group or other permissions. A directory holding it that is owned by that user is
-  tightened to 0700 automatically. A directory owned by root, or one whose mode cannot be changed (fixed-mode
-  filesystems), is accepted if it is not writable by group or other. A group/other-writable directory, or one owned
-  by another user, is refused. Every account that runs as that user, and every account that can rename or replace the directories
+  with no other hard link and no group or other permissions. A process that writes the identity (the node, not
+  `minotari_peer_sync`) tightens a directory holding it that is owned by that user to 0700, including an
+  operator-chosen shared directory such as `$HOME`; if the directory was writable by group or other it logs a louder
+  warning asking the operator to verify the identity. A directory that is not tightened (owned by root, on a
+  fixed-mode filesystem, or loaded by a process that does not write the identity) is accepted if it is owned by that
+  user or root and not writable by group or other. One that stays writable, or is owned by another non-root user, is
+  refused. Every account that runs as that user, and every account that can rename or replace the directories
   above the identity directory, is trusted. On Windows none of this is checked: the node logs a warning and relies on
   the operator's file ACLs.
 - **What that means:** Another process running as the same user, or one that can swap an ancestor directory, can read
@@ -374,7 +377,9 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   under a directory with inheritable ACLs. Linux POSIX ACLs show up in the group bits through the mask, so such a
   file is refused and such a directory is tightened. When a root-owned or fixed-mode directory is accepted, other
   users can still list it and, on platforms without hard-link protection (macOS, BSD), hard-link the file, which
-  makes startup refuse it (`HardLinked`).
+  makes startup refuse it (`HardLinked`). Changes other users made to a previously writable directory before the
+  first start that tightened it are not detected; the warning asks the operator to check the logged public key and
+  node id.
 - **Not covered:** On Unix, another user must not be able to make the node load an identity they chose, or make it
   write through a symlink or hard link to truncate or replace some other file, by writing to the identity file or its
   directory.
