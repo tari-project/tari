@@ -68,6 +68,9 @@ pub use body::{Body, ClientStreaming, IntoBody, Streaming};
 
 pub use crate::decode_budget::{DEFAULT_MAX_DECODE_ITEMS, DecodeBudget};
 
+mod admission;
+pub use admission::{DECODE_ITEM_COST_BYTES, PeerDecodeTokenBucket, RpcAdmission};
+
 mod context;
 
 mod server;

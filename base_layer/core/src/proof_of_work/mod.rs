@@ -26,7 +26,7 @@ pub mod monero_rx;
 pub use monero_rx::{
     create_tari_mining_blob,
     monero_randomx_difficulty,
-    monero_randomx_difficulty_at_rules_height,
+    monero_randomx_difficulty_with_vm,
     tari_randomx_difficulty,
 };
 

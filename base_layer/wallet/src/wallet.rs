@@ -90,6 +90,7 @@ use crate::{
     output_manager_service::{
         OutputManagerServiceInitializer,
         error::OutputManagerError,
+        exclusive_spend::{SpendProvenance, exclusively_spendable},
         handle::OutputManagerHandle,
         storage::{
             database::{OutputManagerBackend, OutputManagerDatabase},
@@ -521,13 +522,21 @@ where
 
     /// Import an external spendable UTXO into the wallet as a non-rewindable/non-recoverable UTXO. The output will be
     /// added to the Output Manager and made spendable. A faux incoming transaction will be created to provide a record
-    /// of the event. The TxId of the generated transaction is returned.
+    /// of the event. The TxId of the generated transaction is returned. An output the wallet could not spend alone (one
+    /// with a covenant or a multisig script, or of a type other than standard or coinbase) is refused before anything
+    /// is written.
     pub async fn import_unblinded_output_as_non_rewindable(
         &mut self,
         unblinded_output: UnblindedOutput,
         source_address: TariAddress,
         payment_id: MemoField,
     ) -> Result<TxId, WalletError> {
+        exclusively_spendable(
+            unblinded_output.features.output_type,
+            &unblinded_output.script,
+            &unblinded_output.covenant,
+            SpendProvenance::UserImport,
+        )?;
         let value = unblinded_output.value;
         let wallet_output = unblinded_output.to_wallet_output(&self.key_manager_service, MemoField::new_empty())?;
 
@@ -545,8 +554,14 @@ where
                 wallet_output.max_lock_height(),
                 // The memo and output come from outside this wallet, so they are treated like a received output.
                 RecoveryProvenance::DiffieHellman,
+                true,
             )
-            .await?;
+            .await?
+            // The output passed the same check above, so a transaction is always recorded for it
+            .ok_or_else(|| WalletError::UnexpectedApiResponse {
+                method: "import_utxo_with_status".to_string(),
+                api: "TransactionService".to_string(),
+            })?;
         // As non-rewindable
         self.output_manager_service
             .add_unvalidated_output(tx_id, wallet_output.clone(), None)

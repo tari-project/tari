@@ -56,6 +56,26 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   `applications/minotari_console_wallet`.
 - **Recorded:** 2026-11-17.
 
+### A-WALLET-02: The wallet only credits outputs it can spend on its own
+
+- **Assumption:** The wallet counts an output as received funds only if it can spend it with its own keys alone. The
+  wallet's own outputs are recognised by opening their encrypted data with its private view key, but a holder of that
+  view key is not trusted to build outputs for it. Outputs opened with the private view key may have any script and
+  type, except that a Nop script is refused unless the output is a burn, and they get the covenant check; the scanners
+  still only store the script shapes they recognise. Outputs the user imports together with their keys are trusted as
+  described in A-GRPC-01.
+- **What that means:** Received outputs with a covenant, with a script that does not end in a key the wallet holds, or
+  of a type other than standard or coinbase, are not stored. Multisig deposits are stored for the multisig flows but are
+  not counted as spendable funds or recorded as received. Outputs stored by earlier versions are checked once against
+  the script, type, covenant and provenance rules; those that fail are marked invalid and their receive records
+  cancelled.
+- **Not covered:** Anyone other than the user being able to get an output counted in the balance, selected for
+  spending, or shown as received funds when the wallet cannot spend it alone, including through the scanners, recovery,
+  or an output put back to unspent by TXO validation.
+- **Where:** `base_layer/wallet` (`output_manager_service`, `utxo_scanner_service`, `transaction_service`),
+  `base_layer/wallet_ffi`, `applications/minotari_console_wallet`.
+- **Recorded:** 2026-12-01.
+
 ### A-SIGNER-01: Running the offline signer without a prompt is the operator's choice
 
 - **Assumption:** The offline signer can run interactively, where a person confirms each request, or
@@ -71,24 +91,62 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   `applications/minotari_console_wallet` (offline-payload signing commands, `sign-script-message`).
 - **Recorded:** 2026-11-17.
 
-### A-SIGNER-02: The online wallet trusts the signed-result file it is given to submit
+### A-SIGNER-02: The online wallet relies on the signature over a signed result
 
-- **Assumption:** The channel that carries a signed-result file from the offline signer back to the online wallet is
-  trusted. At submit the wallet does not verify the file's payload signature, which does not cover the signed
-  transaction anyway, and does not bind the signed transaction to the prepared request.
-- **What that means:** Whoever can replace the file can have the wallet broadcast any transaction the signer has
-  signed, including one for a payload the operator cancelled, and record it with another prepared payload's
-  recipient and amount. When nothing is locked under the file's tx_id, the file can lock the `Unspent` outputs its
-  transaction spends until the broadcast is rejected. It can release the locks of the prepared payload it names by
-  pairing its request with a transaction that is rejected. Closing this needs the payload signature verified at
-  submit, the signed inputs, outputs and tx_id required to match the request, and the signed transaction validated
-  before anything is locked.
-- **Not covered:** A tampered file releasing outputs other than those locked under the prepared tx_id it names,
-  creating records under tx_ids the wallet already has, or adding a wallet output whose commitment does not open to
-  its stated value.
-- **Where:** `base_layer/wallet` (`transaction_service`, `output_manager_service`),
-  `applications/minotari_console_wallet`.
-- **Recorded:** 2026-11-24.
+- **Assumption:** The online wallet records and broadcasts what a signed result file says (the recipients it shows in
+  its history, the change output, the transaction) once the file passes `verify_signed_result` and the checks against
+  the wallet's own records. For a version 7 request the offline signer signs the result, including its receipt, with
+  the key that signed the request: the payload key the request names, otherwise the view key. The wallet verifies
+  both signatures with a key it holds. A view-only wallet with an imported payload key accepts no other key; a wallet
+  that holds the spend key derives every payload key and accepts a request under any of them. Results for version 5
+  and 6 requests carry no signature and are accepted for a request the wallet signed.
+- **What that means:** The signature detects a change made in transit by anyone without that key. It does not show
+  who produced the file: every holder of the view key can produce a view-key signature, and the online wallet itself
+  holds its payload key. Such a party can make the wallet record a wrong recipient or change output; it cannot move
+  funds, as the transaction still needs spend-key signatures. An unsigned version 5 or 6 result can be changed by
+  anyone, and a version 7 result by a holder of the key that signed its request, within what the checks in "Not
+  covered" allow. In such a result:
+  - its `tx_id` (to one the wallet does not use yet), its receipt, the memo stored with the change output and its
+    `outputs` list are not checked;
+  - the signed transaction is not validated before its inputs are locked and it is recorded. A file can keep the
+    inputs, the sent and change hashes and the change output, and carry a kernel signature or offset that was
+    changed. It passes every check and is recorded as completed, and the base node rejects the transaction. The
+    broadcast then cancels the record and releases the inputs, so the file releases the locks of the prepared
+    payload it names. The genuine result for that request is refused afterwards, as its `tx_id` is in use. Closing
+    this needs the transaction validated before anything is locked;
+  - the change output can be left out. A result with no change output and no change hashes passes. Its transaction
+    is broadcast, but the change is not stored, and the balance stays too low until the wallet scans for its outputs
+    again;
+  - which output is recorded as sent can be changed. With several recipients the sent hashes can be reordered. With
+    one recipient and no listed change, the change output can be recorded as the sent output.
+
+  The request's expiry limits when the signer may sign, and the signer enforces it. The wallet does not refuse a
+  result because it comes back after the request has expired: while the request's inputs are locked under its
+  `tx_id`, the result is accepted, and refusing it would leave those inputs locked. Releasing a prepared payload's
+  locks does not revoke a copy that was already signed: the result of a cancelled payload is still accepted while
+  its inputs are `Unspent` and it has not expired (a version 5 payload never expires), and locks them again.
+- **Not covered:** The file must not decide whether it is checked: a version 7 request is only answered by a signed
+  result of the same version, and the request's version is covered by its own signature. Without the signing key it
+  must not be possible to change any field of a version 7 result, its receipt included, or the request inside a
+  result of any version, and have the wallet accept it. In every version, and before the wallet writes anything:
+  - the transaction must spend exactly the request's inputs, each of them once;
+  - there must be one distinct sent output per recipient, no output may be both sent and change, and every recorded
+    hash must be an output of the transaction;
+  - a result that lists change must carry the change output, and the change output must match its own contents: its
+    hash recomputed from its fields, its commitment opening to its value under its mask key, its script paying to
+    its script key, and its `script_lock_height` and `input_data`, which the hash does not cover, as the signer
+    writes them (`0` and empty). No change output is stored whose commitment does not open to its stated value;
+  - no record is created under a `tx_id` the wallet already has a record or outputs for;
+  - if outputs are locked under the request's `tx_id`, the signed inputs must be exactly those outputs and all of
+    them still locked; if none are, the request must not have expired (version 6 or later) and every input must be
+    `Unspent`.
+
+  A file that fails a check locks nothing, and releases nothing except in one case: the request is one the wallet
+  signed and one of its own inputs is gone, and then only the outputs locked under that request's `tx_id` are
+  released.
+- **Where:** `base_layer/transaction_components` (`offline_signing`), `base_layer/wallet` (`transaction_service`,
+  `output_manager_service`), `applications/minotari_offline_signer`, `applications/minotari_console_wallet`.
+- **Recorded:** 2026-11-25.
 
 ### A-MULTISIG-01: Multisig co-signers trust the party that builds the spending transaction
 
@@ -171,6 +229,31 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
 - **Where:** `applications/minotari_node` (`http`, `bootstrap.rs`, `config.rs`).
 - **Recorded:** 2026-11-17, issue #7998.
 
+### A-P2PRPC-01: A peer's Busy reply is taken at its word, and RPC decode-rate limits are per node id
+
+- **Assumption:** A peer-to-peer RPC client accepts a `Busy` status that is the first reply to a request without
+  checking it, and does not ban the peer for it: an honest server sends `Busy` when its admission hook refuses a
+  request before decoding it. The base node's admission hook is a decode-bytes token bucket keyed by the requesting
+  peer's node id.
+- **What that means:** `Busy` is benign per request: a sync or discovery peer can answer some requests and decline
+  any of them, including a later one in the same sync, with `Busy`, and is only dropped for that round, without a
+  ban. A first-reply `Busy` also makes header, block and horizon sync try that peer after the others for 30 minutes;
+  it never counts towards a ban. Horizon sync keeps the outputs already synced up to its checkpoint when a peer answers
+  `Busy`, as it does on a timeout. Outputs are only verified once the set is complete, so a peer that streamed bad
+  outputs and then answers a later request with `Busy` is tried last rather than short-banned; the next attempt's final
+  check fails and restarts from height 1. A peer with many node ids gets one bucket per id; there is no global limit
+  across peers.
+- **Not covered:** A `Busy` status after the server has sent any response data for the request: the client turns it
+  into a protocol error, which is banned as before. Decode memory per request, which the decode budget and session
+  limits still bound. The bucket charges only the bytes and items admitted, or scanned for the decode budget; the
+  cost of handling a request or streaming its reply (e.g. `sync_blocks`, `sync_utxos`) and requests for unsupported
+  method ids are not charged. A handshake refusal for lack of sessions does not demote a peer, because a third party
+  can cause it. Peers running older releases decode `Busy` as an unknown status and may short-ban a node that rate
+  limits them; this is accepted.
+- **Where:** `comms/core` (`protocol/rpc`: `admission.rs`, `client`), `comms/dht` (`network_discovery`),
+  `base_layer/core` (`base_node/sync`), `applications/minotari_node` (`bootstrap.rs`).
+- **Recorded:** 2026-12-14, in the pull request that added the RPC admission hook.
+
 ### A-MCP-01: The MCP caller acts for the operator within the tools the server exposes
 
 - **Assumption:** The client of the base node and wallet MCP servers (normally an AI agent) is acting for the
@@ -191,9 +274,12 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   may have left the wallet is still charged, as is a call the wallet accepts but reports as failed, so failed or
   unconfirmed attempts can also use up the budget. The budget is held in memory and a server restart resets it. It
   only limits calls made through the MCP server: an agent or process that can reach the wallet's gRPC interface
-  directly (the MCP server does not yet authenticate to it, so it must be left open to local clients; see A-GRPC-01),
-  or that can restart the MCP server, can bypass or reset it. The node MCP server, unlike the wallet one, can
-  authenticate to its base node (Basic credentials from the environment or a password file, and TLS); see A-GRPC-02.
+  directly (with the wallet's gRPC credentials if Basic authentication is enabled; see A-GRPC-01), or that can restart
+  the MCP server, can bypass or reset it. The wallet MCP server authenticates to its wallet with Basic credentials when
+  auto-launching (using configured credentials or a per-run generated password) or when credentials are configured
+  (from the environment or a password file; with the defaults and no credentials configured, it still adopts an
+  existing unauthenticated wallet on the configured port), and the node MCP server can authenticate to its base node
+  (Basic credentials from the environment or a password file, and TLS); see A-GRPC-02.
 - **Not covered:** Reaching a control tool when control operations are disabled, calling a gRPC method the server does
   not list as a tool, passing a discovered tool arguments its input schema does not accept, moving more than the
   configured spend budget or paying more than the fee ceiling through the MCP server, and making the server use
@@ -250,6 +336,25 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   does with them.
 - **Where:** `base_layer/transaction_components` (`transaction_builder`, `multisig`), `base_layer/wallet`.
 - **Recorded:** 2026-11-25.
+
+### A-CONSENSUS-01: Nodes trust the pre-fork checkpoints and target caps shipped with the release
+
+- **Assumption:** On MainNet and Esmeralda, the base node accepts a chain below the derived Monero coinbase activation
+  height only if it has the block hashes listed in `base_layer/core/src/consensus/checkpoints/` (every 2,000 blocks on
+  MainNet and every 200 on Esmeralda, plus the last block below the activation height), and only if no block between
+  checkpoints has a RandomXM or Cuckaroo target above the pre-fork caps in the consensus constants. The lists and caps
+  are generated from the canonical chain by `base_layer/core/examples/generate_pre_fork_checkpoints.rs` and are
+  trusted as shipped. A node whose stored chain does not match is rewound to the last checkpoint it matches when it
+  starts.
+- **What that means:** Whoever controls the release decides which pre-fork history is valid. A wrong hash or a cap
+  below a canonical block's target would make every upgraded node reject the canonical chain, so both are checked
+  against a synced node's database, and the hashes against public nodes, before a release.
+- **Not covered:** A peer must not be able to get a chain that misses a checkpoint, or exceeds a cap between
+  checkpoints, accepted; nor get a header with no proof of work recorded as a bad block for missing a checkpoint.
+  LocalNet, Igor, StageNet and NextNet have no checkpoints and no caps, so this protection does not extend to them.
+- **Where:** `base_layer/core` (`consensus::checkpoints`, `validation::header`, `chain_storage` startup),
+  `base_layer/transaction_components` (`consensus_constants`).
+- **Recorded:** 2026-12-14.
 
 ## Withdrawn entries
 

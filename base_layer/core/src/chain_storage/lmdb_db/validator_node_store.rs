@@ -237,48 +237,51 @@ impl ValidatorNodeStore<'_, WriteTransaction<'_>> {
         min_epoch: VnEpoch,
         exit_node: &CompressedPublicKey,
     ) -> Result<(), ChainStorageError> {
-        let mut epoch = min_epoch;
         let sidechain_pk_bytes = sid_as_slice(sidechain_pk);
-        // Search through the epochs, from the min until we have no more records
-        let (exit_key, vn) = loop {
-            {
-                // This is to check if there are possibly more records for the next epoch - if not we exit early with an
-                // error. If we didnt do this, the loop would be endless if min_epoch/exit_node do not
-                // exist.
-                let mut cursor = self.exit_queue_read_cursor()?;
-                let epoch_prefix = create_exit_queue_prefix_key(sidechain_pk, epoch);
-                cursor.seek_range(&epoch_prefix)?;
-
-                let key = cursor.next_key()?.ok_or_else(||
-                    // Not in this epoch, and nothing in subsequent recs
-                    ChainStorageError::ValueNotFound {
-                        entity: "Validator node (undo exit)",
-                        field: "public key (undo exit)",
-                        value: exit_node.to_string(),
-                    })?;
-                let mut sections = key.section_iter(EXIT_QUEUE_KEY_SECTIONS);
-                let sidechain = sections
-                    .next()
-                    .ok_or_else(|| ChainStorageError::DataInconsistencyDetected {
-                        function: "ValidatorNodeStore::undo_exit",
-                        details: "Malformed exit queue key".to_string(),
-                    })?;
-                if sidechain != sidechain_pk_bytes {
-                    return Err(ChainStorageError::ValueNotFound {
-                        entity: "Validator node (undo exit)",
-                        field: "public key (undo exit)",
-                        value: exit_node.to_string(),
-                    });
+        let mut found = None;
+        {
+            let mut cursor = self.exit_queue_read_cursor()?;
+            let epoch_prefix = create_exit_queue_prefix_key(sidechain_pk, min_epoch);
+            if cursor.seek_range(&epoch_prefix)? {
+                while let Some(key) = cursor.next_key()? {
+                    let mut sections = key.section_iter(EXIT_QUEUE_KEY_SECTIONS);
+                    let sidechain = sections
+                        .next()
+                        .ok_or_else(|| ChainStorageError::DataInconsistencyDetected {
+                            function: "ValidatorNodeStore::undo_exit",
+                            details: "Malformed exit queue key".to_string(),
+                        })?;
+                    if sidechain != sidechain_pk_bytes {
+                        break;
+                    }
+                    let _epoch =
+                        sections
+                            .next_be_u64()
+                            .ok_or_else(|| ChainStorageError::DataInconsistencyDetected {
+                                function: "ValidatorNodeStore::undo_exit",
+                                details: "Malformed exit queue key".to_string(),
+                            })?;
+                    let pk = sections
+                        .next()
+                        .ok_or_else(|| ChainStorageError::DataInconsistencyDetected {
+                            function: "ValidatorNodeStore::undo_exit",
+                            details: "Malformed exit queue key".to_string(),
+                        })?;
+                    if pk == exit_node.as_bytes() {
+                        let (_, vn) = cursor
+                            .current()?
+                            .expect("Cursor is not at a valid position in undo_exit");
+                        found = Some((key, vn));
+                        break;
+                    }
                 }
             }
-
-            let exit_key = create_exit_queue_key(sidechain_pk, epoch, exit_node);
-            let vn = lmdb_get::<_, ValidatorNodeEntry>(self.txn, &self.db_validator_nodes_exit, &exit_key)?;
-            if let Some(vn) = vn {
-                break (exit_key, vn);
-            }
-            epoch = epoch.saturating_add(VnEpoch(1));
-        };
+        }
+        let (exit_key, vn) = found.ok_or_else(|| ChainStorageError::ValueNotFound {
+            entity: "Validator node (undo exit)",
+            field: "public key (undo exit)",
+            value: exit_node.to_string(),
+        })?;
 
         lmdb_delete(
             self.txn,
@@ -389,65 +392,63 @@ impl<'a, Txn: Deref<Target = ConstTransaction<'a>>> ValidatorNodeStore<'a, Txn> 
         end_epoch: VnEpoch,
     ) -> Result<bool, ChainStorageError> {
         let key = create_vn_key(sidechain_id, public_key);
-        match lmdb_get::<_, ValidatorNodeEntry>(self.txn, &self.db_validator_nodes, &key)? {
-            Some(vn) => {
-                debug!(target: LOG_TARGET, "Found validator node in store: {} (activated: {}, end: {})", public_key, vn.activation_epoch, end_epoch);
-                Ok(vn.activation_epoch <= end_epoch)
-            },
-            None => {
-                debug!(target: LOG_TARGET, "Validator node not found in store: {public_key}, checking exit queue");
-                let key = create_exit_queue_prefix_key(sidechain_id, end_epoch);
-                let mut cursor = self.exit_queue_read_cursor()?;
-                cursor.seek_range(&key)?;
-                let sidechain_bytes = sid_as_slice(sidechain_id);
-                // TODO: This is O(n) where n is the number of validators in the exit queue for the sid at or after
-                // end_epoch.
-                while let Some(key) = cursor.next_key()? {
-                    let mut sections = key.section_iter(EXIT_QUEUE_KEY_SECTIONS);
-                    let sidechain_pk = sections
-                        .next()
-                        .ok_or_else(|| ChainStorageError::DataInconsistencyDetected {
-                            function: "ValidatorNodeStore::is_vn_active",
-                            details: "Malformed exit queue key".to_string(),
-                        })?;
-                    if sidechain_pk != sidechain_bytes {
-                        break;
-                    }
-
-                    let key_epoch =
-                        sections
-                            .next_be_u64()
-                            .ok_or_else(|| ChainStorageError::DataInconsistencyDetected {
-                                function: "ValidatorNodeStore::is_vn_active",
-                                details: "Malformed exit queue key".to_string(),
-                            })?;
-
-                    let pk = sections
-                        .next()
-                        .ok_or_else(|| ChainStorageError::DataInconsistencyDetected {
-                            function: "ValidatorNodeStore::is_vn_active",
-                            details: "Malformed exit queue key".to_string(),
-                        })?;
-                    if pk != public_key.as_bytes() {
-                        continue;
-                    }
-                    if key_epoch <= end_epoch.as_u64() {
-                        debug!(target: LOG_TARGET, "Found validator node in exit queue (exit applied): {public_key} (exit: {key_epoch}, end: {end_epoch})");
-                        return Ok(false);
-                    }
-
-                    let (_, v) = cursor
-                        .current()?
-                        .expect("Cursor is not at a valid position in is_vn_active");
-
-                    debug!(target: LOG_TARGET, "Found validator node in exit queue: {public_key} (exit: {key_epoch}, end: {end_epoch})");
-                    return Ok(v.activation_epoch <= end_epoch);
-                }
-
-                debug!(target: LOG_TARGET, "Validator node not found in exit queue: {public_key}");
-                Ok(false)
-            },
+        if let Some(vn) = lmdb_get::<_, ValidatorNodeEntry>(self.txn, &self.db_validator_nodes, &key)? {
+            debug!(target: LOG_TARGET, "Found validator node in store: {} (activated: {}, end: {})", public_key, vn.activation_epoch, end_epoch);
+            if vn.activation_epoch <= end_epoch {
+                return Ok(true);
+            }
         }
+
+        debug!(target: LOG_TARGET, "Validator node not active under current store entry for {public_key}, checking exit queue");
+        let Some(next_epoch) = end_epoch.as_u64().checked_add(1).map(VnEpoch) else {
+            return Ok(false);
+        };
+        let prefix = create_exit_queue_prefix_key(sidechain_id, next_epoch);
+        let mut cursor = self.exit_queue_read_cursor()?;
+        if !cursor.seek_range(&prefix)? {
+            return Ok(false);
+        }
+        let sidechain_bytes = sid_as_slice(sidechain_id);
+        // TODO: This is O(n) where n is the number of validators in the exit queue for the sid after end_epoch.
+        while let Some(key) = cursor.next_key()? {
+            let mut sections = key.section_iter(EXIT_QUEUE_KEY_SECTIONS);
+            let sidechain_pk = sections
+                .next()
+                .ok_or_else(|| ChainStorageError::DataInconsistencyDetected {
+                    function: "ValidatorNodeStore::is_vn_active",
+                    details: "Malformed exit queue key".to_string(),
+                })?;
+            if sidechain_pk != sidechain_bytes {
+                break;
+            }
+
+            let key_epoch = sections
+                .next_be_u64()
+                .ok_or_else(|| ChainStorageError::DataInconsistencyDetected {
+                    function: "ValidatorNodeStore::is_vn_active",
+                    details: "Malformed exit queue key".to_string(),
+                })?;
+
+            let pk = sections
+                .next()
+                .ok_or_else(|| ChainStorageError::DataInconsistencyDetected {
+                    function: "ValidatorNodeStore::is_vn_active",
+                    details: "Malformed exit queue key".to_string(),
+                })?;
+            if pk != public_key.as_bytes() {
+                continue;
+            }
+
+            let (_, v) = cursor
+                .current()?
+                .expect("Cursor is not at a valid position in is_vn_active");
+
+            debug!(target: LOG_TARGET, "Found validator node in exit queue: {public_key} (exit: {key_epoch}, end: {end_epoch})");
+            return Ok(v.activation_epoch <= end_epoch);
+        }
+
+        debug!(target: LOG_TARGET, "Validator node not found in exit queue: {public_key}");
+        Ok(false)
     }
 
     /// Returns true if the exit queue holds an exit for validator node `public_key` (in `sidechain_id`), created by the
@@ -462,9 +463,12 @@ impl<'a, Txn: Deref<Target = ConstTransaction<'a>>> ValidatorNodeStore<'a, Txn> 
         commitment: &CompressedCommitment,
         end_epoch: VnEpoch,
     ) -> Result<bool, ChainStorageError> {
-        let mut cursor = self.exit_queue_read_cursor()?;
         // Exits at `end_epoch` or earlier have taken effect, so start at the next epoch
-        let prefix = create_exit_queue_prefix_key(sidechain_id, end_epoch.saturating_add(VnEpoch(1)));
+        let Some(next_epoch) = end_epoch.as_u64().checked_add(1).map(VnEpoch) else {
+            return Ok(false);
+        };
+        let mut cursor = self.exit_queue_read_cursor()?;
+        let prefix = create_exit_queue_prefix_key(sidechain_id, next_epoch);
         if !cursor.seek_range(&prefix)? {
             return Ok(false);
         }
@@ -911,7 +915,7 @@ impl<'a, Txn: Deref<Target = ConstTransaction<'a>>> ValidatorNodeStore<'a, Txn> 
             let sid = sections
                 .next()
                 .ok_or_else(|| ChainStorageError::DataInconsistencyDetected {
-                    function: "ValidatorNodeStore::get_exiting_in_epoch",
+                    function: "ValidatorNodeStore::get_next_exit_epoch",
                     details: "Malformed exit queue key".to_string(),
                 })?;
 
@@ -923,7 +927,7 @@ impl<'a, Txn: Deref<Target = ConstTransaction<'a>>> ValidatorNodeStore<'a, Txn> 
             let rec_epoch = sections
                 .next_be_u64()
                 .ok_or_else(|| ChainStorageError::DataInconsistencyDetected {
-                    function: "ValidatorNodeStore::get_exiting_in_epoch",
+                    function: "ValidatorNodeStore::get_next_exit_epoch",
                     details: "Malformed exit queue key".to_string(),
                 })?;
 
@@ -931,9 +935,16 @@ impl<'a, Txn: Deref<Target = ConstTransaction<'a>>> ValidatorNodeStore<'a, Txn> 
                 exit_count = exit_count.saturating_add(1);
                 if exit_count >= max_exits {
                     // Scan to the next epoch
-                    exit_epoch = exit_epoch.saturating_add(VnEpoch(1));
-                    cursor.seek_range(&create_exit_queue_prefix_key(sidechain_pk, exit_epoch))?;
+                    exit_epoch = exit_epoch.as_u64().checked_add(1).map(VnEpoch).ok_or_else(|| {
+                        ChainStorageError::DataInconsistencyDetected {
+                            function: "ValidatorNodeStore::get_next_exit_epoch",
+                            details: "Exit epoch overflowed".to_string(),
+                        }
+                    })?;
                     exit_count = 0;
+                    if !cursor.seek_range(&create_exit_queue_prefix_key(sidechain_pk, exit_epoch))? {
+                        break;
+                    }
                 }
             } else {
                 // Epoch has changed - first check if the previous epoch was below the max_exits
@@ -1588,6 +1599,140 @@ mod tests {
 
             let next_exit_epoch = store.get_next_exit_epoch(None, VnEpoch(15), 2).unwrap();
             assert_eq!(next_exit_epoch, VnEpoch(15));
+        }
+
+        #[test]
+        fn undo_exit_returns_not_found_without_looping_when_seek_passes_last_exit_or_max_epoch() {
+            use std::{sync::mpsc, thread, time::Duration};
+
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let db = TempLmdbDatabase::with_dbs(DBS);
+                let txn = db.write_transaction();
+                let store = create_store(&db, &txn);
+                // Only default-sidechain exits exist, so seeking past epoch 13 reaches the end of the exit-queue
+                // B-tree.
+                let nodes = insert_n_vns(&store, 1, 0, 3, None);
+                store.exit(None, &nodes[0].public_key, VnEpoch(11)).unwrap();
+                store.exit(None, &nodes[1].public_key, VnEpoch(13)).unwrap();
+                let _ignore = ready_tx.send(());
+
+                let past_end = store.undo_exit(None, VnEpoch(110), &Default::default());
+                assert!(past_end.unwrap_err().is_value_not_found());
+
+                // Undoing an exit queued in a later epoch (13) from min_epoch (11) restores it and preserves epoch 11.
+                store.undo_exit(None, VnEpoch(11), &nodes[1].public_key).unwrap();
+                assert_eq!(store.get(None, &nodes[1].public_key).unwrap(), Some(nodes[1].clone()));
+                assert_eq!(store.get_exiting_in_epoch(None, VnEpoch(13)).unwrap().len(), 0);
+                assert_eq!(store.get_exiting_in_epoch(None, VnEpoch(11)).unwrap().len(), 1);
+
+                // Also verify termination when another validator sits at VnEpoch(u64::MAX).
+                store.exit(None, &nodes[2].public_key, VnEpoch(u64::MAX)).unwrap();
+                let at_max = store.undo_exit(None, VnEpoch(u64::MAX), &Default::default());
+                assert!(at_max.unwrap_err().is_value_not_found());
+
+                let _ignore = tx.send(());
+            });
+
+            ready_rx.recv().expect("worker panicked during LMDB setup");
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("undo_exit hung instead of returning ValueNotFound");
+        }
+
+        #[test]
+        fn is_vn_active_matches_set_queries_across_re_registration_and_multiple_exits() {
+            let db = TempLmdbDatabase::with_dbs(DBS);
+            let txn = db.write_transaction();
+            let store = create_store(&db, &txn);
+            let first = insert_n_vns(&store, 1, 0, 1, None).remove(0);
+            let public_key = first.public_key.clone();
+            store.exit(None, &public_key, VnEpoch(10)).unwrap();
+
+            let second = ValidatorNodeEntry {
+                public_key: public_key.clone(),
+                shard_key: make_hash2(public_key.as_bytes(), [1u8]),
+                commitment: CompressedCommitment::from_compressed_key(new_public_key()),
+                activation_epoch: VnEpoch(15),
+                registration_epoch: VnEpoch(12),
+                sidechain_public_key: None,
+                ..Default::default()
+            };
+            store.insert(&second).unwrap();
+
+            // While the second registration is stored in db_validator_nodes (activating at 15), historical epochs
+            // [1, 10) where the first registration was active must still report active, matching get_entire_vn_set.
+            for epoch in [0u64, 1, 5, 9, 10, 12, 14, 15, 18] {
+                let epoch = VnEpoch(epoch);
+                let in_set = store
+                    .get_entire_vn_set(epoch)
+                    .unwrap()
+                    .iter()
+                    .any(|vn| vn.public_key == public_key);
+                assert_eq!(
+                    store.is_vn_active(None, &public_key, epoch).unwrap(),
+                    in_set,
+                    "is_vn_active disagreed with get_entire_vn_set at {epoch}"
+                );
+            }
+
+            // Exit the second registration as well and check across both intervals and past the end of the exit queue.
+            store.exit(None, &public_key, VnEpoch(20)).unwrap();
+            for (epoch, expected) in [
+                (0u64, false),
+                (1, true),
+                (9, true),
+                (10, false),
+                (14, false),
+                (15, true),
+                (19, true),
+                (20, false),
+                (25, false),
+                (u64::MAX, false),
+            ] {
+                let epoch = VnEpoch(epoch);
+                assert_eq!(
+                    store.is_vn_active(None, &public_key, epoch).unwrap(),
+                    expected,
+                    "unexpected is_vn_active result at {epoch}"
+                );
+            }
+        }
+
+        #[test]
+        fn max_epoch_exit_boundary_terminates_and_marks_exit_applied() {
+            use std::{sync::mpsc, thread, time::Duration};
+
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let db = TempLmdbDatabase::with_dbs(DBS);
+                let txn = db.write_transaction();
+                let store = create_store(&db, &txn);
+                let node = insert_n_vns(&store, 1, 0, 1, None).remove(0);
+                store.exit(None, &node.public_key, VnEpoch(u64::MAX)).unwrap();
+                let _ignore = ready_tx.send(());
+
+                assert!(
+                    store
+                        .has_pending_exit(None, &node.public_key, &node.commitment, VnEpoch(u64::MAX - 1))
+                        .unwrap()
+                );
+                assert!(
+                    !store
+                        .has_pending_exit(None, &node.public_key, &node.commitment, VnEpoch(u64::MAX))
+                        .unwrap()
+                );
+
+                let err = store.get_next_exit_epoch(None, VnEpoch(u64::MAX), 1).unwrap_err();
+                assert!(matches!(err, ChainStorageError::DataInconsistencyDetected { .. }));
+
+                let _ignore = tx.send(());
+            });
+
+            ready_rx.recv().expect("worker panicked during LMDB setup");
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("get_next_exit_epoch hung at VnEpoch(u64::MAX)");
         }
     }
 

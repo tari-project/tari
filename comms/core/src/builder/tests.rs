@@ -108,7 +108,6 @@ async fn spawn_node(
         // </IrrelevantCalls>
         .with_listener_address(addr)
         .with_peer_storage(peers_db)
-
         .with_node_identity(node_identity)
         .build()
         .unwrap();
@@ -121,12 +120,12 @@ async fn spawn_node(
                 ProtocolId::from_static(b"test/msg"),
                 messaging_events_sender.clone(),
                 pipeline::Builder::new()
-                // Outbound messages will be forwarded "as is" to outbound messaging
-                .with_outbound_pipeline(outbound_rx, identity)
-                .max_concurrent_inbound_tasks(1)
-                // Inbound messages will be forwarded "as is" to inbound_tx
-                .with_inbound_pipeline(SinkService::new(inbound_tx))
-                .build(),
+                    // Outbound messages will be forwarded "as is" to outbound messaging
+                    .with_outbound_pipeline(outbound_rx, identity)
+                    .max_concurrent_inbound_tasks(1)
+                    // Inbound messages will be forwarded "as is" to inbound_tx
+                    .with_inbound_pipeline(SinkService::new(inbound_tx))
+                    .build(),
             )
             .enable_message_received_event(),
         )

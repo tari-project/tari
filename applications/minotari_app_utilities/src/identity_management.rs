@@ -769,37 +769,6 @@ mod test {
     }
 
     #[test]
-    fn malformed_identity_does_not_leak_secret_key() {
-        let (_dir, path) = temp_path();
-        let secret_key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let malformed_content = format!("// Comment line 1\n{{\"secret_key\":\"{secret_key_hex}\",\"broken_json\":");
-        fs::write(&path, malformed_content.as_bytes()).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-
-        let err = load_node_identity(&path, TransportType::Tcp, true).unwrap_err();
-        let err_display = err.to_string();
-        assert!(
-            !err_display.contains(secret_key_hex),
-            "error display must not leak secret key: {err_display}"
-        );
-        assert!(
-            err_display.contains("Malformed identity file at line"),
-            "expected line/column in error, got: {err_display}"
-        );
-
-        let tor_err = load_from_json::<_, TorIdentity>(&path).unwrap_err();
-        let tor_err_display = tor_err.to_string();
-        assert!(
-            !tor_err_display.contains(secret_key_hex),
-            "Tor error display must not leak secret key: {tor_err_display}"
-        );
-        assert!(
-            tor_err_display.contains("Malformed identity file at line"),
-            "expected line/column in Tor error, got: {tor_err_display}"
-        );
-    }
-
-    #[test]
     fn load_from_json_checks_permissions_and_handles_missing_file() {
         let (_dir, path) = temp_path();
 
@@ -845,7 +814,8 @@ mod test {
     struct ThreadLocalLogger;
 
     thread_local! {
-        static CAPTURED_LOGS: std::cell::RefCell<Vec<(Level, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// (level, target, message) of every record logged on this thread, whatever its target.
+        static CAPTURED_LOGS: std::cell::RefCell<Vec<(Level, String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     impl Log for ThreadLocalLogger {
@@ -854,11 +824,10 @@ mod test {
         }
 
         fn log(&self, record: &Record) {
-            if record.target() == LOG_TARGET {
-                CAPTURED_LOGS.with(|logs| {
-                    logs.borrow_mut().push((record.level(), record.args().to_string()));
-                });
-            }
+            CAPTURED_LOGS.with(|logs| {
+                logs.borrow_mut()
+                    .push((record.level(), record.target().to_string(), record.args().to_string()));
+            });
         }
 
         fn flush(&self) {}
@@ -867,11 +836,11 @@ mod test {
     static LOGGER_INIT: std::sync::Once = std::sync::Once::new();
     static LOGGER: ThreadLocalLogger = ThreadLocalLogger;
 
-    fn with_captured_logs<F, R>(f: F) -> (R, Vec<(Level, String)>)
+    fn with_captured_logs<F, R>(f: F) -> (R, Vec<(Level, String, String)>)
     where F: FnOnce() -> R {
         LOGGER_INIT.call_once(|| {
             let _unused = log::set_logger(&LOGGER);
-            log::set_max_level(LevelFilter::Debug);
+            log::set_max_level(LevelFilter::Trace);
         });
         CAPTURED_LOGS.with(|logs| logs.borrow_mut().clear());
         let result = f();
@@ -923,11 +892,11 @@ mod test {
         // Exactly one error log line naming the backup path, new node_id, and new public_key, and no warn log line
         let error_logs: Vec<&String> = logs
             .iter()
-            .filter_map(|(lvl, msg)| (*lvl == Level::Error).then_some(msg))
+            .filter_map(|(lvl, target, msg)| (*lvl == Level::Error && target == LOG_TARGET).then_some(msg))
             .collect();
         let warn_logs: Vec<&String> = logs
             .iter()
-            .filter_map(|(lvl, msg)| (*lvl == Level::Warn).then_some(msg))
+            .filter_map(|(lvl, target, msg)| (*lvl == Level::Warn && target == LOG_TARGET).then_some(msg))
             .collect();
         assert!(warn_logs.is_empty(), "expected no warn logs, got: {warn_logs:?}");
         assert_eq!(error_logs.len(), 1, "expected one error log line, got: {error_logs:?}");
@@ -946,6 +915,136 @@ mod test {
             err_log.contains(&new_id.public_key().to_string()),
             "error log must name new public key: {err_log}"
         );
+    }
+
+    /// The file `save_as_json` writes for `object`.
+    fn saved_json<T: Serialize>(object: &T) -> String {
+        let (_dir, path) = temp_path();
+        save_as_json(&path, object).unwrap();
+        fs::read_to_string(&path).unwrap()
+    }
+
+    /// `contents` cut off right after `secret` and its closing quote.
+    fn truncated_after(contents: &str, secret: &str) -> String {
+        let (prefix, _) = contents.split_once(&format!("{secret}\"")).unwrap();
+        format!("{prefix}{secret}\"")
+    }
+
+    fn write_fixture(path: &Path, contents: &str) {
+        fs::write(path, contents).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn assert_no_leak(secret: &str, err: Option<&ExitError>, logs: &[(Level, String, String)]) {
+        // Any 16-character run of the secret counts, so a partly echoed secret is caught too.
+        let leaks = |text: &str| {
+            secret
+                .as_bytes()
+                .windows(16)
+                .any(|w| text.contains(std::str::from_utf8(w).unwrap()))
+        };
+        if let Some(err) = err {
+            let text = format!("{err} {err:?}");
+            assert!(!leaks(&text), "exit error leaks the secret: {text}");
+            assert!(
+                text.contains("Malformed identity file at line") && text.contains(", column "),
+                "expected line/column in exit error, got: {text}"
+            );
+        }
+        for (level, target, msg) in logs {
+            assert!(!leaks(msg), "{level} {target} log leaks the secret: {msg}");
+        }
+    }
+
+    #[test]
+    fn malformed_identity_file_does_not_leak_secret_key_through_setup() {
+        let id = NodeIdentity::random(
+            &mut rand::rng(),
+            "/ip4/127.0.0.1/tcp/18141".parse().unwrap(),
+            PeerFeatures::COMMUNICATION_NODE,
+        );
+        let secret = id.secret_key().to_hex();
+        let saved = saved_json(&id);
+        let (features, _) = saved.split_once("features: \"").unwrap().1.split_once('"').unwrap();
+        // json5 echoes a rejected flag name back ("unrecognized named flag `<secret>`").
+        let echoed = saved.replacen(features, &secret, 1);
+        let json5_err = json5::from_str::<NodeIdentity>(&echoed).unwrap_err().to_string();
+        assert!(
+            json5_err.contains(&secret),
+            "fixture must make json5 echo the secret: {json5_err}"
+        );
+
+        for contents in [truncated_after(&saved, &secret), echoed] {
+            // (persist, create_id, read_only): backup and regenerate, declined prompt, non-persisting and read-only.
+            for (persist, create_id, read_only) in [
+                (true, true, false),
+                (true, false, false),
+                (false, true, false),
+                (true, true, true),
+            ] {
+                let (_dir, path) = temp_path();
+                write_fixture(&path, &contents);
+                if read_only {
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+                }
+                let (res, logs) = with_captured_logs(|| {
+                    setup_node_identity_with_prompts(
+                        &path,
+                        Vec::new(),
+                        create_id,
+                        PeerFeatures::COMMUNICATION_NODE,
+                        TransportType::Tcp,
+                        persist,
+                        |_| false,
+                        |_| false,
+                    )
+                });
+                assert!(
+                    logs.iter()
+                        .any(|(_, _, msg)| msg.contains("Malformed identity file at line")),
+                    "expected the load error in the logs, got: {logs:?}"
+                );
+                match res {
+                    Ok(new_id) => {
+                        assert!(persist && create_id && !read_only);
+                        assert_ne!(new_id.public_key(), id.public_key());
+                        assert_no_leak(&secret, None, &logs);
+                    },
+                    Err(err) => assert_no_leak(&secret, Some(&err), &logs),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_tor_identity_file_does_not_leak_private_key() {
+        let key = "aGVsbG8gdGhpcyBpcyBhIHNlY3JldCB0b3IgZWQyNTUxOSBrZXkgYmxvYiBmb3IgdGVzdGluZw==";
+        let tor_id = TorIdentity {
+            private_key: tari_comms::tor::PrivateKey::Ed25519V3(key.to_string()),
+            service_id: "pd6sf3mqkkkfrn4rk5odgcr2j5sn7m523a4tt7pzy5hrdvhafdgn7ydt".to_string(),
+            onion_port: 18141,
+        };
+        // A key blob without its variant tag makes json5 echo the value back ("unknown variant `<key>`").
+        let untagged = format!("// header\n{{\"private_key\":\"{key}\",\"service_id\":\"x\",\"onion_port\":1}}");
+        let json5_err = json5::from_str::<TorIdentity>(&untagged).unwrap_err().to_string();
+        assert!(
+            json5_err.contains(key),
+            "fixture must make json5 echo the key: {json5_err}"
+        );
+
+        for contents in [truncated_after(&saved_json(&tor_id), key), untagged] {
+            let (_dir, path) = temp_path();
+            write_fixture(&path, &contents);
+            // The Tor loader logs nothing itself; the marker proves the logs were captured at all.
+            let (res, logs) = with_captured_logs(|| {
+                info!(target: LOG_TARGET, "capture marker");
+                load_tor_identity(&path)
+            });
+            assert!(!logs.is_empty(), "the test logger must be capturing");
+            let err = res.unwrap_err();
+            assert!(matches!(err.exit_code, ExitCode::ConfigError));
+            assert_no_leak(key, Some(&err), &logs);
+        }
     }
 
     #[test]

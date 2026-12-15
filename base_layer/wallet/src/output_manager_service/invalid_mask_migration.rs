@@ -38,7 +38,7 @@ use std::{collections::BTreeSet, str::FromStr};
 
 use log::*;
 use tari_common_types::{
-    transaction::{TransactionDirection, TxId},
+    transaction::{LegacyTransactionStatus, TransactionDirection, TxId},
     types::CompressedCommitment,
 };
 use tari_transaction_components::key_manager::TariKeyId;
@@ -67,6 +67,15 @@ use crate::{
 };
 
 const LOG_TARGET: &str = "wallet::output_manager_service::invalid_mask_migration";
+
+/// Prefix of every client key/value store key the one-off output migrations keep their state under.
+pub const MIGRATION_KEY_PREFIX: &str = "migration.";
+
+/// `true` for a client key/value store key that only the wallet itself may write: the migrations' completion flags and
+/// pending lists.
+pub fn is_reserved_client_key(key: &str) -> bool {
+    key.starts_with(MIGRATION_KEY_PREFIX)
+}
 
 /// Client key/value store key recording that the migration has completed. Its value is the number of outputs that
 /// were marked invalid.
@@ -149,10 +158,10 @@ impl<T: WalletBackend + 'static> MigrationFlagStore for WalletDatabase<T> {
     }
 }
 
-/// What [`InvalidOutputTransactionSink::cancel_for_invalid_encrypted_value`] did with a transaction.
+/// What [`InvalidOutputTransactionSink::cancel_for_invalid_output`] did with a transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvalidOutputTxOutcome {
-    /// A completed transaction was rejected with [`TxCancellationReason::InvalidEncryptedValue`]
+    /// A completed transaction was rejected with the given [`TxCancellationReason`]
     CancelledCompleted,
     /// A pending inbound transaction was cancelled (pending transactions do not store a cancellation reason)
     CancelledPendingInbound,
@@ -166,11 +175,24 @@ pub enum InvalidOutputTxOutcome {
     NotInbound(&'static str),
 }
 
-/// Cancels the transaction coupled to an output whose value is definitely wrong. Implemented by
+/// Cancels the transaction coupled to an output the wallet must not hold, with `reason`. Implemented by
 /// [`TransactionDatabase`]; injected into the output manager service so it does not depend on the transaction service.
-/// Must be idempotent: the migration may run again after a crash.
+/// Must be idempotent: the migrations may run again after a crash.
 pub trait InvalidOutputTransactionSink: Send + Sync {
-    fn cancel_for_invalid_encrypted_value(&self, tx_id: TxId) -> Result<InvalidOutputTxOutcome, InvalidOutputTxError>;
+    fn cancel_for_invalid_output(
+        &self,
+        tx_id: TxId,
+        reason: TxCancellationReason,
+    ) -> Result<InvalidOutputTxOutcome, InvalidOutputTxError>;
+
+    /// `true` if `tx_id` is a completed, not cancelled and mined transaction of this wallet that spends the output
+    /// `commitment`. Its direction does not matter: spends to self (coin splits and joins, validator registrations and
+    /// exits) are stored as inbound, and only a transaction this wallet built lists its outputs as inputs. Read only.
+    fn spent_by_own_mined_transaction(
+        &self,
+        tx_id: TxId,
+        commitment: &CompressedCommitment,
+    ) -> Result<bool, InvalidOutputTxError>;
 }
 
 /// A failure to cancel a coupled transaction.
@@ -201,12 +223,17 @@ impl InvalidOutputTxError {
 }
 
 impl<T: TransactionBackend + 'static> InvalidOutputTransactionSink for TransactionDatabase<T> {
-    fn cancel_for_invalid_encrypted_value(&self, tx_id: TxId) -> Result<InvalidOutputTxOutcome, InvalidOutputTxError> {
+    fn cancel_for_invalid_output(
+        &self,
+        tx_id: TxId,
+        reason: TxCancellationReason,
+    ) -> Result<InvalidOutputTxOutcome, InvalidOutputTxError> {
         let error = |e: TransactionStorageError| InvalidOutputTxError::from_storage_error(&e);
         match self.get_any_transaction(tx_id).map_err(error)? {
             None => Ok(InvalidOutputTxOutcome::NotFound),
             Some(WalletTransaction::Completed(tx)) => {
-                if tx.cancelled.is_some() {
+                // Any other cancellation is cleared by revalidation, which would bring the record back
+                if tx.cancelled.is_some_and(TxCancellationReason::is_sticky) {
                     return Ok(InvalidOutputTxOutcome::AlreadyCancelled);
                 }
                 // A faux record of a scanned / imported output (Imported, OneSided*, Coinbase*) is cancelled whatever
@@ -229,12 +256,14 @@ impl<T: TransactionBackend + 'static> InvalidOutputTransactionSink for Transacti
                         },
                     }
                 }
-                self.reject_completed_transaction(
-                    tx_id,
-                    TxCancellationReason::InvalidEncryptedValue,
-                    Some("An output of this transaction does not open to its encrypted value".to_string()),
-                )
-                .map_err(error)?;
+                let message = match reason {
+                    TxCancellationReason::NotExclusivelySpendable => {
+                        "An output of this transaction cannot be spent by this wallet alone"
+                    },
+                    _ => "An output of this transaction does not open to its encrypted value",
+                };
+                self.reject_completed_transaction(tx_id, reason, Some(message.to_string()))
+                    .map_err(error)?;
                 Ok(InvalidOutputTxOutcome::CancelledCompleted)
             },
             Some(WalletTransaction::PendingInbound(tx)) => {
@@ -248,6 +277,31 @@ impl<T: TransactionBackend + 'static> InvalidOutputTransactionSink for Transacti
                 Ok(InvalidOutputTxOutcome::NotInbound("pending outbound transaction"))
             },
         }
+    }
+
+    fn spent_by_own_mined_transaction(
+        &self,
+        tx_id: TxId,
+        commitment: &CompressedCommitment,
+    ) -> Result<bool, InvalidOutputTxError> {
+        let Some(WalletTransaction::Completed(tx)) = self
+            .get_any_transaction(tx_id)
+            .map_err(|e| InvalidOutputTxError::from_storage_error(&e))?
+        else {
+            return Ok(false);
+        };
+        Ok(tx.cancelled.is_none() &&
+            matches!(
+                tx.status,
+                LegacyTransactionStatus::MinedUnconfirmed |
+                    LegacyTransactionStatus::MinedConfirmed |
+                    LegacyTransactionStatus::MinedConfirmedLocked
+            ) &&
+            tx.transaction
+                .body
+                .inputs()
+                .iter()
+                .any(|input| input.commitment().is_ok_and(|c| c == commitment)))
     }
 }
 
@@ -280,7 +334,7 @@ where
     KM: LegacyTransactionKeyManagerInterface,
 {
     if flag_store.get_migration_flag(INVALID_MASK_MIGRATION_KEY)?.is_some() {
-        let pending = load_pending_tx_ids(flag_store)?;
+        let pending = load_pending_tx_ids(flag_store, INVALID_MASK_PENDING_TXS_KEY)?;
         if pending.is_empty() {
             debug!(target: LOG_TARGET, "Commitment mask migration already completed, skipping");
             return Ok(InvalidMaskMigrationOutcome::AlreadyCompleted);
@@ -292,7 +346,7 @@ where
         );
         let mut summary = InvalidMaskMigrationSummary::default();
         let remaining = reconcile_transactions(tx_sink, output_db, key_manager, &pending, &mut summary);
-        store_pending_tx_ids(flag_store, &remaining)?;
+        store_pending_tx_ids(flag_store, INVALID_MASK_PENDING_TXS_KEY, &remaining)?;
         return Ok(outcome(summary));
     }
 
@@ -398,11 +452,11 @@ where
     KM: LegacyTransactionKeyManagerInterface,
 {
     // Ids left pending by an earlier interrupted run are carried along
-    let mut pending = load_pending_tx_ids(flag_store)?;
+    let mut pending = load_pending_tx_ids(flag_store, INVALID_MASK_PENDING_TXS_KEY)?;
     pending.extend(mismatched_tx_ids.iter().copied());
-    store_pending_tx_ids(flag_store, &pending)?;
+    store_pending_tx_ids(flag_store, INVALID_MASK_PENDING_TXS_KEY, &pending)?;
     let remaining = reconcile_transactions(tx_sink, output_db, key_manager, &pending, &mut summary);
-    store_pending_tx_ids(flag_store, &remaining)?;
+    store_pending_tx_ids(flag_store, INVALID_MASK_PENDING_TXS_KEY, &remaining)?;
 
     summary.marked_invalid = output_db.mark_outputs_invalid(to_invalidate)?;
     flag_store.set_migration_flag(INVALID_MASK_MIGRATION_KEY, summary.marked_invalid.to_string())?;
@@ -433,9 +487,12 @@ fn outcome(summary: InvalidMaskMigrationSummary) -> InvalidMaskMigrationOutcome 
     }
 }
 
-/// Read the pending transaction ids; unparseable entries are logged and dropped.
-fn load_pending_tx_ids<F: MigrationFlagStore + ?Sized>(flag_store: &F) -> Result<BTreeSet<u64>, WalletStorageError> {
-    let Some(value) = flag_store.get_migration_flag(INVALID_MASK_PENDING_TXS_KEY)? else {
+/// Read the pending transaction ids stored under `key`; unparseable entries are logged and dropped.
+pub(crate) fn load_pending_tx_ids<F: MigrationFlagStore + ?Sized>(
+    flag_store: &F,
+    key: &str,
+) -> Result<BTreeSet<u64>, WalletStorageError> {
+    let Some(value) = flag_store.get_migration_flag(key)? else {
         return Ok(BTreeSet::new());
     };
     Ok(value
@@ -446,23 +503,24 @@ fn load_pending_tx_ids<F: MigrationFlagStore + ?Sized>(flag_store: &F) -> Result
                 .trim()
                 .parse::<u64>()
                 .inspect_err(|_| {
-                    error!(target: LOG_TARGET, "Commitment mask migration: dropping malformed pending tx id '{entry}'");
+                    error!(target: LOG_TARGET, "{key}: dropping malformed pending tx id '{entry}'");
                 })
                 .ok()
         })
         .collect())
 }
 
-/// Write the pending transaction ids, removing the key when there are none.
-fn store_pending_tx_ids<F: MigrationFlagStore + ?Sized>(
+/// Write the pending transaction ids under `key`, removing the key when there are none.
+pub(crate) fn store_pending_tx_ids<F: MigrationFlagStore + ?Sized>(
     flag_store: &F,
+    key: &str,
     tx_ids: &BTreeSet<u64>,
 ) -> Result<(), WalletStorageError> {
     if tx_ids.is_empty() {
-        return flag_store.clear_migration_flag(INVALID_MASK_PENDING_TXS_KEY);
+        return flag_store.clear_migration_flag(key);
     }
     let value = tx_ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
-    flag_store.set_migration_flag(INVALID_MASK_PENDING_TXS_KEY, value)
+    flag_store.set_migration_flag(key, value)
 }
 
 /// Cancel the given coupled transactions. Returns those that failed with a retryable error (or all of them if no sink
@@ -482,86 +540,127 @@ where
     B: OutputManagerBackend + 'static,
     KM: LegacyTransactionKeyManagerInterface,
 {
+    let (retry, counts) = reconcile_coupled_transactions(
+        tx_sink,
+        tx_ids,
+        TxCancellationReason::InvalidEncryptedValue,
+        "Commitment mask migration",
+        |tx_id| is_coupled_to_mismatch(output_db, key_manager, tx_id),
+    );
+    summary.transactions_cancelled = summary.transactions_cancelled.saturating_add(counts.cancelled);
+    summary.transactions_not_reconciled = summary
+        .transactions_not_reconciled
+        .saturating_add(counts.not_reconciled);
+    summary.transactions_rejected_unverified = summary
+        .transactions_rejected_unverified
+        .saturating_add(counts.rejected_unverified);
+    summary.reconciliation_errors = summary.reconciliation_errors.saturating_add(counts.errors);
+    retry
+}
+
+/// What [`reconcile_coupled_transactions`] did with the transactions it was given.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ReconcileCounts {
+    /// Cancelled by this run
+    pub cancelled: usize,
+    /// Not found, or a non-retryable error; dropped
+    pub not_reconciled: usize,
+    /// Not coupled to an offending output any more, or not inbound; dropped without cancelling
+    pub rejected_unverified: usize,
+    /// Failed with a retryable error (or no sink is configured); kept pending
+    pub errors: usize,
+}
+
+/// Cancel the given coupled transactions with `reason`, for a one-off output migration. Returns the ids that must stay
+/// pending (retryable failures, or all of them if no sink is configured) and what happened to the rest.
+///
+/// The pending list is stored in the app-writable client key/value store, so each id is first re-checked with
+/// `is_still_coupled` (`true` if an output received in it still offends); an id that does not verify is dropped and
+/// never reaches the sink. Logs are prefixed with `migration`.
+pub(crate) fn reconcile_coupled_transactions(
+    tx_sink: Option<&dyn InvalidOutputTransactionSink>,
+    tx_ids: &BTreeSet<u64>,
+    reason: TxCancellationReason,
+    migration: &str,
+    is_still_coupled: impl Fn(TxId) -> Result<bool, OutputManagerStorageError>,
+) -> (BTreeSet<u64>, ReconcileCounts) {
     let mut retry = BTreeSet::new();
+    let mut counts = ReconcileCounts::default();
     if tx_ids.is_empty() {
-        return retry;
+        return (retry, counts);
     }
     let Some(sink) = tx_sink else {
         warn!(
             target: LOG_TARGET,
-            "Commitment mask migration: no transaction sink configured, {} coupled transaction(s) left pending",
+            "{migration}: no transaction sink configured, {} coupled transaction(s) left pending",
             tx_ids.len()
         );
-        summary.reconciliation_errors = summary.reconciliation_errors.saturating_add(tx_ids.len());
-        return tx_ids.clone();
+        counts.errors = tx_ids.len();
+        return (tx_ids.clone(), counts);
     };
     for tx_id in tx_ids.iter().copied().map(TxId::from) {
-        match is_coupled_to_mismatch(output_db, key_manager, tx_id) {
+        match is_still_coupled(tx_id) {
             Ok(true) => {},
             Ok(false) => {
-                summary.transactions_rejected_unverified = summary.transactions_rejected_unverified.saturating_add(1);
+                counts.rejected_unverified = counts.rejected_unverified.saturating_add(1);
                 warn!(
                     target: LOG_TARGET,
-                    "Commitment mask migration: transaction {tx_id} has no received output that fails the mask \
-                     check; dropping it without cancelling"
+                    "{migration}: transaction {tx_id} has no received output that fails the check; dropping it \
+                     without cancelling"
                 );
                 continue;
             },
             Err(e) => {
                 // Could not read the outputs; keep it pending rather than cancel unverified
-                summary.reconciliation_errors = summary.reconciliation_errors.saturating_add(1);
+                counts.errors = counts.errors.saturating_add(1);
                 retry.insert(tx_id.as_u64());
                 error!(
                     target: LOG_TARGET,
-                    "Commitment mask migration: could not verify transaction {tx_id}, will retry on the next start: {e}"
+                    "{migration}: could not verify transaction {tx_id}, will retry on the next start: {e}"
                 );
                 continue;
             },
         }
-        match sink.cancel_for_invalid_encrypted_value(tx_id) {
+        match sink.cancel_for_invalid_output(tx_id, reason) {
             Ok(InvalidOutputTxOutcome::CancelledCompleted | InvalidOutputTxOutcome::CancelledPendingInbound) => {
-                summary.transactions_cancelled = summary.transactions_cancelled.saturating_add(1);
-                info!(
-                    target: LOG_TARGET,
-                    "Commitment mask migration: cancelled transaction {tx_id} (invalid encrypted value)"
-                );
+                counts.cancelled = counts.cancelled.saturating_add(1);
+                info!(target: LOG_TARGET, "{migration}: cancelled transaction {tx_id} ({reason})");
             },
             Ok(InvalidOutputTxOutcome::AlreadyCancelled) => {
-                debug!(target: LOG_TARGET, "Commitment mask migration: transaction {tx_id} already cancelled");
+                debug!(target: LOG_TARGET, "{migration}: transaction {tx_id} already cancelled");
             },
             Ok(InvalidOutputTxOutcome::NotFound) => {
-                summary.transactions_not_reconciled = summary.transactions_not_reconciled.saturating_add(1);
-                warn!(target: LOG_TARGET, "Commitment mask migration: coupled transaction {tx_id} not found");
+                counts.not_reconciled = counts.not_reconciled.saturating_add(1);
+                warn!(target: LOG_TARGET, "{migration}: coupled transaction {tx_id} not found");
             },
             Ok(InvalidOutputTxOutcome::NotInbound(kind)) => {
-                summary.transactions_rejected_unverified = summary.transactions_rejected_unverified.saturating_add(1);
+                counts.rejected_unverified = counts.rejected_unverified.saturating_add(1);
                 warn!(
                     target: LOG_TARGET,
-                    "Commitment mask migration: coupled transaction {tx_id} is a {kind}; only inbound transactions are \
-                     cancelled, leaving it untouched"
+                    "{migration}: coupled transaction {tx_id} is a {kind}; only inbound transactions are cancelled, \
+                     leaving it untouched"
                 );
             },
             Err(e) if e.retryable => {
-                summary.reconciliation_errors = summary.reconciliation_errors.saturating_add(1);
+                counts.errors = counts.errors.saturating_add(1);
                 retry.insert(tx_id.as_u64());
                 error!(
                     target: LOG_TARGET,
-                    "Commitment mask migration: could not cancel coupled transaction {tx_id}, will retry on the next \
-                     start: {}",
+                    "{migration}: could not cancel coupled transaction {tx_id}, will retry on the next start: {}",
                     e.message
                 );
             },
             Err(e) => {
-                summary.transactions_not_reconciled = summary.transactions_not_reconciled.saturating_add(1);
+                counts.not_reconciled = counts.not_reconciled.saturating_add(1);
                 error!(
                     target: LOG_TARGET,
-                    "Commitment mask migration: cannot cancel coupled transaction {tx_id}, not retrying: {}",
+                    "{migration}: cannot cancel coupled transaction {tx_id}, not retrying: {}",
                     e.message
                 );
             },
         }
     }
-    retry
+    (retry, counts)
 }
 
 /// `true` if at least one output received in `tx_id` (in any status) definitely fails the commitment mask check

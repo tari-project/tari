@@ -66,6 +66,7 @@ pub use configuration::{
 };
 pub mod dir_utils;
 
+pub use config;
 pub use logging::initialize_logging;
 
 pub const DEFAULT_CONFIG: &str = "config/config.toml";

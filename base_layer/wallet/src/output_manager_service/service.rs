@@ -56,6 +56,7 @@ use tari_script::{
     Opcode,
     StackItem,
     TariScript,
+    htlc_script_parts,
     inputs,
     push_pubkey_script,
     script,
@@ -81,6 +82,7 @@ use tari_transaction_components::{
         EncryptedData,
         KernelFeatures,
         OutputFeatures,
+        OutputType,
         RangeProofType,
         Transaction,
         TransactionError,
@@ -116,6 +118,8 @@ use crate::{
         commitment_mask,
         config::OutputManagerServiceConfig,
         error::{OutputManagerError, OutputManagerProtocolError, OutputManagerStorageError},
+        exclusive_spend::exclusively_spendable,
+        exclusive_spend_migration::{ExclusiveSpendMigrationOutcome, run_exclusive_spend_migration},
         handle::{
             OutputManagerEvent,
             OutputManagerEventSender,
@@ -125,6 +129,7 @@ use crate::{
         },
         input_selection::UtxoSelectionCriteria,
         invalid_mask_migration::{
+            InvalidMaskMigrationError,
             InvalidMaskMigrationOutcome,
             InvalidOutputTransactionSink,
             MigrationFlagStore,
@@ -250,23 +255,53 @@ where
         self
     }
 
-    /// Run the one-off commitment mask migration to completion. Called before the request loop starts, so no TXO
-    /// validation task (they are only started from the loop) can overlap it and overwrite its result. The scan is
-    /// CPU-bound, so it runs on a blocking thread. Failure is logged and retried on the next start.
-    async fn run_invalid_mask_migration(&self) {
+    /// Run a one-off output migration to completion on a blocking thread (its scan is CPU-bound). Called before the
+    /// request loop starts, so no TXO validation task (they are only started from the loop) can overlap it and
+    /// overwrite its result. `None` if no flag store is configured or it failed; failure is logged and retried on the
+    /// next start.
+    async fn run_blocking_migration<T, F>(&self, name: &'static str, migration: F) -> Option<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(
+                &dyn MigrationFlagStore,
+                Option<&dyn InvalidOutputTransactionSink>,
+                &OutputManagerDatabase<TBackend>,
+                &TKeyManagerInterface,
+            ) -> Result<T, InvalidMaskMigrationError>
+            + Send
+            + 'static,
+    {
         let Some(store) = self.migration_flag_store.clone() else {
-            debug!(target: LOG_TARGET, "No migration flag store configured, skipping commitment mask migration");
-            return;
+            debug!(target: LOG_TARGET, "No migration flag store configured, skipping {name}");
+            return None;
         };
         let tx_sink = self.invalid_output_tx_sink.clone();
         let db = self.resources.db.clone();
         let key_manager = self.resources.key_manager.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            run_invalid_mask_migration(store.as_ref(), tx_sink.as_deref(), &db, &key_manager)
-        })
-        .await;
-        match result {
-            Ok(Ok(InvalidMaskMigrationOutcome::Completed(summary))) if summary.marked_invalid > 0 => {
+        match tokio::task::spawn_blocking(move || migration(store.as_ref(), tx_sink.as_deref(), &db, &key_manager))
+            .await
+        {
+            Ok(Ok(outcome)) => Some(outcome),
+            Ok(Err(e)) => {
+                error!(target: LOG_TARGET, "{name} failed, it will be retried on the next start: {e}");
+                None
+            },
+            Err(e) => {
+                error!(target: LOG_TARGET, "{name} task failed, it will be retried on the next start: {e}");
+                None
+            },
+        }
+    }
+
+    /// Run the one-off commitment mask migration (see `invalid_mask_migration`).
+    async fn run_invalid_mask_migration(&self) {
+        let outcome = self
+            .run_blocking_migration("Commitment mask migration", |store, tx_sink, db, key_manager| {
+                run_invalid_mask_migration(store, tx_sink, db, key_manager)
+            })
+            .await;
+        match outcome {
+            Some(InvalidMaskMigrationOutcome::Completed(summary)) if summary.marked_invalid > 0 => {
                 warn!(
                     target: LOG_TARGET,
                     "Commitment mask migration marked {} output(s) Invalid ({} mask mismatch(es), {} verification \
@@ -277,7 +312,7 @@ where
                     summary.scanned
                 );
             },
-            Ok(Ok(InvalidMaskMigrationOutcome::Incomplete(summary))) => {
+            Some(InvalidMaskMigrationOutcome::Incomplete(summary)) => {
                 error!(
                     target: LOG_TARGET,
                     "Commitment mask migration: outputs done ({} marked Invalid), but {} coupled transaction \
@@ -286,19 +321,39 @@ where
                     summary.reconciliation_errors
                 );
             },
-            Ok(Ok(_)) => {},
-            Ok(Err(e)) => {
-                error!(
+            _ => {},
+        }
+    }
+
+    /// Run the one-off exclusive spend migration (see `exclusive_spend_migration`).
+    async fn run_exclusive_spend_migration(&self) {
+        let outcome = self
+            .run_blocking_migration("Exclusive spend migration", |store, tx_sink, db, key_manager| {
+                run_exclusive_spend_migration(store, tx_sink, db, key_manager)
+            })
+            .await;
+        match outcome {
+            Some(ExclusiveSpendMigrationOutcome::Completed(summary)) if summary.marked_invalid > 0 => {
+                warn!(
                     target: LOG_TARGET,
-                    "Commitment mask migration failed, it will be retried on the next start: {e}"
+                    "Exclusive spend migration marked {} output(s) Invalid ({} with a covenant, {} with a script not \
+                     bound to the wallet, {} of a type the wallet does not receive funds in)",
+                    summary.marked_invalid,
+                    summary.covenants,
+                    summary.scripts_not_bound_to_wallet,
+                    summary.output_types
                 );
             },
-            Err(e) => {
+            Some(ExclusiveSpendMigrationOutcome::Incomplete(summary)) => {
                 error!(
                     target: LOG_TARGET,
-                    "Commitment mask migration task failed, it will be retried on the next start: {e}"
+                    "Exclusive spend migration: outputs done ({} marked Invalid), but {} transaction cancellation(s) \
+                     failed and will be retried on the next start",
+                    summary.marked_invalid,
+                    summary.reconciliation_errors
                 );
             },
+            _ => {},
         }
     }
 
@@ -330,6 +385,8 @@ where
         // One-off: mark outputs whose commitment does not open to their stored value and mask as Invalid. Awaited
         // before the request loop so that it is serialised ahead of every TXO validation task.
         self.run_invalid_mask_migration().await;
+        // One-off: mark outputs the wallet cannot spend alone as Invalid, for the same reason and in the same place
+        self.run_exclusive_spend_migration().await;
 
         // Spawn a background task that converts any legacy key-id strings still stored in the output table to the
         // current format. This runs without blocking service startup - the main event loop below processes requests
@@ -476,6 +533,14 @@ where
                     required_change,
                 )
                 .map(|tx_builder| OutputManagerResponse::TransactionBuilderToSend(Box::new(tx_builder))),
+            OutputManagerRequest::GetReplacementTransactionBuilder {
+                tx_id,
+                replacing,
+                inputs,
+                fee_per_gram,
+            } => self
+                .prepare_replacement_transaction_to_send(tx_id, replacing, &inputs, fee_per_gram)
+                .map(|tx_builder| OutputManagerResponse::TransactionBuilderToSend(Box::new(tx_builder))),
             OutputManagerRequest::GetTransactionBuilderRangeLimitedCoinJoin {
                 tx_id,
                 selection_criteria,
@@ -495,6 +560,14 @@ where
                     memo,
                 )
                 .await
+                .map(|tx_builder| OutputManagerResponse::TransactionBuilderToSend(Box::new(tx_builder))),
+            OutputManagerRequest::PrepareSweepToRecipient {
+                tx_id,
+                commitments,
+                fee,
+                memo,
+            } => self
+                .prepare_sweep_to_recipient(tx_id, commitments, fee, memo)
                 .map(|tx_builder| OutputManagerResponse::TransactionBuilderToSend(Box::new(tx_builder))),
             OutputManagerRequest::CreatePayToSelfTransaction {
                 amount,
@@ -529,10 +602,11 @@ where
             OutputManagerRequest::ConfirmPendingTransaction {
                 tx_id,
                 tx_id_update,
+                replacing,
                 change_outputs,
             } => {
                 let change_outputs = change_outputs.unwrap_or(Vec::new());
-                self.confirm_encumberance(tx_id, tx_id_update, change_outputs)
+                self.confirm_encumberance(tx_id, tx_id_update, replacing, change_outputs)
                     .map(|_| OutputManagerResponse::PendingTransactionConfirmed)
             },
             OutputManagerRequest::EncumberOutputs { tx_id, commitments } => self
@@ -994,8 +1068,8 @@ where
         Ok(())
     }
 
-    /// Add a key manager output to the outputs table and marks is as `EncumberedToBeReceived`. This is so that it will
-    /// require a successful validation to confirm that it indeed spendable.
+    /// Add a user-imported output to the outputs table and marks is as `EncumberedToBeReceived`. This is so that it
+    /// will require a successful validation to confirm that it indeed spendable.
     pub fn add_unvalidated_output(
         &mut self,
         tx_id: TxId,
@@ -1007,7 +1081,7 @@ where
             "Add unvalidated output of value {} to Output Manager with TxId {}", output.value(), tx_id
         );
         let output =
-            DbWalletOutput::from_wallet_output(output, spend_priority, OutputSource::default(), Some(tx_id), None);
+            DbWalletOutput::from_wallet_output(output, spend_priority, OutputSource::Imported, Some(tx_id), None);
         trace!(target: LOG_TARGET, "TxId: {tx_id}, {output:?}");
         self.resources.db.add_unvalidated_output(tx_id, output)?;
 
@@ -1250,6 +1324,37 @@ where
         Ok(builder)
     }
 
+    /// See `OutputManagerRequest::GetReplacementTransactionBuilder`.
+    fn prepare_replacement_transaction_to_send(
+        &mut self,
+        tx_id: TxId,
+        replacing: TxId,
+        inputs: &[CompressedCommitment],
+        fee_per_gram: MicroMinotari,
+    ) -> Result<TransactionBuilder<TKeyManagerInterface>, OutputManagerError> {
+        let mut builder = TransactionBuilder::new(
+            self.resources.consensus_constants.clone(),
+            self.resources.key_manager.clone(),
+            self.resources.network,
+        )?;
+        builder
+            .with_fee_per_gram(fee_per_gram)
+            .with_prevent_fee_gt_amount(self.resources.config.prevent_fee_gt_amount);
+        let mut outputs = Vec::with_capacity(inputs.len());
+        for commitment in inputs {
+            let output = self
+                .resources
+                .db
+                .fetch_by_commitment(commitment.clone(), &self.resources.key_manager)?;
+            builder.with_input(output.wallet_output.clone())?;
+            outputs.push(output);
+        }
+        self.resources
+            .db
+            .encumber_replacement_outputs(tx_id, replacing, outputs)?;
+        Ok(builder)
+    }
+
     /// Prepare a Sender Transaction Protocol for a range limited coin-join and fee_per_gram specified. No change output
     /// will be produced.
     pub async fn prepare_range_limited_coin_join_transaction_to_send(
@@ -1318,6 +1423,87 @@ where
             .encumber_outputs(tx_id, input_selection.into_selected(), vec![])?;
 
         debug!(target: LOG_TARGET, "Prepared transaction (TxId: {tx_id}) to send");
+
+        Ok(builder)
+    }
+
+    /// Prepare a transaction that spends exactly `commitments` and pays exactly `fee`, leaving everything else for a
+    /// single recipient output the caller adds. No selection runs and there is no change output. The outputs may still
+    /// be `EncumberedToBeReceived`, as the change of an unmined transaction is.
+    pub fn prepare_sweep_to_recipient(
+        &mut self,
+        tx_id: TxId,
+        commitments: Vec<CompressedCommitment>,
+        fee: MicroMinotari,
+        recipient_memo: MemoField,
+    ) -> Result<TransactionBuilder<TKeyManagerInterface>, OutputManagerError> {
+        if commitments.is_empty() {
+            return Err(OutputManagerError::NoCommitmentsProvided);
+        }
+        let tip_height = self.resources.db.get_last_scanned_height()?.unwrap_or(u64::MAX);
+        let mut builder = TransactionBuilder::new(
+            self.resources.consensus_constants.clone(),
+            self.resources.key_manager.clone(),
+            self.resources.network,
+        )?;
+        builder
+            .with_fee(fee)
+            .with_prevent_fee_gt_amount(self.resources.config.prevent_fee_gt_amount);
+        let mut outputs = Vec::with_capacity(commitments.len());
+        for commitment in commitments {
+            let output = self
+                .resources
+                .db
+                .fetch_by_commitment(commitment, &self.resources.key_manager)?;
+            // What the selection queries would accept, in safe mode: nothing still time locked
+            if !is_sweepable(&output) {
+                return Err(OutputManagerError::InvalidArgument(format!(
+                    "Output {} cannot be swept",
+                    output.commitment.to_hex()
+                )));
+            }
+            let lock_height = output
+                .wallet_output
+                .features()
+                .maturity
+                .max(output.wallet_output.script_lock_height());
+            if lock_height > tip_height {
+                return Err(OutputManagerError::InvalidArgument(format!(
+                    "Output {} is locked until height {lock_height}, the tip is {tip_height}",
+                    output.commitment.to_hex()
+                )));
+            }
+            builder.with_input(output.wallet_output.clone())?;
+            outputs.push(output);
+        }
+
+        // One kernel, the swept inputs and the single recipient output, at 1 µT per gram
+        let recipient_size = recipient_output_features_and_scripts_size(
+            self.resources.consensus_constants.transaction_weight_params(),
+            &OutputFeatures::default(),
+            &push_pubkey_script(&Default::default()),
+            &Covenant::default(),
+            &recipient_memo,
+        )?;
+        let minimum = self
+            .get_fee_calc()
+            .calculate(MicroMinotari::from(1), 1, outputs.len(), 1, recipient_size);
+        if fee < minimum {
+            return Err(OutputManagerError::FeeBelowMinimum { fee, minimum });
+        }
+
+        let available = builder.get_total_input_value()?;
+        let remainder = available.saturating_sub(fee);
+        if fee >= available || remainder < MicroMinotari::from(self.resources.config.dust_ignore_value) {
+            return Err(OutputManagerError::FeeExceedsAvailable { available, fee });
+        }
+        // The builder makes this refusal too, but only after the outputs are encumbered
+        if self.resources.config.prevent_fee_gt_amount && fee > remainder {
+            return Err(TransactionBuilderError::FeeGreaterThanAmount { fee, sent: remainder }.into());
+        }
+
+        self.resources.db.encumber_outputs(tx_id, outputs, vec![])?;
+        debug!(target: LOG_TARGET, "Prepared sweep (TxId: {tx_id}) of {available} with fee {fee}");
 
         Ok(builder)
     }
@@ -1585,7 +1771,7 @@ where
 
         // Finalize
         let finalized = builder.build()?;
-        self.confirm_encumberance(finalized.tx_id, None, Vec::new())?;
+        self.confirm_encumberance(finalized.tx_id, None, None, Vec::new())?;
 
         let total_metadata_ephemeral_public_key = aggregated_metadata_ephemeral_public_key_shares +
             output.metadata_signature().ephemeral_pubkey().to_public_key()?;
@@ -1777,7 +1963,7 @@ where
         tx_builder.reserve_sender_offset_keys(&[])?;
 
         let finalized = tx_builder.build()?;
-        self.confirm_encumberance(finalized.tx_id, None, Vec::new())?;
+        self.confirm_encumberance(finalized.tx_id, None, None, Vec::new())?;
         info!(target: LOG_TARGET, "Finalized partial one-side transaction TxId: {} (Trace TxId: 0)", finalized.tx_id);
         let fee = finalized.fee;
         let tx = finalized.transaction;
@@ -1878,7 +2064,7 @@ where
         self.resources
             .db
             .encumber_outputs(finalized.tx_id, input_selection.into_selected(), outputs)?;
-        self.confirm_encumberance(finalized.tx_id, None, Vec::new())?;
+        self.confirm_encumberance(finalized.tx_id, None, None, Vec::new())?;
         trace!(target: LOG_TARGET, "Finalize send-to-self transaction ({}).", finalized.tx_id);
 
         Ok((fee, finalized.transaction, finalized.tx_id))
@@ -1890,6 +2076,7 @@ where
         &mut self,
         tx_id: TxId,
         tx_id_update: Option<TxId>,
+        replacing: Option<TxId>,
         change_outputs: Vec<WalletOutput>,
     ) -> Result<(), OutputManagerError> {
         let mut change = Vec::new();
@@ -1905,7 +2092,7 @@ where
         }
         self.resources
             .db
-            .confirm_encumbered_outputs(tx_id, tx_id_update, change)?;
+            .confirm_encumbered_outputs(tx_id, tx_id_update, replacing, change)?;
         Ok(())
     }
 
@@ -2852,7 +3039,7 @@ where
         self.resources
             .db
             .encumber_outputs(tx_id, src_outputs.clone(), dest_outputs)?;
-        self.confirm_encumberance(tx_id, None, Vec::new())?;
+        self.confirm_encumberance(tx_id, None, None, Vec::new())?;
 
         trace!(
             target: LOG_TARGET,
@@ -3032,7 +3219,7 @@ where
         self.resources
             .db
             .encumber_outputs(tx_id, src_outputs.clone(), dest_outputs)?;
-        self.confirm_encumberance(tx_id, None, Vec::new())?;
+        self.confirm_encumberance(tx_id, None, None, Vec::new())?;
 
         trace!(
             target: LOG_TARGET,
@@ -3086,6 +3273,10 @@ where
         fee_per_gram: MicroMinotari,
         payment_id: MemoField,
     ) -> Result<(TxId, Transaction, MicroMinotari), OutputManagerError> {
+        // An empty list would select every unspent output, including ones the wallet cannot spend alone
+        if commitments.is_empty() {
+            return Err(OutputManagerError::NoCommitmentsProvided);
+        }
         let output_features_and_scripts_size = self.output_to_self_features_and_scripts_size(&payment_id)?;
 
         let src_outputs = self.resources.db.fetch_unspent_outputs_for_spending(
@@ -3170,7 +3361,7 @@ where
         self.resources
             .db
             .encumber_outputs(tx_id, src_outputs.clone(), outputs)?;
-        self.confirm_encumberance(tx_id, None, Vec::new())?;
+        self.confirm_encumberance(tx_id, None, None, Vec::new())?;
 
         trace!(
             target: LOG_TARGET,
@@ -3195,7 +3386,10 @@ where
         let src_outputs = self
             .resources
             .db
-            .fetch_all_unspent_outputs(&self.resources.key_manager)?;
+            .fetch_all_unspent_outputs(&self.resources.key_manager)?
+            .into_iter()
+            .filter(is_sweepable)
+            .collect::<Vec<_>>();
 
         if src_outputs.is_empty() || max_inputs_per_tx == 0 {
             debug!(target: LOG_TARGET, "scrape_wallet called but wallet has no unspent outputs");
@@ -3285,20 +3479,8 @@ where
         // output comes from the base node and is otherwise untrusted.
         let lock_hash: [u8; 32] = Sha256::digest(pre_image.as_bytes()).into();
         let own_spend_key = self.resources.key_manager.get_spend_key().pub_key;
-        let is_our_htlc = matches!(
-            output.script.as_slice(),
-            [
-                Opcode::HashSha256,
-                Opcode::PushHash(hash),
-                Opcode::Equal,
-                Opcode::IfThen,
-                Opcode::PushPubKey(claim_key),
-                Opcode::Else,
-                Opcode::CheckHeightVerify(_),
-                Opcode::PushPubKey(_),
-                Opcode::EndIf,
-            ] if **hash == lock_hash && **claim_key == own_spend_key
-        );
+        let is_our_htlc = htlc_script_parts(&output.script)
+            .is_some_and(|(hash, claim_key, _, _)| *hash == lock_hash && *claim_key == own_spend_key);
         if !is_our_htlc {
             return Err(OutputManagerError::InvalidArgument(
                 "Output is not an HTLC claimable by this wallet with the given pre-image".to_string(),
@@ -3367,7 +3549,7 @@ where
             self.resources
                 .db
                 .encumber_outputs(finalized.tx_id, Vec::new(), outputs)?;
-            self.confirm_encumberance(finalized.tx_id, None, Vec::new())?;
+            self.confirm_encumberance(finalized.tx_id, None, None, Vec::new())?;
 
             Ok((finalized.tx_id, fee, amount.saturating_sub(fee), finalized.transaction))
         } else {
@@ -3388,20 +3570,8 @@ where
             .get_unspent_output(output_hash, &self.resources.key_manager)?;
 
         let own_spend_key = self.resources.key_manager.get_spend_key().pub_key;
-        let is_our_htlc = matches!(
-            db_output.wallet_output.script().as_slice(),
-            [
-                Opcode::HashSha256,
-                Opcode::PushHash(_),
-                Opcode::Equal,
-                Opcode::IfThen,
-                Opcode::PushPubKey(_),
-                Opcode::Else,
-                Opcode::CheckHeightVerify(_),
-                Opcode::PushPubKey(refund_key),
-                Opcode::EndIf,
-            ] if **refund_key == own_spend_key
-        );
+        let is_our_htlc = htlc_script_parts(db_output.wallet_output.script())
+            .is_some_and(|(_, _, _, refund_key)| *refund_key == own_spend_key);
         if !is_our_htlc {
             return Err(OutputManagerError::InvalidArgument(
                 "Output is not an HTLC refundable by this wallet".to_string(),
@@ -3455,7 +3625,7 @@ where
         self.resources
             .db
             .encumber_outputs(finalized.tx_id, vec![db_output], outputs)?;
-        self.confirm_encumberance(finalized.tx_id, None, Vec::new())?;
+        self.confirm_encumberance(finalized.tx_id, None, None, Vec::new())?;
         Ok((finalized.tx_id, fee, amount.saturating_sub(fee), finalized.transaction))
     }
 
@@ -3691,6 +3861,19 @@ where
         let mut rewound_outputs = Vec::with_capacity(scanned_outputs.len());
 
         for (output, output_source, provenance) in scanned_outputs {
+            if let Err(reason) = exclusively_spendable(
+                output.features().output_type,
+                output.script(),
+                output.covenant(),
+                provenance.into(),
+            ) {
+                warn!(
+                    target: LOG_TARGET,
+                    "Skipping scanned output {}: {reason}",
+                    output.commitment().to_hex()
+                );
+                continue;
+            }
             let tx_id = output.calculate_tx_id(view_key.as_bytes());
             let db_output = DbWalletOutput::from_wallet_output(output.clone(), None, output_source, Some(tx_id), None);
             let hash = db_output.hash;
@@ -3862,6 +4045,17 @@ impl UtxoSelection {
     pub fn iter(&self) -> impl Iterator<Item = &DbWalletOutput> + '_ {
         self.utxos.iter()
     }
+}
+
+/// What the wallet can spend on its own: never burns, outputs with a covenant or multisig deposits.
+fn is_sweepable(o: &DbWalletOutput) -> bool {
+    matches!(
+        o.wallet_output.features().output_type,
+        OutputType::Standard | OutputType::Coinbase
+    ) && o.wallet_output.covenant().is_empty() &&
+        o.source != OutputSource::Multisig &&
+        // As the selection queries: a Nop script only on a user import
+        (o.source == OutputSource::Imported || !matches!(o.wallet_output.script().as_slice(), [Opcode::Nop]))
 }
 
 /// Choose an extra UTXO to force a transaction to produce a meaningful change output (see

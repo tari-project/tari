@@ -26,7 +26,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use tari_common_types::types::{FixedHash, HashOutput, PrivateKey, UncompressedPublicKey};
+use tari_common_types::types::{FixedHash, HashOutput, PrivateKey};
 use tari_transaction_components::{
     helpers::borsh::SerializedSize,
     transaction_components::{Transaction, TransactionError},
@@ -40,16 +40,19 @@ fn has_duplicates<T: Eq + std::hash::Hash>(items: &[T]) -> bool {
     items.iter().any(|item| !seen.insert(item))
 }
 
-/// Create a unique unspent transaction priority based on the transaction fee, maturity of the oldest input UTXO and the
-/// excess_sig. The excess_sig is included to ensure the priority key unique so it can be used with a BTreeMap.
-/// Normally, duplicate keys will be overwritten in a BTreeMap.
+/// The priority of a pool transaction: fee per gram (x1000) first, then age, then insertion order. The last part is the
+/// pool key of the transaction, which no other pool transaction has, so that the priority is a unique key of the
+/// pool's priority index. Nothing a transaction contains can make two pool transactions share a priority.
 #[derive(PartialEq, Eq, PartialOrd, Ord, Debug, Clone)]
 pub struct FeePriority(Vec<u8>);
 
 impl FeePriority {
-    // Ristretto point/scalar arithmetic, not integer arithmetic: cannot overflow.
-    #[allow(clippy::arithmetic_side_effects)]
-    pub fn new(transaction: &Transaction, insert_epoch: u64, weight: u64) -> Result<Self, TransactionError> {
+    pub fn new(
+        transaction: &Transaction,
+        insert_epoch: u64,
+        weight: u64,
+        key: usize,
+    ) -> Result<Self, TransactionError> {
         let fee_per_byte = transaction
             .body
             .get_total_fee()?
@@ -62,32 +65,15 @@ impl FeePriority {
         // BTreeMap
         let fee_priority = fee_per_byte.to_be_bytes();
         let age_priority = u64::MAX.saturating_sub(insert_epoch).to_be_bytes();
+        // Keys count up, so at an equal fee and second the earlier insert sorts higher
+        let order_priority = u64::MAX
+            .saturating_sub(u64::try_from(key).unwrap_or(u64::MAX))
+            .to_be_bytes();
 
-        let mut priority = vec![0u8; 8 + 8 + 64];
-        priority
-            .get_mut(..8)
-            .expect("Already checked")
-            .copy_from_slice(&fee_priority[..]);
-        priority
-            .get_mut(8..16)
-            .expect("Already checked")
-            .copy_from_slice(&age_priority[..]);
-        // Use the aggregate signature and nonce.
-        // If a transaction has many kernels, unless they are all identical, the fee priority will be different.
-        let mut agg_sig = PrivateKey::default();
-        let mut agg_nonce = UncompressedPublicKey::default();
-        for tx in transaction.body.kernels() {
-            agg_nonce = agg_nonce + tx.excess_sig.get_compressed_public_nonce().to_public_key()?;
-            agg_sig = agg_sig + tx.excess_sig.get_signature();
-        }
-        priority
-            .get_mut(16..48)
-            .expect("Already checked")
-            .copy_from_slice(agg_sig.as_bytes());
-        priority
-            .get_mut(48..80)
-            .expect("Already checked")
-            .copy_from_slice(agg_nonce.as_bytes());
+        let mut priority = Vec::with_capacity(8 + 8 + 8);
+        priority.extend_from_slice(&fee_priority);
+        priority.extend_from_slice(&age_priority);
+        priority.extend_from_slice(&order_priority);
         Ok(Self(priority))
     }
 }
@@ -183,7 +169,7 @@ impl PrioritizedTransaction {
         };
         Ok(Self {
             key,
-            priority: FeePriority::new(&transaction, insert_epoch, weight)?,
+            priority: FeePriority::new(&transaction, insert_epoch, weight, key)?,
             fee_per_byte: transaction
                 .body
                 .get_total_fee()?
@@ -240,10 +226,22 @@ mod tests {
         let weighting = TransactionWeight::latest();
         let epoch = u64::MAX / 2;
         let tx = create_tx_with_fee(2 * uT, &key_manager);
-        let p1 = FeePriority::new(&tx, epoch, tx.calculate_weight(&weighting).expect("Failed to get tx")).unwrap();
+        let p1 = FeePriority::new(
+            &tx,
+            epoch,
+            tx.calculate_weight(&weighting).expect("Failed to get tx"),
+            0,
+        )
+        .unwrap();
 
         let tx = create_tx_with_fee(3 * uT, &key_manager);
-        let p2 = FeePriority::new(&tx, epoch, tx.calculate_weight(&weighting).expect("Failed to get tx")).unwrap();
+        let p2 = FeePriority::new(
+            &tx,
+            epoch,
+            tx.calculate_weight(&weighting).expect("Failed to get tx"),
+            1,
+        )
+        .unwrap();
 
         assert!(p2 > p1);
     }
@@ -254,17 +252,45 @@ mod tests {
         let weighting = TransactionWeight::latest();
         let epoch = u64::MAX / 2;
         let tx = create_tx_with_fee(2 * uT, &key_manager);
-        let p1 = FeePriority::new(&tx, epoch, tx.calculate_weight(&weighting).expect("Failed to get tx")).unwrap();
+        let p1 = FeePriority::new(
+            &tx,
+            epoch,
+            tx.calculate_weight(&weighting).expect("Failed to get tx"),
+            0,
+        )
+        .unwrap();
 
         let tx = create_tx_with_fee(2 * uT, &key_manager);
         let p2 = FeePriority::new(
             &tx,
             epoch - 1,
             tx.calculate_weight(&weighting).expect("Failed to get tx"),
+            1,
         )
         .unwrap();
 
         assert!(p2 > p1);
+    }
+
+    #[tokio::test]
+    async fn the_pool_key_makes_the_priority_unique() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let weighting = TransactionWeight::latest();
+        let epoch = u64::MAX / 2;
+        let tx = create_tx_with_fee(2 * uT, &key_manager);
+        let weight = tx.calculate_weight(&weighting).unwrap();
+        // The same transaction at the same fee and second, which is the most two pool entries can have in common
+        let first = FeePriority::new(&tx, epoch, weight, 7).unwrap();
+        let second = FeePriority::new(&tx, epoch, weight, 8).unwrap();
+        assert_ne!(first, second);
+        // The earlier insert ranks higher
+        assert!(first > second);
+        // Fee and age still rank before insertion order
+        let older = FeePriority::new(&tx, epoch - 1, weight, 9).unwrap();
+        assert!(older > first);
+        let richer = create_tx_with_fee(3 * uT, &key_manager);
+        let richer = FeePriority::new(&richer, epoch, richer.calculate_weight(&weighting).unwrap(), 9).unwrap();
+        assert!(richer > first);
     }
 
     #[test]
@@ -294,6 +320,7 @@ mod tests {
             &Transaction::new(vec![], vec![], vec![], Default::default(), Default::default()),
             SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
             weight,
+            0,
         ) {
             Ok(_) => panic!("Empty transaction should not be valid"),
             Err(e) => assert_eq!(e, TransactionError::ZeroWeight),
@@ -317,7 +344,7 @@ mod tests {
                 fee * 1000 / weight,
                 "{inputs} input(s), {outputs} output(s)"
             );
-            let expected = FeePriority::new(&ptx.transaction, 0, weight).unwrap();
+            let expected = FeePriority::new(&ptx.transaction, 0, weight, 0).unwrap();
             assert_eq!(ptx.priority.0.get(..8), expected.0.get(..8));
         }
     }

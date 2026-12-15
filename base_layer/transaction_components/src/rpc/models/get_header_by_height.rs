@@ -10,7 +10,7 @@ use utoipa::{
 
 use crate::tari_proof_of_work::ProofOfWork;
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct BlockHeader {
     /// Hash of the block header
     pub hash: BlockHash,

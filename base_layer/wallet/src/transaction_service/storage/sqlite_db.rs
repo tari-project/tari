@@ -89,14 +89,15 @@ use crate::{
 };
 
 const LOG_TARGET: &str = "wallet::transaction_service::database::wallet";
-/// A completed transaction cancelled with this reason stays cancelled: reorg handling, revalidation and mined updates
-/// leave it untouched. It was rejected because one of its outputs does not open to its encrypted value, which no
-/// chain event can change.
-const STICKY_CANCELLATION: i32 = TxCancellationReason::InvalidEncryptedValue as i32;
+/// The reasons for which [`TxCancellationReason::is_sticky`] holds, for use in queries.
+const STICKY_CANCELLATIONS: [i32; 2] = [
+    TxCancellationReason::InvalidEncryptedValue as i32,
+    TxCancellationReason::NotExclusivelySpendable as i32,
+];
 
-/// `true` for a completed transaction row that must not be un-cancelled (see [`STICKY_CANCELLATION`]).
+/// `true` for a completed transaction row that must not be un-cancelled (see [`STICKY_CANCELLATIONS`]).
 fn is_sticky_cancellation(cancelled: Option<i32>) -> bool {
-    cancelled == Some(STICKY_CANCELLATION)
+    cancelled.is_some_and(|c| STICKY_CANCELLATIONS.contains(&c))
 }
 
 // Helper functions for FixedHash <-> Vec<u8> conversion
@@ -1084,7 +1085,8 @@ impl TransactionBackend for TransactionServiceSqliteDatabase {
         let acquire_lock = start.elapsed();
 
         let rows = completed_transactions::table
-            // Note: Check 'mined_in_block' as well as 'mined_height' is populated for faux transactions before it is confirmed
+            // Note: Check 'mined_in_block' as well as 'mined_height' is populated for faux transactions before it is
+            // confirmed
             .filter(completed_transactions::mined_in_block.is_not_null())
             .filter(completed_transactions::mined_height.is_not_null())
             .filter(completed_transactions::mined_height.gt(0))
@@ -1092,7 +1094,7 @@ impl TransactionBackend for TransactionServiceSqliteDatabase {
             .filter(
                 completed_transactions::cancelled
                     .is_null()
-                    .or(completed_transactions::cancelled.ne(STICKY_CANCELLATION)),
+                    .or(completed_transactions::cancelled.ne_all(STICKY_CANCELLATIONS)),
             )
             .order_by(completed_transactions::mined_height.desc())
             .limit(10)
@@ -1213,7 +1215,7 @@ impl TransactionBackend for TransactionServiceSqliteDatabase {
             .filter(
                 completed_transactions::cancelled
                     .is_null()
-                    .or(completed_transactions::cancelled.ne(STICKY_CANCELLATION)),
+                    .or(completed_transactions::cancelled.ne_all(STICKY_CANCELLATIONS)),
             )
             .set((
                 completed_transactions::cancelled.eq::<Option<i32>>(None),
@@ -1245,7 +1247,7 @@ impl TransactionBackend for TransactionServiceSqliteDatabase {
             .filter(
                 completed_transactions::cancelled
                     .is_null()
-                    .or(completed_transactions::cancelled.ne(STICKY_CANCELLATION)),
+                    .or(completed_transactions::cancelled.ne_all(STICKY_CANCELLATIONS)),
             )
             .set((
                 completed_transactions::cancelled.eq::<Option<i32>>(None),
@@ -1260,7 +1262,7 @@ impl TransactionBackend for TransactionServiceSqliteDatabase {
             .filter(
                 completed_transactions::cancelled
                     .is_null()
-                    .or(completed_transactions::cancelled.ne(STICKY_CANCELLATION)),
+                    .or(completed_transactions::cancelled.ne_all(STICKY_CANCELLATIONS)),
             )
             .set((
                 completed_transactions::cancelled.eq::<Option<i32>>(None),
@@ -1596,11 +1598,17 @@ impl TransactionBackend for TransactionServiceSqliteDatabase {
     ) -> Result<(), TransactionStorageError> {
         use crate::schema::burn_proofs;
 
+        let mined_in_height = i64::try_from(proof.block_height).map_err(|_| {
+            TransactionStorageError::UnexpectedResult(format!(
+                "Burn output proof block_height {} exceeds i64::MAX",
+                proof.block_height
+            ))
+        })?;
         let mut conn = self.database_connection.get_pooled_connection()?;
         let num_updated = diesel::update(burn_proofs::table)
             .set((
                 burn_proofs::burn_output_proof.eq(Some(serializers::bincode_encode(proof)?)),
-                burn_proofs::mined_in_height.eq(Some(proof.block_height as i64)),
+                burn_proofs::mined_in_height.eq(Some(mined_in_height)),
                 burn_proofs::updated_at.eq(now()),
             ))
             .filter(burn_proofs::output_hash.eq(output_hash.as_bytes()))
@@ -1633,6 +1641,63 @@ impl TransactionBackend for TransactionServiceSqliteDatabase {
             .map_err(TransactionStorageError::AeadError)?;
         let proof = decrypted.map(DbBurnProof::try_from).transpose()?;
         Ok(proof)
+    }
+
+    fn fetch_confirmed_burns_without_output_proof(&self) -> Result<Vec<FixedHash>, TransactionStorageError> {
+        use std::collections::HashSet;
+
+        use crate::schema::burn_proofs;
+
+        let mut conn = self.database_connection.get_pooled_connection()?;
+        let unproved_rows = burn_proofs::table
+            .select((
+                burn_proofs::output_hash,
+                burn_proofs::kernel_excess_sig,
+                burn_proofs::kernel,
+            ))
+            .filter(burn_proofs::burn_output_proof.is_null())
+            .load::<(Vec<u8>, Option<Vec<u8>>, Vec<u8>)>(&mut conn)?;
+        if unproved_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut with_sig: Vec<(FixedHash, Vec<u8>)> = Vec::with_capacity(unproved_rows.len());
+        for (raw_hash, maybe_sig, raw_kernel) in unproved_rows {
+            let Ok(hash) = FixedHash::try_from(raw_hash.as_slice()) else {
+                continue;
+            };
+            let sig = match maybe_sig.filter(|s| !s.is_empty()) {
+                Some(sig) => sig,
+                None => match bincode_decode::<TransactionKernel>(&raw_kernel) {
+                    Ok(kernel) => kernel.excess_sig.get_signature().to_vec(),
+                    Err(_) => continue,
+                },
+            };
+            with_sig.push((hash, sig));
+        }
+        if with_sig.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let sigs: Vec<Vec<u8>> = with_sig.iter().map(|(_, s)| s.clone()).collect();
+        let confirmed_sigs: HashSet<Vec<u8>> = completed_transactions::table
+            .select(completed_transactions::transaction_signature_key)
+            .filter(completed_transactions::transaction_signature_key.eq_any(&sigs))
+            .filter(completed_transactions::status.eq(LegacyTransactionStatus::MinedConfirmed as i32))
+            .filter(completed_transactions::cancelled.is_null())
+            .load::<Vec<u8>>(&mut conn)?
+            .into_iter()
+            .collect();
+
+        let mut result = Vec::new();
+        let mut seen = HashSet::new();
+        for (hash, sig) in with_sig {
+            if confirmed_sigs.contains(&sig) && seen.insert(hash) {
+                result.push(hash);
+            }
+        }
+
+        Ok(result)
     }
 
     fn process_reorg(&self, reorg_height: u64) -> Result<(), TransactionStorageError> {
@@ -2426,7 +2491,7 @@ impl CompletedTransactionSql {
             .first(conn)?;
         if is_sticky_cancellation(current) {
             return Err(TransactionStorageError::UnexpectedResult(format!(
-                "Transaction {tx_id} was rejected for an invalid encrypted value and cannot be changed"
+                "Transaction {tx_id} was rejected because of one of its outputs and cannot be changed"
             )));
         }
         diesel::update(completed_transactions::table.filter(completed_transactions::tx_id.eq(tx_id.as_u64() as i64)))
@@ -2515,18 +2580,33 @@ impl CompletedTransactionSql {
         conn: &mut SqliteConnection,
     ) -> Result<(), TransactionStorageError> {
         conn.transaction::<_, TransactionStorageError, _>(|conn| {
-            diesel::update(
-                completed_transactions::table
-                    .filter(completed_transactions::tx_id.eq(tx_id.as_u64() as i64))
-                    .filter(completed_transactions::cancelled.is_null()),
-            )
-            .set(UpdateCompletedTransactionSql {
+            let update = UpdateCompletedTransactionSql {
                 cancelled: Some(Some(reason as i32)),
                 status: Some(LegacyTransactionStatus::Rejected as i32),
                 rejection_reason: Some(details),
                 ..Default::default()
-            })
-            .execute(conn)
+            };
+            let by_id = completed_transactions::tx_id.eq(tx_id.as_u64() as i64);
+            if reason.is_sticky() {
+                // A sticky reason also replaces a cancellation that revalidation would undo
+                diesel::update(
+                    completed_transactions::table.filter(by_id).filter(
+                        completed_transactions::cancelled
+                            .is_null()
+                            .or(completed_transactions::cancelled.ne_all(STICKY_CANCELLATIONS)),
+                    ),
+                )
+                .set(update)
+                .execute(conn)
+            } else {
+                diesel::update(
+                    completed_transactions::table
+                        .filter(by_id)
+                        .filter(completed_transactions::cancelled.is_null()),
+                )
+                .set(update)
+                .execute(conn)
+            }
             .num_rows_affected_or_not_found(1)?;
             // A rejected transaction must not keep PayRefs that the real owner of the output could then never take
             PayrefSql::release_tx(tx_id, conn)?;
@@ -2600,7 +2680,7 @@ impl CompletedTransactionSql {
             if is_sticky_cancellation(existing_tx.cancelled) {
                 debug!(
                     target: LOG_TARGET,
-                    "update_mined_height: tx_id '{tx_id}' was rejected for an invalid encrypted value, left unchanged"
+                    "update_mined_height: tx_id '{tx_id}' was rejected because of one of its outputs, left unchanged"
                 );
                 return Ok(());
             }
@@ -2688,7 +2768,7 @@ impl CompletedTransactionSql {
             if is_sticky_cancellation(existing_tx.cancelled) {
                 debug!(
                     target: LOG_TARGET,
-                    "set_as_unmined: tx_id '{tx_id}' was rejected for an invalid encrypted value, left unchanged"
+                    "set_as_unmined: tx_id '{tx_id}' was rejected because of one of its outputs, left unchanged"
                 );
                 // The row stays as it is, but its PayRefs must go: a PayRef is only refreshed by its owner, so one
                 // kept here would block the transaction that really owns the output.
@@ -3040,42 +3120,44 @@ impl UnconfirmedTransactionInfoSql {
     pub fn fetch_unconfirmed_transactions_info(
         conn: &mut SqliteConnection,
     ) -> Result<Vec<UnconfirmedTransactionInfoSql>, TransactionStorageError> {
-        let query_result = completed_transactions::table
-            .select((
-                completed_transactions::tx_id,
-                completed_transactions::status,
-                completed_transactions::transaction_signature_nonce,
-                completed_transactions::transaction_signature_key,
-                completed_transactions::payment_id,
-                completed_transactions::transaction_protocol,
-                completed_transactions::lock_height,
-                completed_transactions::mined_height,
-            ))
-            .filter(
-                completed_transactions::status
-                    // Filter out imported or scanned transactions
-                    .ne(LegacyTransactionStatus::Imported as i32)
-                    .and(completed_transactions::status.ne(LegacyTransactionStatus::OneSidedUnconfirmed as i32))
-                    .and(completed_transactions::status.ne(LegacyTransactionStatus::OneSidedConfirmed as i32))
-                    .and(completed_transactions::status.ne(LegacyTransactionStatus::OneSidedConfirmedLocked as i32))
-                    .and(completed_transactions::status.ne(LegacyTransactionStatus::CoinbaseUnconfirmed as i32))
-                    .and(completed_transactions::status.ne(LegacyTransactionStatus::CoinbaseConfirmed as i32))
-                    .and(completed_transactions::status.ne(LegacyTransactionStatus::CoinbaseConfirmedLocked as i32))
-                    .and(completed_transactions::status.ne(LegacyTransactionStatus::CoinbaseNotInBlockChain as i32))
-                    // Filter out any transaction without a kernel signature
-                    .and(completed_transactions::transaction_signature_nonce.ne(vec![0u8; 32]))
-                    .and(completed_transactions::transaction_signature_key.ne(vec![0u8; 32]))
-                    // Allow the remainder of the unconfirmed transactions
-                    .and(
-                        completed_transactions::mined_height
-                            .is_null()
-                            .or(completed_transactions::status.eq(LegacyTransactionStatus::MinedUnconfirmed as i32))
-                            .or(completed_transactions::status.eq(LegacyTransactionStatus::MinedConfirmedLocked as i32)),
-                    ),
-            )
-            .filter(completed_transactions::cancelled.is_null())
-            .order_by(completed_transactions::tx_id)
-            .load::<UnconfirmedTransactionInfoSql>(conn)?;
+        let query_result =
+            completed_transactions::table
+                .select((
+                    completed_transactions::tx_id,
+                    completed_transactions::status,
+                    completed_transactions::transaction_signature_nonce,
+                    completed_transactions::transaction_signature_key,
+                    completed_transactions::payment_id,
+                    completed_transactions::transaction_protocol,
+                    completed_transactions::lock_height,
+                    completed_transactions::mined_height,
+                ))
+                .filter(
+                    completed_transactions::status
+                        // Filter out imported or scanned transactions
+                        .ne(LegacyTransactionStatus::Imported as i32)
+                        .and(completed_transactions::status.ne(LegacyTransactionStatus::OneSidedUnconfirmed as i32))
+                        .and(completed_transactions::status.ne(LegacyTransactionStatus::OneSidedConfirmed as i32))
+                        .and(completed_transactions::status.ne(LegacyTransactionStatus::OneSidedConfirmedLocked as i32))
+                        .and(completed_transactions::status.ne(LegacyTransactionStatus::CoinbaseUnconfirmed as i32))
+                        .and(completed_transactions::status.ne(LegacyTransactionStatus::CoinbaseConfirmed as i32))
+                        .and(completed_transactions::status.ne(LegacyTransactionStatus::CoinbaseConfirmedLocked as i32))
+                        .and(completed_transactions::status.ne(LegacyTransactionStatus::CoinbaseNotInBlockChain as i32))
+                        // Filter out any transaction without a kernel signature
+                        .and(completed_transactions::transaction_signature_nonce.ne(vec![0u8; 32]))
+                        .and(completed_transactions::transaction_signature_key.ne(vec![0u8; 32]))
+                        // Allow the remainder of the unconfirmed transactions
+                        .and(
+                            completed_transactions::mined_height
+                                .is_null()
+                                .or(completed_transactions::status.eq(LegacyTransactionStatus::MinedUnconfirmed as i32))
+                                .or(completed_transactions::status
+                                    .eq(LegacyTransactionStatus::MinedConfirmedLocked as i32)),
+                        ),
+                )
+                .filter(completed_transactions::cancelled.is_null())
+                .order_by(completed_transactions::tx_id)
+                .load::<UnconfirmedTransactionInfoSql>(conn)?;
         Ok(query_result)
     }
 }
@@ -3977,6 +4059,18 @@ mod test {
     }
 
     #[test]
+    fn sticky_cancellations_match_is_sticky() {
+        for code in 0..=11u32 {
+            let reason = crate::transaction_service::storage::models::TxCancellationReason::try_from(code).unwrap();
+            assert_eq!(
+                super::STICKY_CANCELLATIONS.contains(&(code as i32)),
+                reason.is_sticky(),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
     fn rejecting_a_transaction_releases_its_payrefs() {
         let mut conn = migrated_connection();
         let (h, payref_a) = mine_a_then_b_sharing_an_output(&mut conn);
@@ -4009,7 +4103,7 @@ mod test {
         diesel::update(
             crate::schema::completed_transactions::table.filter(crate::schema::completed_transactions::tx_id.eq(1i64)),
         )
-        .set(crate::schema::completed_transactions::cancelled.eq(Some(super::STICKY_CANCELLATION)))
+        .set(crate::schema::completed_transactions::cancelled.eq(Some(super::STICKY_CANCELLATIONS[0])))
         .execute(&mut conn)
         .unwrap();
         assert!(PayrefSql::find_by_payref(&payref_a, &mut conn).unwrap().is_some());

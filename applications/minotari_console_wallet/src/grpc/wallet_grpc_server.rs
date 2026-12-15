@@ -149,7 +149,9 @@ use minotari_wallet::{
         RangeLimit,
         UtxoSelectionCriteria,
         error::{OutputManagerError, OutputManagerStorageError},
+        exclusive_spend::stored_output_exclusively_spendable,
         handle::OutputManagerHandle,
+        storage::OutputStatus,
     },
     transaction_service::{
         error::{TransactionServiceError, TransactionStorageError},
@@ -183,7 +185,7 @@ use tari_transaction_components::{
     key_manager::TransactionKeyManagerInterface,
     offline_signing::{
         MAX_PAYLOAD_LIFETIME,
-        models::SignedOneSidedTransactionResult,
+        models::SignedTransactionResult,
         one_sided_signer::validate_multisig_threshold,
     },
     rpc::MAX_ALLOWED_QUERY_SIZE,
@@ -1082,8 +1084,8 @@ impl wallet_server::Wallet for WalletGrpcServer {
         let message = request.into_inner();
 
         let mut transaction_service = self.get_transaction_service();
-        let request = SignedOneSidedTransactionResult::from_json(&message.request)
-            .map_err(|err| Status::internal(err.to_string()))?;
+        let request = SignedTransactionResult::from_json(&message.request)
+            .map_err(|err| Status::invalid_argument(err.to_string()))?;
         let response = match transaction_service
             .broadcast_signed_one_sided_transaction(request)
             .await
@@ -2489,6 +2491,17 @@ impl wallet_server::Wallet for WalletGrpcServer {
             .map(UnblindedOutput::try_from)
             .collect::<Result<Vec<_>, _>>()
             .map_err(Status::invalid_argument)?;
+        // Check every output before importing any, so a refused one does not leave the batch half imported
+        for (i, o) in unblinded_outputs.iter().enumerate() {
+            use minotari_wallet::output_manager_service::exclusive_spend::{SpendProvenance, exclusively_spendable};
+            exclusively_spendable(
+                o.features.output_type,
+                &o.script,
+                &o.covenant,
+                SpendProvenance::UserImport,
+            )
+            .map_err(|e| Status::invalid_argument(format!("Output {i} cannot be imported: {e}")))?;
+        }
         let mut tx_ids = Vec::new();
 
         for o in &unblinded_outputs {
@@ -2500,7 +2513,12 @@ impl wallet_server::Wallet for WalletGrpcServer {
                         memo_from_raw_bytes(&message.payment_id)?,
                     )
                     .await
-                    .map_err(|e| Status::internal(format!("{e:?}")))?
+                    .map_err(|e| match e {
+                        minotari_wallet::error::WalletError::NotExclusivelySpendable(reason) => {
+                            Status::invalid_argument(reason.to_string())
+                        },
+                        e => Status::internal(format!("{e:?}")),
+                    })?
                     .into(),
             );
         }
@@ -3400,6 +3418,26 @@ impl wallet_server::Wallet for WalletGrpcServer {
                     "UTXO with hash {} already exists in Output Manager with status: {}",
                     hex, db_output.status
                 ));
+                let stored = &db_output.wallet_output;
+                let spendable_alone = matches!(
+                    stored_output_exclusively_spendable(
+                        &self.wallet.key_manager_service,
+                        db_output.source,
+                        &db_output.commitment,
+                        stored.encrypted_data(),
+                        stored.features().output_type,
+                        stored.script(),
+                        stored.covenant(),
+                    ),
+                    Ok(Ok(()))
+                );
+                if db_output.status == OutputStatus::Invalid || !spendable_alone {
+                    add_to_tms = false;
+                    debug_info.push(format!(
+                        "UTXO with hash {} is not one the wallet can spend alone; no transaction is recorded for it",
+                        hex
+                    ));
+                }
                 match (db_output.mined_in_block, db_output.mined_timestamp) {
                     (Some(hash), Some(_)) => {
                         debug_info.push(format!("UTXO with hash {} is already mined in block: {}", hex, hash));
@@ -3455,6 +3493,8 @@ impl wallet_server::Wallet for WalletGrpcServer {
                             utxo.to_hex(),
                             status
                         ));
+                        // Stored, whether or not a transaction is recorded for it below
+                        is_found = true;
                         status
                     },
                     Err(e) => {
@@ -3498,10 +3538,11 @@ impl wallet_server::Wallet for WalletGrpcServer {
                         tx_id.map(TxId::from),
                         wallet_output.max_lock_height(),
                         provenance,
+                        false,
                     )
                     .await
                 {
-                    Ok(id) => {
+                    Ok(Some(id)) => {
                         debug_info.push(format!(
                             "Successfully imported transaction for UTXO with hash {} into Transaction Service with \
                              tx_id {}",
@@ -3510,6 +3551,13 @@ impl wallet_server::Wallet for WalletGrpcServer {
                         ));
                         is_found = true;
                         tx_id = Some(id.as_u64());
+                    },
+                    Ok(None) => {
+                        debug_info.push(format!(
+                            "UTXO with hash {} is stored, but no transaction is recorded for it as it is not received \
+                             funds",
+                            utxo.to_hex()
+                        ));
                     },
                     Err(e) => {
                         debug_info.push(format!(

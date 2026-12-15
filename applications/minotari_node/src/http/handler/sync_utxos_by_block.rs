@@ -5,9 +5,7 @@ use std::{cmp, fmt::Display, sync::Arc};
 
 use axum::{
     Extension,
-    Json,
     extract::Query,
-    http::StatusCode,
     response::{IntoResponse, Response},
 };
 use log::debug;
@@ -30,6 +28,7 @@ use crate::{
     http::{
         cache_config::{RouteKey, apply_cache_control},
         handler::{ErrorResponse, error_handler_with_message, util::from_hex},
+        heavy_route::{ConnectionAbort, HeavyRouteLimits},
     },
 };
 
@@ -85,10 +84,16 @@ pub async fn handle<B: BlockchainBackend + 'static>(
     Extension(query_service): Extension<Arc<query_service::Service<B>>>,
     Query(params): Query<SyncUtxosByBlockQueryParams>,
     Extension(cache_cfg): Extension<Arc<HttpCacheConfig>>,
-) -> Result<Response<AxumBody>, (StatusCode, Json<ErrorResponse>)> {
+    Extension(limits): Extension<Arc<HeavyRouteLimits>>,
+    Extension(abort): Extension<ConnectionAbort>,
+) -> Result<Response<AxumBody>, Response<AxumBody>> {
     debug!(target: LOG_TARGET, "Received sync_utxos_by_block request: {params}");
+    let permit = limits.admit().await?;
     let request: SyncUtxosByBlockRequest = params.into();
-    let tip_info = query_service.get_tip_info().await.map_err(error_handler_with_message)?;
+    let tip_info = query_service
+        .get_tip_info()
+        .await
+        .map_err(|e| error_handler_with_message(e).into_response())?;
     let tip_height = tip_info.metadata.map(|m| m.best_block_height()).unwrap_or(0);
     let height;
     let exclude_spent = request.exclude_spent;
@@ -97,19 +102,17 @@ pub async fn handle<B: BlockchainBackend + 'static>(
             let response = query_service
                 .sync_utxos_by_block_v0(request)
                 .await
-                .map_err(error_handler_with_message)?;
+                .map_err(|e| error_handler_with_message(e).into_response())?;
             height = response.blocks.last().map(|b| b.height);
-            let body = Json(response);
-            body.into_response()
+            limits.json_response(permit, abort, response).await
         },
         _ => {
             let response = query_service
                 .sync_utxos_by_block_v1(request)
                 .await
-                .map_err(error_handler_with_message)?;
+                .map_err(|e| error_handler_with_message(e).into_response())?;
             height = response.blocks.last().map(|b| b.height);
-            let body = Json(response);
-            body.into_response()
+            limits.json_response(permit, abort, response).await
         },
     };
     apply_cache_control(

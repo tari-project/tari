@@ -167,6 +167,15 @@ impl HorizonSyncError {
         }
     }
 
+    /// Whether the peer answered Busy: it is rate limiting us, which is not misbehaviour
+    pub fn is_peer_busy(&self) -> bool {
+        matches!(
+            self,
+            HorizonSyncError::RpcError(RpcError::RequestFailed(status)) | HorizonSyncError::RpcStatus(status)
+                if status.is_busy()
+        )
+    }
+
     pub fn get_ban_reason(&self) -> Option<BanReason> {
         match self {
             // no ban
@@ -188,6 +197,7 @@ impl HorizonSyncError {
             HorizonSyncError::FinalOutputCountMismatch { .. } |
             HorizonSyncError::JoinError(_) |
             HorizonSyncError::MrHashError(_) => None,
+            _ if self.is_peer_busy() => None,
 
             // short ban
             err @ HorizonSyncError::MaxLatencyExceeded { .. } |
@@ -256,7 +266,9 @@ impl HorizonSyncError {
             HorizonSyncError::RpcError(_) |
             HorizonSyncError::SyncPeerUnavailable(_) |
             HorizonSyncError::ConnectivityError(_) => true,
-            HorizonSyncError::RpcStatus(status) => status.as_status_code() == RpcStatusCode::Timeout,
+            HorizonSyncError::RpcStatus(status) => {
+                status.as_status_code() == RpcStatusCode::Timeout || status.is_busy()
+            },
             // Any other error, including one added later, discards the outputs and restarts from height 1
             _ => false,
         }
@@ -318,10 +330,11 @@ mod connect_error_test {
         }
     }
 
-    /// Of the RPC statuses, only a timeout keeps the outputs synced up to the checkpoint
+    /// Of the RPC statuses, only a timeout or a busy server keeps the outputs synced up to the checkpoint
     #[test]
-    fn only_a_timed_out_status_keeps_synced_outputs() {
+    fn only_a_timed_out_or_busy_status_keeps_synced_outputs() {
         assert!(HorizonSyncError::RpcStatus(RpcStatus::timed_out("slow")).keeps_synced_outputs());
+        assert!(HorizonSyncError::RpcStatus(RpcStatus::busy("later")).keeps_synced_outputs());
         for status in [
             RpcStatus::conflict("conflict"),
             RpcStatus::bad_request("bad"),
@@ -330,6 +343,25 @@ mod connect_error_test {
         ] {
             assert!(!HorizonSyncError::RpcStatus(status).keeps_synced_outputs());
         }
+    }
+
+    #[test]
+    fn a_busy_status_is_not_banned() {
+        assert!(
+            HorizonSyncError::RpcStatus(RpcStatus::busy("later"))
+                .get_ban_reason()
+                .is_none()
+        );
+        assert!(
+            HorizonSyncError::RpcError(RpcError::RequestFailed(RpcStatus::busy("later")))
+                .get_ban_reason()
+                .is_none()
+        );
+        assert!(
+            HorizonSyncError::RpcStatus(RpcStatus::general("x"))
+                .get_ban_reason()
+                .is_some()
+        );
     }
 
     /// Our own connection refusing to open the RPC substream, because too many are open on it, is not the peer's fault

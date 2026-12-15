@@ -36,6 +36,7 @@ pub struct KeyPrefixCursor<'a, V> {
     prefix_key: &'a [u8],
     access: ConstAccessor<'a>,
     has_seeked: bool,
+    exhausted: bool,
 }
 
 impl<'a, V> KeyPrefixCursor<'a, V>
@@ -48,20 +49,35 @@ where V: DeserializeOwned
             prefix_key,
             value_type: PhantomData,
             has_seeked: false,
+            exhausted: false,
         }
     }
 
     /// Returns the item on or after the key prefix, progressing forwards until the key prefix no longer matches
     pub fn next(&mut self) -> Result<Option<(Vec<u8>, V)>, ChainStorageError> {
-        if !self.has_seeked &&
-            let Some((k, val)) = self.seek_gte(self.prefix_key)?
-        {
-            return Ok(Some((k, val)));
+        if self.exhausted {
+            return Ok(None);
+        }
+        if !self.has_seeked {
+            let item = self.seek_gte(self.prefix_key)?;
+            if item.is_none() {
+                self.exhausted = true;
+            }
+            return Ok(item);
         }
 
         match self.cursor.next(&self.access).to_opt()? {
-            Some((k, v)) => Self::deserialize_if_matches(self.prefix_key, k, v),
-            None => Ok(None),
+            Some((k, v)) => {
+                let item = Self::deserialize_if_matches(self.prefix_key, k, v)?;
+                if item.is_none() {
+                    self.exhausted = true;
+                }
+                Ok(item)
+            },
+            None => {
+                self.exhausted = true;
+                Ok(None)
+            },
         }
     }
 
@@ -69,6 +85,7 @@ where V: DeserializeOwned
     #[cfg(test)]
     pub fn reset_to(&mut self, prefix_key: &'a [u8]) {
         self.has_seeked = false;
+        self.exhausted = false;
         self.prefix_key = prefix_key;
     }
 
@@ -100,6 +117,7 @@ pub struct LmdbReadCursor<'a, K, V> {
     cursor: Cursor<'a, 'a>,
     access: ConstAccessor<'a>,
     seek_value: Option<(K, V)>,
+    at_eof: bool,
 }
 
 impl<'a, K: FromKeyBytes, V: DeserializeOwned> LmdbReadCursor<'a, K, V> {
@@ -108,35 +126,52 @@ impl<'a, K: FromKeyBytes, V: DeserializeOwned> LmdbReadCursor<'a, K, V> {
             cursor,
             access,
             seek_value: None,
+            at_eof: false,
         }
     }
 
     pub fn seek_first(&mut self) -> Result<bool, ChainStorageError> {
+        self.seek_value = None;
         if let Some((k, v)) = convert_result_kv(self.cursor.first(&self.access))? {
             self.seek_value = Some((k, v));
+            self.at_eof = false;
             return Ok(true);
         }
+        self.at_eof = true;
         Ok(false)
     }
 
     /// Returns the item at the cursor, progressing forwards until there are no more elements
     pub fn next(&mut self) -> Result<Option<(K, V)>, ChainStorageError> {
+        if self.at_eof {
+            return Ok(None);
+        }
         if let Some(value) = self.seek_value.take() {
             return Ok(Some(value));
         }
-        convert_result_kv(self.cursor.next(&self.access))
+        let item = convert_result_kv(self.cursor.next(&self.access))?;
+        if item.is_none() {
+            self.at_eof = true;
+        }
+        Ok(item)
     }
 
     /// Returns the key of the item at the cursor, progressing forwards until there are no more elements
     /// This is useful when the value is not needed, saving on deserialization costs
     pub fn next_key(&mut self) -> Result<Option<K>, ChainStorageError> {
+        if self.at_eof {
+            return Ok(None);
+        }
         if let Some((key, _)) = self.seek_value.take() {
             return Ok(Some(key));
         }
         let result = self.cursor.next::<_, [u8]>(&self.access);
         match result.to_opt()? {
             Some((k, _)) => Ok(Some(K::from_key_bytes(k)?)),
-            None => Ok(None),
+            None => {
+                self.at_eof = true;
+                Ok(None)
+            },
         }
     }
 
@@ -144,6 +179,7 @@ impl<'a, K: FromKeyBytes, V: DeserializeOwned> LmdbReadCursor<'a, K, V> {
     #[allow(dead_code)]
     pub fn prev(&mut self) -> Result<Option<(K, V)>, ChainStorageError> {
         self.seek_value = None;
+        self.at_eof = false;
         convert_result_kv(self.cursor.prev(&self.access))
     }
 
@@ -152,6 +188,7 @@ impl<'a, K: FromKeyBytes, V: DeserializeOwned> LmdbReadCursor<'a, K, V> {
     #[allow(dead_code)]
     pub fn prev_key(&mut self) -> Result<Option<K>, ChainStorageError> {
         self.seek_value = None;
+        self.at_eof = false;
         let result = self.cursor.prev::<_, [u8]>(&self.access);
         match result.to_opt()? {
             Some((k, _)) => Ok(Some(K::from_key_bytes(k)?)),
@@ -164,6 +201,9 @@ impl<'a, K: FromKeyBytes, V: DeserializeOwned> LmdbReadCursor<'a, K, V> {
     /// This corresponds to the `mdb_cursor_get` function with the
     /// `MDB_CURRENT` operation.
     pub fn current(&mut self) -> Result<Option<(K, V)>, ChainStorageError> {
+        if self.at_eof {
+            return Ok(None);
+        }
         if let Some(value) = self.seek_value.take() {
             return Ok(Some(value));
         }
@@ -183,6 +223,9 @@ impl<'a, K: FromKeyBytes, V: DeserializeOwned> LmdbReadCursor<'a, K, V> {
     /// This only makes sense on `DUPSORT` databases. This call returns None if
     /// there are no more values in the current key.
     pub fn next_dup(&mut self) -> Result<Option<(K, V)>, ChainStorageError> {
+        if self.at_eof {
+            return Ok(None);
+        }
         if let Some(value) = self.seek_value.take() {
             return Ok(Some(value));
         }
@@ -193,10 +236,13 @@ impl<'a, K: FromKeyBytes, V: DeserializeOwned> LmdbReadCursor<'a, K, V> {
     /// If there is such a key (>= provided key), true is returned and calling [LmdbReadCursor::next] is guaranteed to
     /// return Some. Conversely, if false is returned, calling [LmdbReadCursor::next] is guaranteed to return None.
     pub fn seek_range(&mut self, key: &[u8]) -> Result<bool, ChainStorageError> {
+        self.seek_value = None;
         if let Some((k, v)) = convert_result_kv(self.cursor.seek_range_k(&self.access, key))? {
             self.seek_value = Some((k, v));
+            self.at_eof = false;
             return Ok(true);
         }
+        self.at_eof = true;
         Ok(false)
     }
 }
@@ -325,6 +371,53 @@ mod tests {
 
             cursor.reset_to(&[0x11]);
             assert_eq!(cursor.next().unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn fresh_or_reseeked_cursor_past_end_returns_none_without_wrapping() {
+        let database = TempLmdbDatabase::new();
+        let db = database.default_db();
+        {
+            let txn = database.write_transaction();
+            lmdb_insert(&txn, db, &[0x10u8, 1], &10u64, "test").unwrap();
+            lmdb_insert(&txn, db, &[0x20u8, 1], &20u64, "test").unwrap();
+            txn.commit().unwrap();
+        }
+
+        // A brand-new cursor whose first seek_range misses all keys must not wrap around to the first record on next().
+        {
+            let txn = database.read_transaction();
+            let mut fresh_cursor = LmdbReadCursor::<Vec<u8>, u64>::new(txn.cursor(db.clone()).unwrap(), txn.access());
+            assert!(!fresh_cursor.seek_range(&[0xffu8]).unwrap());
+            assert_eq!(fresh_cursor.next().unwrap(), None);
+            assert_eq!(fresh_cursor.next_key().unwrap(), None);
+            assert_eq!(fresh_cursor.current().unwrap(), None);
+        }
+
+        // A cursor with an unconsumed seek_value whose next seek_range misses all keys must clear the stale item.
+        {
+            let txn = database.read_transaction();
+            let mut reseek_cursor = LmdbReadCursor::<Vec<u8>, u64>::new(txn.cursor(db.clone()).unwrap(), txn.access());
+            assert!(reseek_cursor.seek_range(&[0x10u8]).unwrap());
+            assert!(!reseek_cursor.seek_range(&[0xffu8]).unwrap());
+            assert_eq!(reseek_cursor.next().unwrap(), None);
+            assert_eq!(reseek_cursor.next_key().unwrap(), None);
+            assert_eq!(reseek_cursor.current().unwrap(), None);
+        }
+
+        // KeyPrefixCursor whose initial seek misses (either mid-tree or past end) must stay fused at None.
+        {
+            let txn = database.read_transaction();
+            let mut prefix_past_end = lmdb_get_prefix_cursor::<u64>(&txn, db, &[0xffu8]).unwrap();
+            assert_eq!(prefix_past_end.next().unwrap(), None);
+            assert_eq!(prefix_past_end.next().unwrap(), None);
+        }
+        {
+            let txn = database.read_transaction();
+            let mut prefix_between = lmdb_get_prefix_cursor::<u64>(&txn, db, &[0x15u8]).unwrap();
+            assert_eq!(prefix_between.next().unwrap(), None);
+            assert_eq!(prefix_between.next().unwrap(), None);
         }
     }
 }

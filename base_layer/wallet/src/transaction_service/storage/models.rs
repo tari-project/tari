@@ -815,6 +815,10 @@ pub enum TxCancellationReason {
     /// An output of the transaction does not open to the value its encrypted data claims (its commitment does not
     /// verify against the stored value and mask); a fresh recovery would never create this transaction
     InvalidEncryptedValue, // 10
+    /// An output of the transaction is not one this wallet can spend on its own, so it is not counted as received
+    NotExclusivelySpendable, // 11
+    /// Replaced by a transaction spending the same inputs with a higher fee
+    Replaced, // 12
 }
 
 impl TryFrom<u32> for TxCancellationReason {
@@ -833,8 +837,18 @@ impl TryFrom<u32> for TxCancellationReason {
             8 => Ok(TxCancellationReason::FeeTooLow),
             9 => Ok(TxCancellationReason::AlreadyMined),
             10 => Ok(TxCancellationReason::InvalidEncryptedValue),
+            11 => Ok(TxCancellationReason::NotExclusivelySpendable),
+            12 => Ok(TxCancellationReason::Replaced),
             code => Err(TransactionConversionError { code: code as i32 }),
         }
+    }
+}
+
+impl TxCancellationReason {
+    /// A completed transaction cancelled for what one of its outputs is stays cancelled: no chain event can change
+    /// that, so reorg handling, revalidation and mined updates leave it untouched.
+    pub fn is_sticky(self) -> bool {
+        matches!(self, Self::InvalidEncryptedValue | Self::NotExclusivelySpendable)
     }
 }
 
@@ -854,6 +868,8 @@ impl Display for TxCancellationReason {
             FeeTooLow => "Fee Too Low",
             AlreadyMined => "Already Mined",
             InvalidEncryptedValue => "Invalid Encrypted Value",
+            NotExclusivelySpendable => "Not Exclusively Spendable",
+            Replaced => "Replaced",
         };
         fmt.write_str(response)
     }
@@ -898,6 +914,8 @@ mod test {
             TxCancellationReason::FeeTooLow,
             TxCancellationReason::AlreadyMined,
             TxCancellationReason::InvalidEncryptedValue,
+            TxCancellationReason::NotExclusivelySpendable,
+            TxCancellationReason::Replaced,
         ] {
             assert_eq!(TxCancellationReason::try_from(reason as u32).unwrap(), reason);
         }
@@ -906,7 +924,10 @@ mod test {
             TxCancellationReason::InvalidEncryptedValue.to_string(),
             "Invalid Encrypted Value"
         );
-        assert!(TxCancellationReason::try_from(11).is_err());
+        assert_eq!(TxCancellationReason::NotExclusivelySpendable as u32, 11);
+        assert_eq!(TxCancellationReason::Replaced as u32, 12);
+        assert_eq!(TxCancellationReason::Replaced.to_string(), "Replaced");
+        assert!(TxCancellationReason::try_from(13).is_err());
     }
 
     fn create_test_completed_transaction(num_outputs: usize) -> CompletedTransaction {

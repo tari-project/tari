@@ -504,7 +504,9 @@ service Wallet {
   //
   // The BroadcastSignedOneSidedTransaction RPC takes a fully signed one-sided transaction prepared offline
   // and broadcasts it to the network for inclusion in the blockchain.
-  // The transaction must be a valid JSON string representation of a SignedOneSidedTransactionResult.
+  // The transaction must be a valid JSON string representation of a signed result file as the offline signer wrote
+  // it: a SignedOneSidedTransactionResult (also the form of a signed multisig withdraw) or a
+  // SignedOneSidedDepositMultisigTransactionResult.
   //
   // ### Request Parameters:
   //
@@ -1840,7 +1842,8 @@ service Wallet {
   //
   // ### Input Validation:
   // - Each `tx_id` must correspond to a valid transaction whose outputs can be spent.
-  // - Each `fee` must be a non-negative uint64 specifying the fee to pay.
+  // - Each `fee` is the exact total fee of the new transaction, which has no change output: it must be at least
+  //   1 µT per gram of that transaction and leave a non-dust amount for the recipient.
   // - Each `destination` must be a valid Base58 Tari address.
   //
   // ### Response Fields:

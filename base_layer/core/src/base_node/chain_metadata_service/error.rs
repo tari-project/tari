@@ -20,7 +20,6 @@
 // WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 // USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use prost::DecodeError;
 use tari_comms::{connectivity::ConnectivityError, message::MessageError, peer_manager::NodeId};
 use tari_p2p::services::liveness::error::LivenessError;
 use thiserror::Error;
@@ -29,8 +28,6 @@ use crate::base_node::comms_interface::CommsInterfaceError;
 
 #[derive(Debug, Error)]
 pub enum ChainMetadataSyncError {
-    #[error("Failed to decode chain metadata")]
-    DecodeError(#[from] DecodeError),
     #[error("Peer did not send any chain metadata")]
     NoChainMetadata,
     #[error("Liveness error: {0}")]

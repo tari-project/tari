@@ -39,7 +39,7 @@ use thiserror::Error;
 use crate::{
     base_node_service::error::BaseNodeServiceError,
     connectivity_service::WalletConnectivityError,
-    output_manager_service::error::OutputManagerError,
+    output_manager_service::{error::OutputManagerError, exclusive_spend::NotExclusive},
     storage::database::DbKey,
     transaction_service::error::TransactionServiceError,
 };
@@ -100,6 +100,8 @@ pub enum WalletError {
     InvalidHttpNodeUrl(String),
     #[error("Tari address error: `{0}`")]
     AddressError(#[from] tari_common_types::tari_address::TariAddressError),
+    #[error("The output cannot be spent by this wallet alone: {0}")]
+    NotExclusivelySpendable(#[from] NotExclusive),
 }
 
 pub const LOG_TARGET: &str = "minotari::application";

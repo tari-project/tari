@@ -33,7 +33,7 @@ use tari_comms::{
     UnspawnedCommsNode,
     multiaddr::{Error as MultiaddrError, Multiaddr},
     peer_manager::{NodeId, Peer},
-    protocol::rpc::RpcServer,
+    protocol::rpc::{PeerDecodeTokenBucket, RpcServer},
     tor::TorIdentity,
 };
 use tari_comms_dht::Dht;
@@ -85,6 +85,11 @@ use crate::{
 const LOG_TARGET: &str = "c::bn::initialization";
 /// The minimum buffer size for the base node pubsub_connector channel
 const BASE_NODE_BUFFER_MIN_SIZE: usize = 30;
+/// Per-peer RPC decode budget: room for two of the largest requests back to back, then about one every four seconds.
+/// The largest is a body request at the 6 MiB `RPC_MAX_REQUEST_SIZE` cap (the 8 MiB frame size applies only to
+/// responses) carrying its 262,144-item budget, charged 6 MiB + 262,144 x 256 bytes, about 70 MiB.
+const RPC_PEER_DECODE_BURST_BYTES: u64 = 160 * 1024 * 1024;
+const RPC_PEER_DECODE_BYTES_PER_SEC: u64 = 16 * 1024 * 1024;
 
 pub struct BaseNodeBootstrapper<'a, B> {
     pub app_config: &'a ApplicationConfig,
@@ -178,6 +183,7 @@ where B: BlockchainBackend + 'static
                 LivenessConfig {
                     auto_ping_interval: Some(base_node_config.metadata_auto_ping_interval),
                     monitored_peers: total_monitored_ids,
+                    ban_duration: p2p_config.dht.ban_duration_short,
                     ..Default::default()
                 },
                 peer_message_subscriptions,
@@ -303,6 +309,10 @@ where B: BlockchainBackend + 'static
             .with_cull_oldest_peer_rpc_connection_on_full(p2p_config.cull_oldest_peer_rpc_connection_on_full)
             .with_idle_session_timeout(p2p_config.rpc_idle_session_timeout)
             .with_maximum_client_deadline(p2p_config.rpc_maximum_client_deadline)
+            .with_admission(Arc::new(PeerDecodeTokenBucket::new(
+                RPC_PEER_DECODE_BURST_BYTES,
+                RPC_PEER_DECODE_BYTES_PER_SEC,
+            )))
             .finish();
 
         // Add your RPC services here ‍🏴‍☠️️☮️🌊

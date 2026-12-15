@@ -30,9 +30,9 @@ PACKAGES=(
     "minotari_node_wallet_client"
     "minotari_wallet"
     "minotari_app_grpc"
-    "minotari_app_utilities"
-    "minotari_wallet_grpc_client"
     "minotari_node_grpc_client"
+    "minotari_wallet_grpc_client"
+    "minotari_app_utilities"
     "minotari_node"
     "minotari_console_wallet"
 )
@@ -91,6 +91,32 @@ publish() {
     rm -f "${logfile}"
     return "${exit_code}"
 }
+
+# Fail before uploading anything if PACKAGES lists a crate ahead of a workspace crate it depends
+# on: `cargo publish` resolves that dependency from crates.io, so the run would stop part-way.
+check_publish_order() {
+    local metadata failed=0 index dependency
+    local published=" "
+
+    metadata=$(cargo metadata --no-deps --format-version 1)
+    for index in "${!PACKAGES[@]}"; do
+        while read -r dependency; do
+            [ -n "${dependency}" ] || continue
+            if [[ "${published}" != *" ${dependency} "* ]]; then
+                echo "Error: ${PACKAGES[$index]} depends on workspace crate ${dependency}," \
+                    "which is not listed before it in PACKAGES." >&2
+                failed=1
+            fi
+        done < <(jq --raw-output --arg name "${PACKAGES[$index]}" \
+            '.packages[] | select(.name == $name) | .dependencies[]
+             | select(.path != null and .kind != "dev") | .name' <<<"${metadata}" | sort -u)
+        published+="${PACKAGES[$index]} "
+    done
+
+    return "${failed}"
+}
+
+check_publish_order
 
 for package in "${PACKAGES[@]}"; do
     version=$(package_version "${package}")

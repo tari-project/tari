@@ -52,6 +52,8 @@ pub struct LivenessConfig {
     /// Note that expiry is evaluated lazily - a stale in-flight ping is only reaped when the *next* ping is
     /// recorded - so the effective deadline is between this TTL and this TTL plus one `auto_ping_interval`.
     pub max_inflight_ttl: Duration,
+    /// How long to ban a peer that directly sends malformed or oversized liveness messages.
+    pub ban_duration: Duration,
 }
 
 impl Default for LivenessConfig {
@@ -62,6 +64,7 @@ impl Default for LivenessConfig {
             monitored_peers: Default::default(),
             max_allowed_ping_failures: 2,
             max_inflight_ttl: MAX_INFLIGHT_TTL,
+            ban_duration: Duration::from_secs(10 * 60),
         }
     }
 }

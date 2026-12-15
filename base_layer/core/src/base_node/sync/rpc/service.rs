@@ -280,15 +280,18 @@ impl<B: BlockchainBackend + 'static> BaseNodeSyncRpcService<B> {
     }
 }
 
-pub(super) const REORG_DETECTED: &str = "Reorg detected: the requested end block is no longer on the chain";
+pub(crate) const REORG_DETECTED: &str = "Reorg detected: the requested end block is no longer on the chain";
 pub(super) const HEADER_REORG_DETECTED: &str = "Reorg detected: header chain changed during header sync";
-pub(super) const END_BODY_NOT_STORED: &str = "The requested end block's body is not stored on this node";
+pub(crate) const END_BODY_NOT_STORED: &str = "The requested end block's body is not stored on this node";
+pub(crate) const OUTPUT_REBUILD_CONFLICT_MSG: &str =
+    "Committed output state is unavailable while horizon sync rebuilds outputs";
 
 /// The Conflict sent when a block's data is not served
-pub(super) fn not_served_status(reason: NotServed) -> RpcStatus {
+pub(crate) fn not_served_status(reason: NotServed) -> RpcStatus {
     match reason {
         NotServed::NotOnChain => RpcStatus::conflict(REORG_DETECTED),
         NotServed::BodyNotStored => RpcStatus::conflict(END_BODY_NOT_STORED),
+        NotServed::OutputRebuild => RpcStatus::conflict(OUTPUT_REBUILD_CONFLICT_MSG),
     }
 }
 
@@ -365,16 +368,16 @@ impl<B: BlockchainBackend + 'static> BaseNodeSyncService for BaseNodeSyncRpcServ
             .start_hash
             .try_into()
             .map_err(|_| RpcStatus::bad_request(&"Malformed starting hash received".to_string()))?;
-        if db.fetch_block_by_hash(hash, true).await.is_err() {
+        let (start_header, metadata) = db
+            .fetch_header_by_block_hash_with_metadata(hash)
+            .await
+            .rpc_status_internal_error(LOG_TARGET)?;
+        let start_header = start_header.ok_or_else(|| RpcStatus::not_found("Header not found with given hash"))?;
+        // Header sync stores headers before their block bodies, so compare the header height with the tip read in the
+        // same snapshot
+        if start_header.height > metadata.best_block_height() {
             return Err(RpcStatus::not_found("Requested start block sync hash was not found"));
         }
-        let start_header = db
-            .fetch_header_by_block_hash(hash)
-            .await
-            .rpc_status_internal_error(LOG_TARGET)?
-            .ok_or_else(|| RpcStatus::not_found("Header not found with given hash"))?;
-
-        let metadata = db.get_chain_metadata().await.rpc_status_internal_error(LOG_TARGET)?;
 
         let start_height = start_header.height.saturating_add(1);
         if start_height < metadata.pruned_height() {
@@ -390,15 +393,17 @@ impl<B: BlockchainBackend + 'static> BaseNodeSyncService for BaseNodeSyncRpcServ
             .try_into()
             .map_err(|_| RpcStatus::bad_request(&"Malformed end hash received".to_string()))?;
         let end_hash = hash;
-        if db.fetch_block_by_hash(hash, true).await.is_err() {
+
+        let (end_header, metadata) = db
+            .fetch_header_by_block_hash_with_metadata(hash)
+            .await
+            .rpc_status_internal_error(LOG_TARGET)?;
+        let end_header =
+            end_header.ok_or_else(|| RpcStatus::not_found("Requested end block sync hash was not found"))?;
+        // Same check as for the start header
+        if end_header.height > metadata.best_block_height() {
             return Err(RpcStatus::not_found("Requested end block sync hash was not found"));
         }
-
-        let end_header = db
-            .fetch_header_by_block_hash(hash)
-            .await
-            .rpc_status_internal_error(LOG_TARGET)?
-            .ok_or_else(|| RpcStatus::not_found("Requested end block sync hash was not found"))?;
 
         let end_height = end_header.height;
         if start_height > end_height {

@@ -84,6 +84,7 @@ use minotari_wallet::{
     output_manager_service::{
         UtxoSelectionCriteria,
         error::OutputManagerError,
+        invalid_mask_migration::is_reserved_client_key,
         storage::{
             OutputStatus,
             database::{OutputBackendQuery, OutputManagerDatabase, SortDirection},
@@ -2909,6 +2910,15 @@ pub unsafe extern "C" fn wallet_import_external_utxo_as_non_rewindable(
         }
     }
 }
+/// Coin control from an FFI commitment list: an empty list means none, as a null one does.
+fn coin_control(commitments: Vec<CompressedCommitment>) -> UtxoSelectionCriteria {
+    if commitments.is_empty() {
+        UtxoSelectionCriteria::default()
+    } else {
+        UtxoSelectionCriteria::specific(commitments)
+    }
+}
+
 /// -------------------------------------------------------------------------------------------- ///
 /// -------------------------------- Private Key ----------------------------------------------- ///
 /// Creates a TariPrivateKey from a ByteVector
@@ -4966,6 +4976,8 @@ pub unsafe extern "C" fn completed_transaction_is_outbound(
 /// |   8 | FeeTooLow           |
 /// |   9 | AlreadyMined        |
 /// |  10 | InvalidEncryptedValue (an output does not open to its encrypted value) |
+/// |  11 | NotExclusivelySpendable (an output cannot be spent by this wallet alone) |
+/// |  12 | Replaced (replaced by a transaction with a higher fee) |
 /// # Safety
 /// None
 #[unsafe(no_mangle)]
@@ -6135,6 +6147,8 @@ pub(crate) fn get_wallet_database_path(config: &TariWalletDbConfig) -> PathBuf {
 ///     FeeTooLow,              // 8
 ///     AlreadyMined,           // 9
 ///     InvalidEncryptedValue,  // 10
+///     NotExclusivelySpendable, // 11
+///     Replaced,                // 12
 /// }
 /// `callback_txo_validation_complete` - The callback function pointer matching the function signature. This is called
 /// when a TXO validation process is completed. The request_key is used to identify which request this
@@ -6677,7 +6691,7 @@ pub unsafe extern "C" fn wallet_get_utxos(
 
         let page = i64::from_usize(page).unwrap_or(i64::MAX);
         let page_size = i64::from_usize(page_size).unwrap_or(i64::MAX);
-        let dust_threshold = i64::from_u64(dust_threshold).unwrap_or(0);
+        let dust_threshold = i64::from_u64(dust_threshold).unwrap_or(i64::MAX);
 
         // NOTE: `states` is borrowed, never consumed - it stays owned by the caller, who is
         // responsible for destroying it with `destroy_tari_vector()`.
@@ -7590,7 +7604,7 @@ pub unsafe extern "C" fn wallet_send_transaction(
         let selection_criteria = match commitments.as_ref() {
             None => UtxoSelectionCriteria::default(),
             Some(cs) => match cs.to_commitment_vec() {
-                Ok(cs) => UtxoSelectionCriteria::specific(cs),
+                Ok(cs) => coin_control(cs),
                 Err(e) => {
                     error!(target: LOG_TARGET, "failed to convert from tari vector: {e:?}");
                     ptr::replace(error_out, LibWalletError::from(e).code as c_int);
@@ -7735,7 +7749,7 @@ pub unsafe extern "C" fn wallet_get_fee_estimate(
         let selection_criteria = match commitments.as_ref() {
             None => UtxoSelectionCriteria::default(),
             Some(cs) => match cs.to_commitment_vec() {
-                Ok(cs) => UtxoSelectionCriteria::specific(cs),
+                Ok(cs) => coin_control(cs),
                 Err(e) => {
                     error!(target: LOG_TARGET, "failed to convert from tari vector: {e:?}");
                     ptr::replace(error_out, LibWalletError::from(e).code as c_int);
@@ -8966,6 +8980,10 @@ pub unsafe extern "C" fn wallet_set_key_value(
             }
         }
 
+        if is_reserved_client_key(&key_string) {
+            *error_out = LibWalletError::from(InterfaceError::InvalidArgument("key is reserved".to_string())).code;
+            return false;
+        }
         match (*wallet).wallet.db.set_client_key_value(key_string, value_string) {
             Ok(_) => true,
             Err(e) => {
@@ -9090,6 +9108,10 @@ pub unsafe extern "C" fn wallet_clear_value(
             }
         }
 
+        if is_reserved_client_key(&key_string) {
+            *error_out = LibWalletError::from(InterfaceError::InvalidArgument("key is reserved".to_string())).code;
+            return false;
+        }
         match (*wallet).wallet.db.clear_client_value(key_string) {
             Ok(result) => result,
             Err(e) => {
@@ -9885,13 +9907,39 @@ mod test {
     use tari_transaction_components::{
         covenant,
         key_manager::{KeyManager, SecretTransactionKeyManagerInterface},
-        test_helpers::{TestParams, create_test_input, create_wallet_output_with_data},
-        transaction_components::Transaction,
+        test_helpers::{TestParams, UtxoTestParams, create_wallet_output_with_data},
+        transaction_components::{Transaction, WalletOutput},
     };
     use tari_utilities::encoding::MBase58;
     use tempfile::tempdir;
 
     use crate::*;
+
+    /// A spendable test input whose script is bound to its script key, as the wallet's own outputs are.
+    fn create_test_input(
+        amount: MicroMinotari,
+        maturity: u64,
+        key_manager: &KeyManager,
+        coinbase_extra: Vec<u8>,
+        payment_id: Option<MemoField>,
+    ) -> WalletOutput {
+        let params = TestParams::new(key_manager);
+        params.create_input(
+            UtxoTestParams {
+                value: amount,
+                script: tari_script::push_pubkey_script(&params.script_key_pk),
+                input_data: Some(tari_script::ExecutionStack::default()),
+                features: OutputFeatures {
+                    maturity,
+                    coinbase_extra: CoinBaseExtra::try_from(coinbase_extra).unwrap(),
+                    ..Default::default()
+                },
+                payment_id: payment_id.unwrap_or_default(),
+                ..Default::default()
+            },
+            key_manager,
+        )
+    }
 
     fn type_of<T>(_: T) -> String {
         std::any::type_name::<T>().to_string()
@@ -10180,6 +10228,18 @@ mod test {
         assert!(!header.contains("unblinded_outputs_get_at"));
         assert!(header.contains("wallet_import_external_utxo_as_non_rewindable"));
         assert!(header.contains("create_tari_unblinded_output"));
+    }
+
+    /// An empty commitment list selects coins the way no list does, not every unspent output.
+    #[test]
+    fn test_empty_coin_control_list_uses_default_selection() {
+        use minotari_wallet::output_manager_service::UtxoSelectionFilter;
+
+        let criteria = coin_control(vec![]);
+        assert!(matches!(criteria.filter, UtxoSelectionFilter::Standard));
+        assert!(criteria.excluding_multisig);
+        let criteria = coin_control(vec![CompressedCommitment::default()]);
+        assert!(matches!(criteria.filter, UtxoSelectionFilter::SpecificOutputs { .. }));
     }
 
     /// The cancellation reason reaches FFI clients as its discriminant; `InvalidEncryptedValue` is 10 and round-trips
@@ -10965,6 +11025,23 @@ mod test {
                 string_destroy(v_str as *mut c_char);
             }
 
+            // The migrations' state can only be written by the wallet itself
+            for key in [
+                minotari_wallet::output_manager_service::invalid_mask_migration::INVALID_MASK_MIGRATION_KEY,
+                minotari_wallet::output_manager_service::exclusive_spend_migration::EXCLUSIVE_SPEND_PENDING_TXS_KEY,
+            ] {
+                let k_str: *const c_char = CString::into_raw(CString::new(key).unwrap()) as *const c_char;
+                let v_str: *const c_char = CString::into_raw(CString::new("1").unwrap()) as *const c_char;
+                assert!(!wallet_set_key_value(alice_wallet, k_str, v_str, error_ptr));
+                assert_ne!(*error_ptr, 0);
+                *error_ptr = 0;
+                assert!(!wallet_clear_value(alice_wallet, k_str, error_ptr));
+                assert_ne!(*error_ptr, 0);
+                *error_ptr = 0;
+                string_destroy(k_str as *mut c_char);
+                string_destroy(v_str as *mut c_char);
+            }
+
             let passphrase =
                 "A pretty long passphrase that should test the hashing to a 32-bit key quite well".to_string();
             let passphrase_str = CString::new(passphrase).unwrap();
@@ -11427,6 +11504,94 @@ mod test {
             private_key_destroy(secret_key_alice);
             wallet_db_config_destroy(alice_config);
             wallet_destroy(alice_wallet);
+        }
+    }
+
+    #[test]
+    fn test_wallet_get_utxos_saturates_dust_threshold_above_i64_max() {
+        unsafe {
+            let mut error = 0;
+            let error_ptr = &mut error as *mut c_int;
+            let mut recovery_in_progress = true;
+            let recovery_in_progress_ptr = &mut recovery_in_progress as *mut bool;
+
+            let db_name = CString::new(random::string(8).as_str()).unwrap();
+            let temp_dir = tempdir().unwrap();
+            let db_path = CString::new(temp_dir.path().to_str().unwrap()).unwrap();
+            let network = CString::new(NETWORK_STRING).unwrap();
+            let passphrase = CString::new("Satoshi Nakamoto").unwrap();
+            let http_base_node_address = CString::new("http://127.0.0.1:2222").unwrap();
+
+            let config = wallet_db_config_create(db_name.as_ptr(), db_path.as_ptr(), error_ptr);
+            assert_eq!(error, 0);
+
+            let void_ptr: *mut c_void = &mut (5) as *mut _ as *mut c_void;
+            let wallet = wallet_create(
+                void_ptr,
+                config,
+                ptr::null(),
+                0,
+                0,
+                0,
+                passphrase.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                network.as_ptr(),
+                http_base_node_address.as_ptr(),
+                0,
+                received_tx_callback,
+                received_tx_reply_callback,
+                received_tx_finalized_callback,
+                broadcast_callback,
+                mined_callback,
+                mined_unconfirmed_callback,
+                scanned_callback,
+                scanned_unconfirmed_callback,
+                transaction_send_result_callback,
+                tx_cancellation_callback,
+                txo_validation_complete_callback,
+                balance_updated_callback,
+                transaction_validation_complete_callback,
+                connectivity_status_callback,
+                wallet_scanned_height_callback,
+                base_node_state_callback,
+                recovery_in_progress_ptr,
+                error_ptr,
+            );
+            assert_eq!(error, 0);
+
+            let runtime = &(*wallet).runtime;
+            let key_manager = &mut (*wallet).wallet.key_manager_service;
+            for i in 1..=3u8 {
+                let uout = create_test_input(
+                    (1000u64 * u64::from(i)).into(),
+                    0,
+                    key_manager.key_manager(),
+                    vec![i, i + 1],
+                    None,
+                );
+                runtime
+                    .block_on((*wallet).wallet.output_manager_service.add_output(uout, None))
+                    .unwrap();
+            }
+
+            for dust_threshold in [i64::MAX as u64 + 1, u64::MAX] {
+                let outputs = wallet_get_utxos(
+                    wallet,
+                    0,
+                    20,
+                    TariUtxoSort::ValueAsc,
+                    ptr::null_mut(),
+                    dust_threshold,
+                    error_ptr,
+                );
+                assert_eq!(error, 0);
+                assert_eq!((*outputs).len, 0);
+                destroy_tari_vector(outputs);
+            }
+
+            wallet_db_config_destroy(config);
+            wallet_destroy(wallet);
         }
     }
 
@@ -13254,6 +13419,65 @@ mod test {
 
             assert_eq!(error, 0);
             assert!(tx_id_2 > 0);
+
+            // An output with a covenant cannot be spent normally, so importing it is refused and nothing is stored
+            let utxo_3 = create_wallet_output_with_data(
+                script!(Nop).unwrap(),
+                OutputFeatures::default(),
+                &TestParams::new(key_manager),
+                MicroMinotari(54321u64),
+                key_manager,
+            )
+            .unwrap();
+            let spending_key_ptr_3 = Box::into_raw(Box::new(
+                key_manager.get_private_key(utxo_3.commitment_mask_key_id()).unwrap(),
+            ));
+            let script_private_key_ptr_3 =
+                Box::into_raw(Box::new(key_manager.get_private_key(utxo_3.script_key_id()).unwrap()));
+            let features_ptr_3 = Box::into_raw(Box::new(utxo_3.features().clone()));
+            let metadata_signature_ptr_3 = Box::into_raw(Box::new(utxo_3.metadata_signature().clone()));
+            let sender_offset_public_key_ptr_3 = Box::into_raw(Box::new(utxo_3.sender_offset_public_key().clone()));
+            let covenant_ptr_3 = Box::into_raw(Box::new(covenant!(identity()).unwrap()));
+            let encrypted_data_ptr_3 = Box::into_raw(Box::new(utxo_3.encrypted_data().clone()));
+            let input_data_ptr_3 =
+                CString::into_raw(CString::new(utxo_3.input_data().to_hex()).unwrap()) as *const c_char;
+            let proof_ptr_3 = range_proof_default();
+            let tari_utxo_ptr_3 = create_tari_unblinded_output(
+                utxo_3.value().as_u64(),
+                spending_key_ptr_3,
+                features_ptr_3,
+                script_ptr_2,
+                input_data_ptr_3,
+                metadata_signature_ptr_3,
+                sender_offset_public_key_ptr_3,
+                script_private_key_ptr_3,
+                covenant_ptr_3,
+                encrypted_data_ptr_3,
+                utxo_3.minimum_value_promise().as_u64(),
+                0,
+                proof_ptr_3,
+                error_ptr,
+            );
+            assert_eq!(error, 0);
+            let tx_id_3 = wallet_import_external_utxo_as_non_rewindable(
+                wallet_ptr,
+                tari_utxo_ptr_3,
+                source_address_ptr,
+                message_ptr,
+                error_ptr,
+            );
+            assert_ne!(error, 0);
+            assert_eq!(tx_id_3, 0);
+            string_destroy(input_data_ptr_3 as *mut c_char);
+            let _covenant = Box::from_raw(covenant_ptr_3);
+            let _script_private_key = Box::from_raw(script_private_key_ptr_3);
+            let _sender_offset_public_key = Box::from_raw(sender_offset_public_key_ptr_3);
+            let _metadata_signature = Box::from_raw(metadata_signature_ptr_3);
+            let _encrypted_data = Box::from_raw(encrypted_data_ptr_3);
+            let _features = Box::from_raw(features_ptr_3);
+            range_proof_destroy(proof_ptr_3);
+            let _spending_key = Box::from_raw(spending_key_ptr_3);
+            tari_unblinded_output_destroy(tari_utxo_ptr_3);
 
             let outputs_vec = wallet_get_all_utxos(wallet_ptr, error_ptr);
             let outputs = (*outputs_vec).as_utxo_slice().unwrap();

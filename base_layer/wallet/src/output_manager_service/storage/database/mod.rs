@@ -142,6 +142,33 @@ pub struct OutputMaskVerificationRow {
     pub spent_in_tx_id: Option<TxId>,
 }
 
+/// The columns of a stored output needed to decide whether the wallet can spend it alone. Values are raw column
+/// values; interpretation is left to the caller.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutputSpendCheckRow {
+    /// Primary key, used as the keyset pagination cursor
+    pub id: i32,
+    /// Compressed commitment bytes
+    pub commitment: Vec<u8>,
+    /// Raw `OutputStatus` value
+    pub status: i32,
+    /// The transaction the output was received in, if any
+    pub received_in_tx_id: Option<TxId>,
+    /// The transaction this wallet last recorded spending the output in, if any. It can be stale: a row put back to
+    /// unspent keeps it
+    pub spent_in_tx_id: Option<TxId>,
+    /// `TariScript` bytes
+    pub script: Vec<u8>,
+    /// Raw `OutputType` value
+    pub output_type: i32,
+    /// Borsh encoded covenant
+    pub covenant: Vec<u8>,
+    /// `EncryptedData` bytes
+    pub encrypted_data: Vec<u8>,
+    /// Raw `OutputSource` value
+    pub source: i32,
+}
+
 /// This structure holds an inner type that implements the `OutputManagerBackend` trait and contains the more complex
 /// data access logic required by the module built onto the functionality defined by the trait
 #[derive(Clone)]
@@ -249,7 +276,19 @@ where T: OutputManagerBackend + 'static
         outputs_to_receive: Vec<DbWalletOutput>,
     ) -> Result<(), OutputManagerStorageError> {
         self.db
-            .short_term_encumber_outputs(tx_id, &outputs_to_send, &outputs_to_receive)
+            .short_term_encumber_outputs(tx_id, None, &outputs_to_send, &outputs_to_receive)
+    }
+
+    /// As `encumber_outputs`, for a transaction that replaces `replacing`: its inputs stay locked to it until
+    /// `confirm_encumbered_outputs` moves them.
+    pub fn encumber_replacement_outputs(
+        &self,
+        tx_id: TxId,
+        replacing: TxId,
+        outputs_to_send: Vec<DbWalletOutput>,
+    ) -> Result<(), OutputManagerStorageError> {
+        self.db
+            .short_term_encumber_outputs(tx_id, Some(replacing), &outputs_to_send, &[])
     }
 
     /// This method is called when a transaction is finished being negotiated. This will fully encumber the outputs
@@ -258,9 +297,11 @@ where T: OutputManagerBackend + 'static
         &self,
         tx_id: TxId,
         tx_id_update: Option<TxId>,
+        replacing: Option<TxId>,
         change_outputs: Vec<DbWalletOutput>,
     ) -> Result<(), OutputManagerStorageError> {
-        self.db.confirm_encumbered_outputs(tx_id, tx_id_update, &change_outputs)
+        self.db
+            .confirm_encumbered_outputs(tx_id, tx_id_update, replacing, &change_outputs)
     }
 
     /// Clear all pending transaction encumberances marked as short term. These are the result of an unfinished
@@ -644,6 +685,23 @@ where T: OutputManagerBackend + 'static
         tx_id: TxId,
     ) -> Result<Vec<OutputMaskVerificationRow>, OutputManagerStorageError> {
         self.db.fetch_outputs_for_mask_verification_by_received_tx(tx_id)
+    }
+
+    /// See `OutputManagerBackend::fetch_outputs_for_spend_check`.
+    pub fn fetch_outputs_for_spend_check(
+        &self,
+        last_id: i32,
+        batch_size: i64,
+    ) -> Result<Vec<OutputSpendCheckRow>, OutputManagerStorageError> {
+        self.db.fetch_outputs_for_spend_check(last_id, batch_size)
+    }
+
+    /// See `OutputManagerBackend::fetch_outputs_for_spend_check_by_received_tx`.
+    pub fn fetch_outputs_for_spend_check_by_received_tx(
+        &self,
+        tx_id: TxId,
+    ) -> Result<Vec<OutputSpendCheckRow>, OutputManagerStorageError> {
+        self.db.fetch_outputs_for_spend_check_by_received_tx(tx_id)
     }
 
     /// See `OutputManagerBackend::mark_outputs_invalid`.

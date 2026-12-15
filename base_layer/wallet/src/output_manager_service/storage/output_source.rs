@@ -43,6 +43,8 @@ pub enum OutputSource {
     SidechainProof,
     ValidatorNodeExit,
     Multisig,
+    /// Supplied by the user together with its keys
+    Imported,
 }
 
 impl TryFrom<i32> for OutputSource {
@@ -64,9 +66,10 @@ impl TryFrom<i32> for OutputSource {
             11 => OutputSource::SidechainProof,
             12 => OutputSource::ValidatorNodeExit,
             13 => OutputSource::Multisig,
+            14 => OutputSource::Imported,
             _ => {
                 return Err(OutputManagerStorageError::ConversionError {
-                    reason: "Was expecting value between 0 and 13 for OutputSource".to_string(),
+                    reason: "Was expecting value between 0 and 14 for OutputSource".to_string(),
                 });
             },
         })
