@@ -396,8 +396,8 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
 
 ### A-TOR-01: The Tor control port the node is configured with is the operator's Tor
 
-- **Assumption:** The Tor control server at `tor.control_address` is the operator's own Tor, reached over loopback or
-  a unix socket. The node sends it `ADD_ONION` with the onion service private key in plaintext and, at startup, takes
+- **Assumption:** The Tor control server at `tor.control_address` is the operator's own Tor, reached over loopback
+  TCP. (`/unix` addresses pass the loopback check, but the control client cannot dial them yet.) The node sends it `ADD_ONION` with the onion service private key in plaintext and, at startup, takes
   the SOCKS address from it. With `tor.allow_non_loopback_control_address = true` the operator also vouches for the
   network path to a remote control port. The node only authenticates the server with SAFECOOKIE against a cookie the
   server cannot choose: `cookie=@<path>` or `cookie=<hex>`.
@@ -409,8 +409,8 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   because the pinned method is held in memory only. Even with the cookie path checks below, a process holding the
   port can name the legitimate cookie of another Tor instance that the node user can read and relay the SAFECOOKIE
   exchange to that Tor, since SAFECOOKIE has no channel binding. Operators who need the server authenticated should set
-  `cookie=@<path>` or use a unix-socket control port. Moving libtor to a unix socket with cookie authentication is a
-  known follow-up.
+  `cookie=@<path>`. Moving libtor to a unix-socket control port with cookie authentication is a known follow-up; it
+  also needs the control client to support unix sockets.
 - **Not covered:** Cookie bytes are never sent over the control connection: cookie authentication is SAFECOOKIE only,
   and a server whose `SERVERHASH` does not prove it knows the cookie is refused before `AUTHENTICATE`. `auto` does
   not fall back to plain `COOKIE` or `HASHEDPASSWORD`, and reads a server-named cookie file only if the path is

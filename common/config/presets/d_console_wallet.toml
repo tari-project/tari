@@ -378,7 +378,7 @@ event_channel_size = 3500
 #tor.proxy_bypass_for_outbound_tcp = true
 # If set, instructs tor to forward traffic the provided address. (e.g. "/ip4/127.0.0.1/tcp/0") (default = )
 #tor.forward_address =
-# Allow a tor.control_address that is not loopback (127.0.0.0/8, ::1) or a unix socket. Even with cookie
+# Allow a tor.control_address that is not loopback (127.0.0.0/8, ::1). Even with cookie
 # authentication the control protocol is plaintext and `ADD_ONION` carries the onion private key; only enable this over
 # a link you trust. (default = false)
 #tor.allow_non_loopback_control_address = false
