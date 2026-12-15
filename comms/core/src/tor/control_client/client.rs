@@ -54,7 +54,11 @@ use super::{
 };
 use crate::{
     multiaddr::Multiaddr,
-    tor::control_client::{commands::ProtocolInfoResponse, event::TorControlEvent, monitor::spawn_monitor},
+    tor::control_client::{
+        commands::ProtocolInfoResponse,
+        event::TorControlEvent,
+        monitor::{MAX_REPLY_BYTES, spawn_monitor},
+    },
     transports::{TcpTransport, Transport},
 };
 
@@ -257,8 +261,20 @@ impl TorControlPortClient {
 
     async fn recv_next_responses(&mut self) -> Result<Vec<ResponseLine>, TorClientError> {
         let mut msgs = Vec::new();
+        let mut total_len = 0usize;
         loop {
             let msg = self.receive_line().await?;
+            total_len = total_len
+                .saturating_add(msg.value.len())
+                .saturating_add(size_of::<ResponseLine>());
+            if total_len > MAX_REPLY_BYTES {
+                // The rest of this reply is unread, so the connection is out of step; closing the channel makes the
+                // monitor drop it.
+                self.output_stream.close();
+                return Err(TorClientError::ServerInvalidResponse(format!(
+                    "reply exceeded {MAX_REPLY_BYTES} bytes"
+                )));
+            }
             let has_more = msg.has_more();
             msgs.push(msg.into_owned());
             if !has_more {
@@ -624,6 +640,34 @@ mod test {
             .await
             .expect("an unterminated multiline reply must fail once it exceeds the cap");
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn blank_lines_count_toward_the_multiline_cap() {
+        let mut junk = b"250+onions/detached=\r\n".to_vec();
+        junk.extend_from_slice(&b"\r\n".repeat(50_000));
+        let mut tor = client_with_server_writing(junk).await;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), tor.get_info("onions/detached"))
+            .await
+            .expect("blank lines must count toward the multiline cap");
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn endless_mid_reply_lines_fail_the_request_and_drop_the_connection() {
+        let mut tor = client_with_server_writing(b"250-x\r\n".repeat(60_000)).await;
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), tor.protocol_info())
+            .await
+            .expect("an endless 250- reply must fail once it exceeds the cap")
+            .unwrap_err();
+        unpack_enum!(TorClientError::ServerInvalidResponse(_s) = err);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while tor.is_connected() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the desynced connection must be dropped");
     }
 
     #[test]

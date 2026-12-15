@@ -424,9 +424,10 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   `control.authcookie`, and is a regular file of exactly 32 bytes. On unix its directory must also not be writable by
   group or others and must be owned by root or by the cookie file's owner. After the first successful authentication
   the detected method is pinned; when it is SAFECOOKIE, a process that takes over the port after a Tor restart cannot
-  make the node re-detect, read a new path or send `ADD_ONION` to it. Control-port replies are bounded (64 KiB per
-  line, 1 MiB per multiline reply), so the server cannot exhaust memory before it is authenticated. Credentials and
-  onion keys are redacted from trace logs. A non-loopback `control_address` is refused unless explicitly allowed. A
+  make the node re-detect, read a new path or send `ADD_ONION` to it. Control-port replies are bounded: 64 KiB per
+  line and 1 MiB per reply, whether a `250+` body or a run of `250-` lines, with every line (empty ones included)
+  charged a fixed overhead. A reply over the limit drops the connection, so the server cannot exhaust memory before it
+  is authenticated. Credentials and onion keys are redacted from trace logs. A non-loopback `control_address` is refused unless explicitly allowed. A
   control password containing CR or LF is rejected, so it cannot inject control commands.
 - **Where:** `comms/core/src/tor`, `base_layer/p2p` (`tor_authentication.rs`, `transport.rs`, `initialization.rs`),
   `infrastructure/libtor`.

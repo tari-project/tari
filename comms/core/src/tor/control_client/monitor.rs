@@ -35,8 +35,9 @@ use super::{LOG_TARGET, event::TorControlEvent, parsers, response::ResponseLine}
 /// Longest control line accepted. Real replies (ADD_ONION keys, GETINFO values) are a few KiB at most; the server is
 /// not authenticated yet when it first replies, so lines are bounded.
 const MAX_LINE_LENGTH: usize = 64 * 1024;
-/// Most bytes accepted for the body of one multiline (`250+`) reply.
-const MAX_MULTILINE_BYTES: usize = 1024 * 1024;
+/// Most bytes one reply may take, whether a `250+` body or a run of `250-` lines. Every line is charged its length
+/// plus the size of the value holding it, so empty lines still count.
+pub(super) const MAX_REPLY_BYTES: usize = 1024 * 1024;
 
 pub fn spawn_monitor<TSocket>(
     mut cmd_rx: mpsc::Receiver<String>,
@@ -107,11 +108,16 @@ where
                                         log_server_response_error(err);
                                     },
                                 }
-                            } else if let Err(err) = responses_tx.send(line).await {
+                            } else if responses_tx.send(line).await.is_err() {
+                                // The client stopped reading (dropped, or gave up on an oversized reply), so the
+                                // connection can no longer be kept in step with it.
+                                cmd_rx.close();
                                 warn!(
                                     target: LOG_TARGET,
-                                    "Failed to send response on internal channel: {err:?}"
+                                    "Tor control client stopped reading responses. Monitor is exiting."
                                 );
+                                let _result = event_tx.send(TorControlEvent::TorControlDisconnected);
+                                break;
                             } else {
                                 // sent response
                             }
@@ -147,7 +153,7 @@ where
     responses_rx
 }
 
-/// Collects lines until `pat`. A stream error, end of stream or a body over [MAX_MULTILINE_BYTES] is an error, so a
+/// Collects lines until `pat`. A stream error, end of stream or a body over [MAX_REPLY_BYTES] is an error, so a
 /// server cannot hold the reply open and grow it without bound.
 async fn read_until<E: fmt::Debug, S: Stream<Item = Result<String, E>> + Unpin>(
     stream: &mut S,
@@ -161,9 +167,9 @@ async fn read_until<E: fmt::Debug, S: Stream<Item = Result<String, E>> + Unpin>(
                 if item.trim() == pat {
                     break Ok(items);
                 }
-                total_len = total_len.saturating_add(item.len());
-                if total_len > MAX_MULTILINE_BYTES {
-                    break Err(format!("reply exceeded {MAX_MULTILINE_BYTES} bytes"));
+                total_len = total_len.saturating_add(item.len()).saturating_add(size_of::<String>());
+                if total_len > MAX_REPLY_BYTES {
+                    break Err(format!("reply exceeded {MAX_REPLY_BYTES} bytes"));
                 }
                 items.push(item);
             },
