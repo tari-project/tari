@@ -38,6 +38,9 @@ const MAX_LINE_LENGTH: usize = 64 * 1024;
 /// Most bytes one reply may take, whether a `250+` body or a run of `250-` lines. Every line is charged its length
 /// plus the size of the value holding it, so empty lines still count.
 pub(super) const MAX_REPLY_BYTES: usize = 1024 * 1024;
+/// Replies queued for the client. Kept small because each can be up to [MAX_REPLY_BYTES]; when it is full the monitor
+/// stops reading the socket until the client catches up.
+const RESPONSE_CHANNEL_CAPACITY: usize = 4;
 
 pub fn spawn_monitor<TSocket>(
     mut cmd_rx: mpsc::Receiver<String>,
@@ -47,7 +50,7 @@ pub fn spawn_monitor<TSocket>(
 where
     TSocket: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (responses_tx, responses_rx) = mpsc::channel(100);
+    let (responses_tx, responses_rx) = mpsc::channel(RESPONSE_CHANNEL_CAPACITY);
 
     tokio::spawn(async move {
         let framed = Framed::new(socket, LinesCodec::new_with_max_length(MAX_LINE_LENGTH));

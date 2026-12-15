@@ -268,9 +268,10 @@ impl TorControlPortClient {
                 .saturating_add(msg.value.len())
                 .saturating_add(size_of::<ResponseLine>());
             if total_len > MAX_REPLY_BYTES {
-                // The rest of this reply is unread, so the connection is out of step; closing the channel makes the
-                // monitor drop it.
+                // The rest of this reply is unread, so the connection is out of step. Closing both channels makes the
+                // monitor drop it now, even if the server goes quiet.
                 self.output_stream.close();
+                self.cmd_tx = mpsc::channel(1).0;
                 return Err(TorClientError::ServerInvalidResponse(format!(
                     "reply exceeded {MAX_REPLY_BYTES} bytes"
                 )));
@@ -655,19 +656,34 @@ mod test {
 
     #[tokio::test]
     async fn endless_mid_reply_lines_fail_the_request_and_drop_the_connection() {
-        let mut tor = client_with_server_writing(b"250-x\r\n".repeat(60_000)).await;
+        // Just enough `250-x` lines to cross the reply budget; the server then goes quiet and waits for the close.
+        let lines = MAX_REPLY_BYTES / (1 + size_of::<ResponseLine>()) + 1;
+        let (client_io, mut server_io) = tokio::io::duplex(1024);
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let _ignored = tokio::io::AsyncReadExt::read(&mut server_io, &mut buf).await;
+            server_io.write_all(&b"250-x\r\n".repeat(lines)).await.unwrap();
+            while tokio::io::AsyncReadExt::read(&mut server_io, &mut buf)
+                .await
+                .unwrap_or(0) >
+                0
+            {}
+            let _ignored = closed_tx.send(());
+        });
+        let (event_tx, _) = broadcast::channel(1);
+        let mut tor = TorControlPortClient::new(client_io, event_tx);
+
         let err = tokio::time::timeout(std::time::Duration::from_secs(5), tor.protocol_info())
             .await
             .expect("an endless 250- reply must fail once it exceeds the cap")
             .unwrap_err();
         unpack_enum!(TorClientError::ServerInvalidResponse(_s) = err);
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while tor.is_connected() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the desynced connection must be dropped");
+        assert!(!tor.is_connected());
+        tokio::time::timeout(std::time::Duration::from_secs(5), closed_rx)
+            .await
+            .expect("the desynced connection must be closed")
+            .unwrap();
     }
 
     #[test]
