@@ -366,7 +366,8 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   warning asking the operator to verify the identity. A directory that is not tightened (owned by root, on a
   fixed-mode filesystem, or loaded by a process that does not write the identity) is accepted if it is owned by that
   user or root and not writable by group or other. One that stays writable, or is owned by another non-root user, is
-  refused. Every account that runs as that user, and every account that can rename or replace the directories
+  refused. Saving an identity on a fixed-mode filesystem, where the new file cannot be made owner-only, is refused.
+  Every account that runs as that user, and every account that can rename or replace the directories
   above the identity directory, is trusted. On Windows none of this is checked: the node logs a warning and relies on
   the operator's file ACLs.
 - **What that means:** Another process running as the same user, or one that can swap an ancestor directory, can read
@@ -378,8 +379,8 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   file is refused and such a directory is tightened. When a root-owned or fixed-mode directory is accepted, other
   users can still list it and, on platforms without hard-link protection (macOS, BSD), hard-link the file, which
   makes startup refuse it (`HardLinked`). Changes other users made to a previously writable directory before the
-  first start that tightened it are not detected; the warning asks the operator to check the logged public key and
-  node id.
+  first start that tightened it are not detected; the warning asks the operator to verify the identity files in it
+  (the node id and onion service id are logged on load).
 - **Not covered:** On Unix, another user must not be able to make the node load an identity they chose, or make it
   write through a symlink or hard link to truncate or replace some other file, by writing to the identity file or its
   directory.

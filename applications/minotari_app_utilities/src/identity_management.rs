@@ -459,14 +459,19 @@ pub fn load_from_json<P: AsRef<Path>, T: DeserializeOwned>(path: P, persist: boo
 pub fn load_tor_identity<P: AsRef<Path>>(path: P, persist: bool) -> Result<Option<TorIdentity>, ExitError> {
     // Without a saved identity Tor creates a new onion service; if its directory would refuse the save, the onion
     // address would silently change on every start.
-    let identity = load_from_json(&path, persist).and_then(|identity| {
+    let identity = load_from_json::<_, TorIdentity>(&path, persist).and_then(|identity| {
         if identity.is_none() && identity_dir(path.as_ref()).exists() {
             check_identity_dir(path.as_ref(), persist)?;
         }
         Ok(identity)
     });
     match identity {
-        Ok(identity) => Ok(identity),
+        Ok(identity) => {
+            if let Some(id) = &identity {
+                info!(target: LOG_TARGET, "Tor identity loaded with onion service id {}", id.service_id);
+            }
+            Ok(identity)
+        },
         Err(IdentityError::InvalidPermissions) => Err(invalid_permissions_error(path.as_ref())),
         Err(e) => Err(ExitError::new(
             ExitCode::ConfigError,
@@ -628,7 +633,7 @@ fn write_identity_file(path: &Path, header: &[u8], contents: &[u8]) -> io::Resul
 fn write_identity_temp_file(path: &Path, header: &[u8], contents: &[u8]) -> io::Result<PathBuf> {
     use std::{
         io::Write,
-        os::unix::fs::{OpenOptionsExt, PermissionsExt},
+        os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     };
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
@@ -647,6 +652,16 @@ fn write_identity_temp_file(path: &Path, header: &[u8], contents: &[u8]) -> io::
     let result = (|| {
         // `mode()` is reduced by the umask, so set the exact permissions while the file is still empty.
         file.set_permissions(fs::Permissions::from_mode(IDENTITY_FILE_MODE))?;
+        // A fixed-mode filesystem (e.g. CIFS without Unix extensions) accepts the chmod without applying it.
+        if file.metadata()?.mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "the filesystem holding '{}' did not apply owner-only permissions",
+                    tmp.display()
+                ),
+            ));
+        }
         file.write_all(header)?;
         file.write_all(contents)?;
         file.sync_all()
@@ -782,7 +797,7 @@ fn check_identity_dir(path: &Path, tighten: bool) -> Result<(), IdentityError> {
                         target: LOG_TARGET,
                         "Identity directory '{}' was writable by group or others (mode {original_mode:04o}) and has \
                          been tightened to 0700; its contents may have been changed by another user - verify that the \
-                         node identity (see public key / node id logged below) is the one you expect.",
+                         identity files in it are the ones you expect.",
                         dir.display()
                     );
                 }
@@ -801,12 +816,21 @@ fn check_identity_dir(path: &Path, tighten: bool) -> Result<(), IdentityError> {
             euid,
         });
     }
+    // Logged once per directory: a root-owned directory is checked on every load and save.
+    static WARNED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
     if mode & 0o077 != 0 {
-        warn!(
-            target: LOG_TARGET,
-            "Identity directory '{}' (mode {mode:04o}) can be listed by group or others and was left unchanged",
-            dir.display()
-        );
+        let mut warned = WARNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !warned.iter().any(|d| d == dir) {
+            warned.push(dir.to_path_buf());
+            warn!(
+                target: LOG_TARGET,
+                "Identity directory '{}' (mode {mode:04o}) can be listed by group or others and was left unchanged; \
+                 run `chown {euid} {} && chmod 700 {}` as root to silence this",
+                dir.display(),
+                dir.display(),
+                dir.display()
+            );
+        }
     }
     Ok(())
 }
@@ -844,7 +868,7 @@ pub enum IdentityError {
     WrongOwner { owner: u32, euid: u32 },
     #[error(
         "Identity directory '{}' (owner uid {owner}, mode {mode:04o}) must be owned by the current user (uid {euid}) \
-         and not writable by group or others; run `chown {euid} {} && chmod 700 {}` as its owner or root",
+         and not writable by group or others; run `chown {euid} {} && chmod 700 {}` as root",
         dir.display(), dir.display(), dir.display()
     )]
     InsecureDirectory {
@@ -1923,6 +1947,24 @@ mod test {
     }
 
     #[test]
+    fn listable_directory_warning_is_logged_once() {
+        let (dir, path, _id) = fresh_identity_file(true);
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ((), logs) = with_captured_logs(|| {
+            load_node_identity(&path, TransportType::Tcp, false).unwrap();
+            load_node_identity(&path, TransportType::Tcp, false).unwrap();
+        });
+
+        let warnings = logs
+            .iter()
+            .filter(|(level, _, msg)| *level == Level::Warn && msg.contains("can be listed by group or others"))
+            .count();
+        assert_eq!(warnings, 1, "{logs:?}");
+        assert!(logs.iter().any(|(_, _, msg)| msg.contains("as root to silence this")));
+    }
+
+    #[test]
     fn identity_directory_acceptance() {
         let euid = 1000;
         for (owner, mode, acceptable) in [
@@ -1952,8 +1994,7 @@ mod test {
         assert_eq!(
             err.to_string(),
             "Identity directory '/data/config' (owner uid 0, mode 0777) must be owned by the current user (uid 1000) \
-             and not writable by group or others; run `chown 1000 /data/config && chmod 700 /data/config` as its \
-             owner or root"
+             and not writable by group or others; run `chown 1000 /data/config && chmod 700 /data/config` as root"
         );
     }
 
