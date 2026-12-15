@@ -590,6 +590,42 @@ mod test {
         }
     }
 
+    /// A client whose control server writes `junk` after receiving the first command, then keeps the socket open.
+    async fn client_with_server_writing(junk: Vec<u8>) -> TorControlPortClient {
+        let (client_io, mut server_io) = tokio::io::duplex(1024);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let _ignored = tokio::io::AsyncReadExt::read(&mut server_io, &mut buf).await;
+            let _ignored = server_io.write_all(&junk).await;
+            futures::future::pending::<()>().await;
+        });
+        let (event_tx, _) = broadcast::channel(1);
+        TorControlPortClient::new(client_io, event_tx)
+    }
+
+    #[tokio::test]
+    async fn overlong_line_fails_the_request() {
+        let mut tor = client_with_server_writing(vec![b'a'; 70 * 1024]).await;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), tor.get_info("version"))
+            .await
+            .expect("an overlong line must fail the request rather than wait for more");
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn unterminated_multiline_reply_is_capped() {
+        let mut junk = b"250+onions/detached=\r\n".to_vec();
+        let line = [vec![b'x'; 1000], b"\r\n".to_vec()].concat();
+        for _ in 0..1100 {
+            junk.extend_from_slice(&line);
+        }
+        let mut tor = client_with_server_writing(junk).await;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), tor.get_info("onions/detached"))
+            .await
+            .expect("an unterminated multiline reply must fail once it exceeds the cap");
+        assert!(result.is_err());
+    }
+
     #[test]
     fn authentication_debug_and_display_redact_secrets() {
         let passwd = Authentication::HashedPassword("super-secret-password".to_string());

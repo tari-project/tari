@@ -590,10 +590,10 @@ impl HiddenServiceController {
     }
 }
 
-/// Checks a cookie path named by the control server. Whoever answers PROTOCOLINFO chooses it, so only a file that
-/// Tor itself would plausibly have written is accepted: an absolute local path, not a symlink, in a directory that
-/// group and others cannot write and that root or the cookie's owner owns. The regular-file and length checks of
-/// `read_cookie_file` still apply.
+/// Checks a cookie path named by the control server. Whoever answers PROTOCOLINFO chooses it, so this limits which
+/// files the node will read and use as HMAC key material: an absolute local path, not a symlink, in a directory that
+/// group and others cannot write and that root or the cookie's owner owns. It does not prove the file belongs to the
+/// real Tor. The regular-file and length checks of `read_cookie_file` still apply.
 fn check_server_named_cookie_path(path: &Path) -> Result<(), HiddenServiceControllerError> {
     let untrusted = || HiddenServiceControllerError::UntrustedCookieFile(path.to_path_buf());
     if !path.is_absolute() || is_remote_or_device_path(path) {
@@ -618,6 +618,8 @@ fn check_server_named_cookie_path(path: &Path) -> Result<(), HiddenServiceContro
 }
 
 /// True for Windows UNC, verbatim UNC and device paths, which can reach other hosts or devices.
+/// shortcut: only the path as given is checked, so an intermediate directory symlink to a share is still followed;
+/// canonicalising would itself touch the share. Windows operators who need this set `cookie=@<path>`.
 fn is_remote_or_device_path(path: &Path) -> bool {
     matches!(
         path.components().next(),

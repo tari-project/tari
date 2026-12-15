@@ -20,7 +20,7 @@
 // WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 // USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use std::fmt;
+use std::{borrow::Cow, fmt};
 
 use futures::{SinkExt, Stream, StreamExt, future::Either};
 use log::*;
@@ -31,6 +31,12 @@ use tokio::{
 use tokio_util::codec::{Framed, LinesCodec};
 
 use super::{LOG_TARGET, event::TorControlEvent, parsers, response::ResponseLine};
+
+/// Longest control line accepted. Real replies (ADD_ONION keys, GETINFO values) are a few KiB at most; the server is
+/// not authenticated yet when it first replies, so lines are bounded.
+const MAX_LINE_LENGTH: usize = 64 * 1024;
+/// Most bytes accepted for the body of one multiline (`250+`) reply.
+const MAX_MULTILINE_BYTES: usize = 1024 * 1024;
 
 pub fn spawn_monitor<TSocket>(
     mut cmd_rx: mpsc::Receiver<String>,
@@ -43,7 +49,7 @@ where
     let (responses_tx, responses_rx) = mpsc::channel(100);
 
     tokio::spawn(async move {
-        let framed = Framed::new(socket, LinesCodec::new());
+        let framed = Framed::new(socket, LinesCodec::new_with_max_length(MAX_LINE_LENGTH));
         let (mut sink, mut stream) = framed.split();
         loop {
             let either = tokio::select! {
@@ -53,7 +59,7 @@ where
             match either {
                 // Received a command to send to the control server
                 Either::Left(Some(line)) => {
-                    trace!(target: LOG_TARGET, "Tor send: {line}");
+                    trace!(target: LOG_TARGET, "Tor send: {}", redact(&line));
                     if let Err(err) = sink.send(line).await {
                         error!(
                             target: LOG_TARGET,
@@ -73,12 +79,23 @@ where
 
                 // Received a line from the control server
                 Either::Right(Some(Ok(line))) => {
-                    trace!(target: LOG_TARGET, "Tor recv: {line}");
+                    trace!(target: LOG_TARGET, "Tor recv: {}", redact(&line));
                     match parsers::response_line(&line) {
                         Ok(mut line) => {
                             if line.is_multiline {
-                                let lines = read_until(&mut stream, ".").await;
-                                line.value = format!("{}\n{}", line.value, lines.join("\n"));
+                                match read_until(&mut stream, ".").await {
+                                    Ok(lines) => line.value = format!("{}\n{}", line.value, lines.join("\n")),
+                                    Err(err) => {
+                                        cmd_rx.close();
+                                        error!(
+                                            target: LOG_TARGET,
+                                            "Failed to read multiline reply from tor control server: {err}. Monitor \
+                                             is exiting."
+                                        );
+                                        let _result = event_tx.send(TorControlEvent::TorControlDisconnected);
+                                        break;
+                                    },
+                                }
                             }
 
                             if line.is_event() {
@@ -130,26 +147,41 @@ where
     responses_rx
 }
 
+/// Collects lines until `pat`. A stream error, end of stream or a body over [MAX_MULTILINE_BYTES] is an error, so a
+/// server cannot hold the reply open and grow it without bound.
 async fn read_until<E: fmt::Debug, S: Stream<Item = Result<String, E>> + Unpin>(
     stream: &mut S,
     pat: &str,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let mut items = Vec::new();
+    let mut total_len = 0usize;
     loop {
         match stream.next().await {
             Some(Ok(item)) => {
                 if item.trim() == pat {
-                    break items;
+                    break Ok(items);
+                }
+                total_len = total_len.saturating_add(item.len());
+                if total_len > MAX_MULTILINE_BYTES {
+                    break Err(format!("reply exceeded {MAX_MULTILINE_BYTES} bytes"));
                 }
                 items.push(item);
             },
-            Some(Err(err)) => {
-                error!(target: LOG_TARGET, "read_until: {err:?}");
-            },
-            None => {
-                break items;
-            },
+            Some(Err(err)) => break Err(format!("{err:?}")),
+            None => break Err("connection closed before the end of the reply".to_string()),
         }
+    }
+}
+
+/// Hides credentials and onion keys: the arguments of AUTHENTICATE and ADD_ONION, and `PrivateKey=` values.
+fn redact(line: &str) -> Cow<'_, str> {
+    if line.starts_with("AUTHENTICATE") || line.starts_with("ADD_ONION") {
+        let verb = line.split(' ').next().unwrap_or_default();
+        return Cow::Owned(format!("{verb} [redacted]"));
+    }
+    match line.find("PrivateKey=") {
+        Some(pos) => Cow::Owned(format!("{}PrivateKey=[redacted]", &line[..pos])),
+        None => Cow::Borrowed(line),
     }
 }
 
@@ -158,4 +190,25 @@ fn log_server_response_error<E: fmt::Debug>(err: E) {
         target: LOG_TARGET,
         "Error processing response from tor control server: '{err:?}'"
     );
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn redact_hides_credentials_and_keys() {
+        assert_eq!(redact("AUTHENTICATE \"hunter2\""), "AUTHENTICATE [redacted]");
+        assert_eq!(redact("AUTHENTICATE"), "AUTHENTICATE [redacted]");
+        assert_eq!(
+            redact("ADD_ONION ED25519-V3:secretkey Port=18141,127.0.0.1:18142"),
+            "ADD_ONION [redacted]"
+        );
+        assert_eq!(
+            redact("250-PrivateKey=ED25519-V3:secretkey"),
+            "250-PrivateKey=[redacted]"
+        );
+        assert_eq!(redact("250-ServiceID=abc"), "250-ServiceID=abc");
+        assert_eq!(redact("GETINFO net/listeners/socks"), "GETINFO net/listeners/socks");
+    }
 }
