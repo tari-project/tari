@@ -32,7 +32,7 @@ use log::*;
 use serde::{Serialize, de::DeserializeOwned};
 use tari_common::{
     configuration::bootstrap::{prompt, prompt_default_yes_on_eof},
-    dir_utils::create_private_dir_all,
+    dir_utils::{absolute_path, create_private_dir_all},
     exit_codes::{ExitCode, ExitError},
 };
 use tari_comms::{
@@ -605,9 +605,9 @@ fn identity_dir(path: &Path) -> &Path {
 }
 
 /// Writes the identity file by writing and syncing `<name>.tmp` and renaming it over `path`, so a crash at any point
-/// leaves either the old or the new file, never a partial one. The rename replaces a symlink at `path` rather than
-/// following it. Only mode 0600 carries over to the new inode: SELinux/AppArmor labels, POSIX ACLs and other xattrs on
-/// the old file are lost, and an immutable (`chattr +i`) file makes the rename fail.
+/// leaves either the old or the new file, never a partial one. A symlink at `path` has already been refused by
+/// `save_as_json`. Only mode 0600 carries over to the new inode: SELinux/AppArmor labels, POSIX ACLs and other xattrs
+/// on the old file are lost, and an immutable (`chattr +i`) file makes the rename fail.
 #[cfg(target_family = "unix")]
 fn write_identity_file(path: &Path, header: &[u8], contents: &[u8]) -> io::Result<()> {
     // Writers in this process (e.g. the node's Tor callback and bootstrap) share the fixed temp name, so take turns.
@@ -788,7 +788,9 @@ fn check_identity_dir(path: &Path, tighten: bool) -> Result<(), IdentityError> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     let euid = unsafe { libc::geteuid() };
     if tighten && metadata.uid() == euid && original_mode & 0o077 != 0 {
-        match fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).and_then(|()| fs::metadata(dir)) {
+        // Keep setgid and sticky bits; only the group and other permissions are removed.
+        let tightened = original_mode & !0o077 | 0o700;
+        match fs::set_permissions(dir, fs::Permissions::from_mode(tightened)).and_then(|()| fs::metadata(dir)) {
             Ok(m) if m.mode() & 0o077 == 0 => {
                 if original_mode & 0o022 == 0 {
                     warn!(target: LOG_TARGET, "Tightened permissions of identity directory '{}' to 0700", dir.display());
@@ -837,9 +839,10 @@ fn check_identity_dir(path: &Path, tighten: bool) -> Result<(), IdentityError> {
 /// How to make an identity directory private without handing a shared directory (e.g. `/opt`) to the node user.
 fn dir_fix_hint(dir: &Path, euid: u32) -> String {
     format!(
-        "move the identity files into a directory only this user owns (`mkdir -m 700 <new dir>`), or if '{dir}' is \
-         dedicated to this node, run `chown {euid} '{dir}' && chmod 700 '{dir}'` as root",
-        dir = dir.display()
+        "as the node user, `mkdir -m 700 <new dir>`, move the identity files there and point `identity_file` / \
+         `tor_identity_file` at it, or if '{dir}' is dedicated to this node, run `chown {euid} '{dir}' && chmod 700 \
+         '{dir}'` as root",
+        dir = absolute_path(dir).display()
     )
 }
 
@@ -876,7 +879,8 @@ pub enum IdentityError {
     WrongOwner { owner: u32, euid: u32 },
     #[error(
         "Identity directory '{}' (owner uid {owner}, mode {mode:04o}) must be owned by the current user (uid {euid}) \
-         and not writable by group or others; {}",
+         and not writable by group or others. Another user could have planted the identity files in it: check \
+         that they are yours (or delete them so new ones are created), then {}",
         dir.display(), dir_fix_hint(dir, *euid)
     )]
     InsecureDirectory {
@@ -1955,6 +1959,16 @@ mod test {
     }
 
     #[test]
+    fn tightening_keeps_special_bits() {
+        let (dir, path, _id) = fresh_identity_file(true);
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o1755)).unwrap();
+
+        load_node_identity(&path, TransportType::Tcp, true).unwrap();
+
+        assert_eq!(mode(dir.path()), 0o1700);
+    }
+
+    #[test]
     fn listable_directory_warning_is_logged_once() {
         let (dir, path, _id) = fresh_identity_file(true);
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
@@ -1971,7 +1985,7 @@ mod test {
         assert_eq!(warnings, 1, "{logs:?}");
         assert!(
             logs.iter()
-                .any(|(_, _, msg)| msg.contains("to silence this, move the identity files"))
+                .any(|(_, _, msg)| msg.contains("to silence this, as the node user"))
         );
     }
 
@@ -2005,10 +2019,17 @@ mod test {
         assert_eq!(
             err.to_string(),
             "Identity directory '/data/config' (owner uid 0, mode 0777) must be owned by the current user (uid 1000) \
-             and not writable by group or others; move the identity files into a directory only this user owns \
-             (`mkdir -m 700 <new dir>`), or if '/data/config' is dedicated to this node, run `chown 1000 \
-             '/data/config' && chmod 700 '/data/config'` as root"
+             and not writable by group or others. Another user could have planted the identity files in it: check \
+             that they are yours (or delete them so new ones are created), then as the node user, `mkdir -m 700 <new \
+             dir>`, move the identity files there and point `identity_file` / `tor_identity_file` at it, or if \
+             '/data/config' is dedicated to this node, run `chown 1000 '/data/config' && chmod 700 '/data/config'` as \
+             root"
         );
+        assert!(!dir_fix_hint(Path::new("/data/config"), euid).contains("planted"));
+        assert!(dir_fix_hint(Path::new("config"), euid).contains(&format!(
+            "'{}'",
+            std::env::current_dir().unwrap().join("config").display()
+        )));
     }
 
     #[test]

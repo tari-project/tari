@@ -139,7 +139,10 @@ impl CommsInitializationError {
                 ExitError::new(ExitCode::TorAuthUnreadableCookie, self)
             },
             CommsInitializationError::InvalidListenerConfig(_) |
-            CommsInitializationError::InvalidPerIpExemptCidrs(_) => ExitError::new(ExitCode::ConfigError, self),
+            CommsInitializationError::InvalidPerIpExemptCidrs(_) |
+            CommsInitializationError::HiddenServiceControllerError(ServiceIdMismatch { .. }) => {
+                ExitError::new(ExitCode::ConfigError, self)
+            },
 
             _ => ExitError::new(ExitCode::NetworkError, self),
         }

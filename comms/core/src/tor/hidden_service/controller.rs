@@ -76,7 +76,10 @@ pub enum HiddenServiceControllerError {
     UnrecognizedAuthenticationMethod(String),
     #[error("Failed to load tor cookie file: {0}")]
     FailedToLoadCookieFile(io::Error),
-    #[error("The Tor identity's service id {expected:?} does not match its private key (Tor reports {actual:?})")]
+    #[error(
+        "The Tor identity's service id {expected:?} does not match its private key (Tor reports {actual:?}); deleting \
+         the Tor identity file creates a new onion address"
+    )]
     ServiceIdMismatch { expected: String, actual: String },
 }
 

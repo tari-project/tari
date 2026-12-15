@@ -378,9 +378,9 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   under a directory with inheritable ACLs. Linux POSIX ACLs show up in the group bits through the mask, so such a
   file is refused and such a directory is tightened. When a root-owned or fixed-mode directory is accepted, other
   users can still list it and, on platforms without hard-link protection (macOS, BSD), hard-link the file, which
-  makes startup refuse it (`HardLinked`). On network or fixed-mode filesystems (CIFS, sshfs and other FUSE mounts,
-  9p/virtiofs) the owner and mode the node checks come from mount options, not the server, so anyone with
-  server-side access to the share is trusted too. Changes other users made to a previously writable directory before the
+  makes startup refuse it (`HardLinked`). On network or fixed-mode filesystems (NFS with AUTH_SYS, CIFS, sshfs and other
+  FUSE mounts, 9p/virtiofs) the owner and mode the node checks come from the server or mount options, not from a
+  check the node can trust, so anyone with server-side access to the share is trusted too. Changes other users made to a previously writable directory before the
   first start that tightened it are not detected; the warning asks the operator to verify the identity files in it
   (the node id and onion service id are logged on load).
 - **Not covered:** On Unix, another user must not be able to make the node load an identity they chose, or make it
