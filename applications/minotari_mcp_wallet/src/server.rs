@@ -576,7 +576,7 @@ impl WalletMcpServer {
         }
 
         // The launched wallet always gets a per-run credential, via environment variables to avoid leaking it in
-        // argv / ps. Configured credentials may already have gone to whatever held the configured port while probing.
+        // argv / ps. Configured ones may be known to other clients or sent to an unverified listener in an earlier run.
         let random_user = "mcp_wallet";
         let random_password = Uuid::new_v4().to_string();
         env_vars.insert(
@@ -630,6 +630,13 @@ mod tests {
         let cli = Cli::try_parse_from([&["minotari_mcp_wallet"], args].concat()).unwrap();
         let config = WalletMcpConfig::load_with_env(&cli, |_| None).unwrap();
         (cli, config)
+    }
+
+    /// Writes a fresh CA PEM that `read_ca` accepts whatever the umask
+    fn write_ca(path: &Path) {
+        std::fs::write(path, generate_self_signed_certs().unwrap().0).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
     }
 
     #[cfg(unix)]
@@ -726,7 +733,7 @@ mod tests {
         let dir = temp_dir();
         std::fs::create_dir_all(&dir).unwrap();
         let ca_path = dir.join("wallet_ca.pem");
-        std::fs::write(&ca_path, generate_self_signed_certs().unwrap().0).unwrap();
+        write_ca(&ca_path);
 
         std::fs::set_permissions(&ca_path, std::fs::Permissions::from_mode(0o664)).unwrap();
         let group_writable = read_ca(&ca_path).err().map(|e| e.to_string());
@@ -842,7 +849,7 @@ mod tests {
         let dir = temp_dir();
         std::fs::create_dir_all(&dir).unwrap();
         let ca_path = dir.join("wallet_ca.pem");
-        std::fs::write(&ca_path, generate_self_signed_certs().unwrap().0).unwrap();
+        write_ca(&ca_path);
         let (_cli, config) = config_for(&[
             "--wallet-grpc-address",
             "localhost:18143",
@@ -931,7 +938,7 @@ mod tests {
         let base = temp_dir();
         std::fs::create_dir_all(&base).unwrap();
         let ca_path = base.join("operator_ca.pem");
-        std::fs::write(&ca_path, generate_self_signed_certs().unwrap().0).unwrap();
+        write_ca(&ca_path);
         let (cli, config) = config_for(&[
             "--base-path",
             base.to_str().unwrap(),
@@ -1036,7 +1043,7 @@ mod tests {
         let dir = temp_dir();
         std::fs::create_dir_all(&dir).unwrap();
         let ca_path = dir.join("wallet_ca.pem");
-        std::fs::write(&ca_path, generate_self_signed_certs().unwrap().0).unwrap();
+        write_ca(&ca_path);
         let (_cli, config) = config_for(&[
             "--wallet-grpc-address",
             &addr.to_string(),
