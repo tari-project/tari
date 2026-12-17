@@ -71,8 +71,7 @@ use crate::{
 enum IdentifyProbeError {
     Unauthenticated,
     Timeout,
-    /// A gRPC status other than Unauthenticated; a connect failure is reported as Unavailable
-    Failed(tonic::Code, String),
+    Failed(String),
 }
 
 /// How to reach and verify the wallet the server talks to
@@ -329,7 +328,7 @@ impl WalletMcpServer {
         match tokio::time::timeout(timeout_duration, probe).await {
             Ok(Ok(_)) => Ok(()),
             Ok(Err((tonic::Code::Unauthenticated, _))) => Err(IdentifyProbeError::Unauthenticated),
-            Ok(Err((code, err_str))) => Err(IdentifyProbeError::Failed(code, err_str)),
+            Ok(Err((_, err_str))) => Err(IdentifyProbeError::Failed(err_str)),
             Err(_) => Err(IdentifyProbeError::Timeout),
         }
     }
@@ -361,7 +360,7 @@ impl WalletMcpServer {
                  auto-launch a second wallet.",
                 timeout_duration.as_secs()
             ))),
-            Err(IdentifyProbeError::Failed(_, err_str)) => Err(McpError::service_unavailable(format!(
+            Err(IdentifyProbeError::Failed(err_str)) => Err(McpError::service_unavailable(format!(
                 "A service is listening on port {port} but failed the authenticated wallet identify check: {err_str}"
             ))),
         }
@@ -456,24 +455,21 @@ impl WalletMcpServer {
     async fn check_launched_wallet(endpoint: &WalletEndpoint, timeout_duration: Duration) -> McpResult<Option<String>> {
         let rejected =
             |what: &str| McpError::service_unavailable(format!("Auto-launched wallet on {} {what}", endpoint.url));
-        let retry = |result| match result {
-            IdentifyProbeError::Timeout => Some(format!("identify timed out after {timeout_duration:?}")),
-            IdentifyProbeError::Failed(tonic::Code::Unavailable | tonic::Code::DeadlineExceeded, err) => Some(err),
-            _ => None,
-        };
-        match Self::verify_wallet_identify(endpoint, timeout_duration).await {
-            Ok(()) => match Self::verify_wallet_identify(&endpoint.anonymous(), timeout_duration).await {
-                Err(IdentifyProbeError::Unauthenticated) => Ok(None),
-                // Only an answer shows the wallet does not enforce authentication; a timeout or transport error proves
-                // nothing
-                Err(e) => retry(e)
-                    .map(Some)
-                    .ok_or_else(|| rejected("did not enforce gRPC authentication")),
-                Ok(()) => Err(rejected("did not enforce gRPC authentication")),
+        // The anonymous call's outcome once the authenticated call passes; otherwise the authenticated failure
+        let outcome = match Self::verify_wallet_identify(endpoint, timeout_duration).await {
+            Ok(()) => Self::verify_wallet_identify(&endpoint.anonymous(), timeout_duration).await,
+            Err(IdentifyProbeError::Unauthenticated) => {
+                return Err(rejected("rejected gRPC authentication credentials"));
             },
-            Err(IdentifyProbeError::Unauthenticated) => Err(rejected("rejected gRPC authentication credentials")),
+            Err(e) => Err(e),
+        };
+        match outcome {
+            Err(IdentifyProbeError::Unauthenticated) => Ok(None),
+            // Only a call that succeeds without credentials shows the wallet does not enforce authentication; a
+            // timeout, transport failure or other status proves nothing, so it is retried
+            Ok(()) => Err(rejected("did not enforce gRPC authentication")),
             Err(IdentifyProbeError::Timeout) => Ok(Some(format!("identify timed out after {timeout_duration:?}"))),
-            Err(IdentifyProbeError::Failed(_, err)) => Ok(Some(err)),
+            Err(IdentifyProbeError::Failed(err)) => Ok(Some(err)),
         }
     }
 
@@ -1127,11 +1123,7 @@ mod tests {
                 Reply::Identity,
                 Err("did not enforce gRPC authentication"),
             ),
-            (
-                Reply::Identity,
-                Reply::Status(tonic::Code::Unimplemented),
-                Err("did not enforce gRPC authentication"),
-            ),
+            (Reply::Identity, Reply::Status(tonic::Code::Unimplemented), Ok(())),
             (
                 unauthenticated,
                 unauthenticated,
@@ -1145,8 +1137,11 @@ mod tests {
             let endpoint = WalletEndpoint::launched(addr, Certificate::from_pem(ca), auth.clone());
             let result = WalletMcpServer::check_launched_wallet(&endpoint, Duration::from_secs(1)).await;
             match (result, expected) {
-                // A wallet that never answers the anonymous call is retried, not stopped
-                (Ok(retry), Ok(())) => assert_eq!(retry.is_some(), matches!(anonymous, Reply::Never)),
+                // Anything but a refused or successful anonymous call is retried, not stopped
+                (Ok(retry), Ok(())) => assert_eq!(
+                    retry.is_some(),
+                    !matches!(anonymous, Reply::Status(tonic::Code::Unauthenticated))
+                ),
                 (Err(err), Err(text)) => assert!(err.to_string().contains(text), "{err}"),
                 (result, expected) => panic!("expected {expected:?}, got {:?}", result.map_err(|e| e.to_string())),
             }
