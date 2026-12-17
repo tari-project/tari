@@ -27,6 +27,7 @@ futures = { version = "^0.3.16", default-features = false, features = [
     "alloc",
 ] }
 json5 = "1"
+libc = "0.2"
 log = { workspace = true, features = ["std"] }
 rand = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }

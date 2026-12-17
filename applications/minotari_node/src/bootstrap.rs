@@ -144,8 +144,9 @@ where B: BlockchainBackend + 'static
         let mempool_sync = MempoolSyncInitializer::new(mempool_config, self.mempool.clone());
         let mempool_protocol = mempool_sync.get_protocol_extension();
 
-        let tor_identity = load_tor_identity(&base_node_config.tor_identity_file)?;
-        p2p_config.transport.tor.identity = tor_identity;
+        if p2p_config.transport.transport_type.uses_tor_hidden_service() {
+            p2p_config.transport.tor.identity = load_tor_identity(&base_node_config.tor_identity_file, true)?;
+        }
 
         let user_agent = format!("tari/basenode/{}", consts::APP_VERSION_NUMBER);
         let mut stack = StackBuilder::new(self.interrupt_signal.clone())
