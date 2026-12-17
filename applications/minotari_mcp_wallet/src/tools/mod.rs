@@ -59,16 +59,19 @@ pub use transaction_tools::{
 pub use wallet_state::WalletStateTool;
 
 /// Registry for wallet-specific MCP tools
+/// The wallet client for control tools, which create, broadcast or cancel transactions. Built without a per-request
+/// timeout so a slow spend is not abandoned after the wallet may already have sent it; a distinct type so it cannot be
+/// swapped with the read client.
+pub struct SpendClient(pub Arc<WalletGrpcClient<Channel>>);
+
 pub struct WalletToolRegistry;
 
 impl WalletToolRegistry {
-    /// Create a new wallet tool registry with all available tools
+    /// Create a new wallet tool registry with all available tools. `grpc_client` serves the read-only tools.
     #[allow(clippy::new_ret_no_self)] // Factory method for registry
-    /// `spend_client` has no per-request timeout and serves the control tools, which create, broadcast or cancel
-    /// transactions; `grpc_client` serves the read-only tools.
     pub fn new(
         grpc_client: Arc<WalletGrpcClient<Channel>>,
-        spend_client: Arc<WalletGrpcClient<Channel>>,
+        spend_client: SpendClient,
         control_enabled: bool,
         limits: Arc<SpendLimits>,
     ) -> ToolRegistry {
@@ -98,28 +101,29 @@ impl WalletToolRegistry {
         registry.register(Box::new(AddressConverterTool::new(grpc_client.clone())));
 
         // Atomic swap tools (status and information)
-        registry.register(Box::new(AtomicSwapStatusTool::new(grpc_client.clone())));
+        registry.register(Box::new(AtomicSwapStatusTool::new(grpc_client)));
 
         // Control tools (only if control operations are enabled)
         if control_enabled {
-            // Transaction control tools
-            registry.register(Box::new(SimpleTransferTool::new(spend_client.clone())));
-            registry.register(Box::new(TransferTool::new(spend_client.clone(), limits.clone())));
-            registry.register(Box::new(CoinSplitTool::new(spend_client.clone(), limits.clone())));
-            registry.register(Box::new(CancelTransactionTool::new(spend_client.clone())));
-
-            // Atomic swap control tools
-            registry.register(Box::new(SendShaAtomicSwapTool::new(
-                spend_client.clone(),
-                limits.clone(),
-            )));
-            registry.register(Box::new(ClaimShaAtomicSwapTool::new(
-                spend_client.clone(),
-                limits.clone(),
-            )));
-            registry.register(Box::new(ClaimHtlcRefundTool::new(spend_client.clone(), limits.clone())));
+            Self::register_control_tools(&mut registry, spend_client, limits);
         }
 
         registry
+    }
+
+    /// Registers the tools that move funds or change transactions. Only the spend client is in scope here.
+    fn register_control_tools(registry: &mut ToolRegistry, spend_client: SpendClient, limits: Arc<SpendLimits>) {
+        let SpendClient(client) = spend_client;
+
+        // Transaction control tools
+        registry.register(Box::new(SimpleTransferTool::new(client.clone())));
+        registry.register(Box::new(TransferTool::new(client.clone(), limits.clone())));
+        registry.register(Box::new(CoinSplitTool::new(client.clone(), limits.clone())));
+        registry.register(Box::new(CancelTransactionTool::new(client.clone())));
+
+        // Atomic swap control tools
+        registry.register(Box::new(SendShaAtomicSwapTool::new(client.clone(), limits.clone())));
+        registry.register(Box::new(ClaimShaAtomicSwapTool::new(client.clone(), limits.clone())));
+        registry.register(Box::new(ClaimHtlcRefundTool::new(client, limits)));
     }
 }
