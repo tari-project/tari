@@ -58,11 +58,14 @@ minotari_mcp_wallet --help
 - `MINOTARI_WALLET_MCP_AUDIT_LOGGING`: Enable audit logging
 - `MINOTARI_WALLET_MCP_AUDIT_LOG_PATH`: Audit log file path
 - `MINOTARI_WALLET_GRPC_ADDRESS`: Wallet gRPC endpoint (default: 127.0.0.1:18143)
+- `MINOTARI_WALLET_GRPC_TIMEOUT` / `--wallet-grpc-timeout`: Per-request timeout in seconds for read-only wallet calls
+  (default: 10). Streams and calls that move funds or change wallet state have none
 - `MINOTARI_WALLET_GRPC_USERNAME` / `--wallet-grpc-username`: Wallet gRPC Basic authentication username
 - `MINOTARI_WALLET_GRPC_PASSWORD` / `--wallet-grpc-password-file`: Wallet gRPC Basic authentication password (from env
   or an owner-only file)
 - `MINOTARI_WALLET_GRPC_TLS_CA_PATH` / `--wallet-grpc-tls-ca-path`: PEM CA certificate pinned for the wallet's gRPC TLS
-  (connects over `https://`). An auto-launched wallet otherwise gets a fresh TLS identity pinned for each run
+  (connects over `https://`). An auto-launched wallet otherwise gets a fresh TLS identity pinned for each run, written
+  owner-only to `config/mcp_wallet` under the base path (the wallet's own `config/wallet` is not touched)
 - `MINOTARI_WALLET_GRPC_ALLOW_INSECURE` / `--wallet-grpc-allow-insecure`: Allow plaintext `http://` to a non-loopback
   wallet host
 - `MINOTARI_MCP_WALLET_PASSWORD` / `--wallet-password-file`: Console wallet password for auto-launch (from env or an

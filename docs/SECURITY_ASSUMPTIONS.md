@@ -288,9 +288,11 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   directly (with the wallet's gRPC credentials if Basic authentication is enabled; see A-GRPC-01), or that can restart
   the MCP server, can bypass or reset it. When the wallet MCP server auto-launches a wallet, it connects only to the
   port that wallet reports, over TLS pinned to a CA generated for that run (the CA stays in memory; the server
-  certificate and key are rewritten owner-only to the wallet's config dir each run, unless the operator configured a
-  CA), with Basic credentials (configured ones, or a per-run generated password passed to the wallet only through its
-  environment). For a wallet that is already listening or run separately, it uses the configured CA and Basic
+  certificate and key are rewritten owner-only each run to `config/mcp_wallet` under the base path, a dir only the
+  launched wallet uses; with an operator-configured CA nothing is generated and the wallet uses its own files), with
+  Basic credentials (configured ones, or a per-run generated password passed to the wallet only through its
+  environment). Its per-request timeout applies only to read-only calls; streams and calls that move funds or change
+  wallet state have none. For a wallet that is already listening or run separately, it uses the configured CA and Basic
   credentials (a failed handshake or authentication is an error, with no plaintext fallback) and refuses plaintext to a
   non-loopback host unless `allow_insecure` is set. With the defaults and no CA or credentials configured, it still
   adopts an existing unauthenticated wallet on the configured loopback port, with a warning: any local process that
