@@ -29,6 +29,7 @@ use tari_comms::{
     peer_manager::{IdentitySignature, PeerFeatures},
 };
 use tari_comms_dht::{envelope::DhtMessageType, outbound::SendMessageParams};
+use tari_test_utils::async_assert_eventually;
 use tari_utilities::ByteArray;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -89,22 +90,40 @@ async fn large_join_messages_with_many_addresses() {
         .await
         .unwrap();
 
+    // Then an honest Join on the same ordered stream: once C has learnt A from it, B has handled the oversized one
+    node_a.dht.dht_requester().send_join().await.unwrap();
+
     let node_b_peer_manager = node_b.comms.peer_manager();
     let node_c_peer_manager = node_c.comms.peer_manager();
+    async_assert_eventually!(
+        node_c_peer_manager
+            .exists(node_a.node_identity().public_key())
+            .await
+            .unwrap(),
+        expect = true,
+        max_attempts = 20,
+        interval = Duration::from_secs(1)
+    );
 
-    // Node B drops the oversized Join without a ban (older relays still forward them) and does not propagate it
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Node B dropped the oversized Join without a ban (older relays still forward them) and did not propagate it: C
+    // knows only A's honest addresses
     assert!(
         !node_b_peer_manager
             .is_peer_banned(node_a.node_identity().node_id())
             .await
             .unwrap()
     );
+    let peer_a = node_c_peer_manager
+        .find_by_public_key(node_a.node_identity().public_key())
+        .await
+        .unwrap()
+        .unwrap();
+    let honest_addresses = node_a.node_identity().public_addresses();
     assert!(
-        !node_c_peer_manager
-            .exists(node_a.node_identity().public_key())
-            .await
-            .unwrap()
+        peer_a
+            .addresses
+            .address_iter()
+            .all(|address| honest_addresses.contains(address))
     );
 
     node_a.shutdown().await;

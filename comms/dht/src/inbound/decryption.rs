@@ -354,7 +354,8 @@ where S: Service<DecryptedDhtMessage, Response = (), Error = PipelineError>
             return Err(DecryptionError::UnsignedDhtProtocolMessage);
         }
 
-        // Checked on the received bytes, before the signature, so relays that cannot decrypt a Discovery apply it too
+        // Checked on the received bytes so that relays which cannot decrypt a Discovery apply it too, and before the
+        // signature so that an oversized body costs no verification
         if message.dht_header.message_type.is_dht_message() && message.body.len() > MAX_DHT_PROTOCOL_BODY_BYTES {
             return Err(DecryptionError::OversizedDhtProtocolMessage);
         }
