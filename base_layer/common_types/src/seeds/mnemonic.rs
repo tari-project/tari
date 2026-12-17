@@ -141,7 +141,7 @@ const MAX_MNEMONIC_WORD_BYTES: usize = 128;
 
 /// Finds and returns the index of a specific word in a mnemonic word list defined by the specified language
 fn find_mnemonic_index_from_word(word: &str, language: MnemonicLanguage) -> Option<usize> {
-    // NFKD turns no-break and other Unicode spaces into ASCII spaces, so surrounding whitespace is trimmed first
+    // Trimmed first so surrounding padding does not count toward the length cap
     let word = word.trim();
     if word.len() > MAX_MNEMONIC_WORD_BYTES {
         return None;
@@ -151,7 +151,10 @@ fn find_mnemonic_index_from_word(word: &str, language: MnemonicLanguage) -> Opti
     // NFKD expands UTF-8 by at most 11x (Unicode normalization FAQ); sized up front so the buffer never reallocates
     // and leaves an unzeroized copy behind
     let mut decomposed = Hidden::hide(String::with_capacity(word.len().saturating_mul(11)));
-    decomposed.reveal_mut().extend(word.nfkd());
+    // NFKD turns Unicode spaces and spacing accents (e.g. U+00B4) into ASCII spaces, and no stored word has whitespace
+    decomposed
+        .reveal_mut()
+        .extend(word.nfkd().filter(|c| !c.is_whitespace()));
     let normalised = Hidden::hide(decomposed.reveal().to_lowercase());
     let search_result = match language {
         // Search through languages are ordered according to the predominance (number of speakers in the world) of that
@@ -590,6 +593,18 @@ mod test {
     }
 
     #[test]
+    fn spacing_accents_are_ignored() {
+        assert_eq!(
+            find_mnemonic_index_from_word("abandon\u{00B4}", MnemonicLanguage::English),
+            Some(0)
+        );
+        assert_eq!(
+            find_mnemonic_index_from_word("acade\u{00B4}mie", MnemonicLanguage::French),
+            Some(MNEMONIC_FRENCH_WORDS.binary_search(&"academie").unwrap())
+        );
+    }
+
+    #[test]
     fn over_long_words_are_rejected() {
         // Full-width forms take 3 bytes per ASCII letter, and NFC is never longer than the stored NFD form
         for list in [
@@ -603,10 +618,19 @@ mod test {
         ] {
             assert!(list.iter().all(|w| w.len() * 3 <= MAX_MNEMONIC_WORD_BYTES));
         }
-        let long_word = "abandon".repeat(MAX_MNEMONIC_WORD_BYTES);
-        for language in MnemonicLanguage::iterator() {
-            assert_eq!(find_mnemonic_index_from_word(&long_word, *language), None);
-        }
+        // Combining marks are stripped for English, so only the cap rejects the longer of these
+        let at_limit = format!("abandon{}", "\u{0301}".repeat(60));
+        let over_limit = format!("abandon{}", "\u{0301}".repeat(61));
+        assert_eq!(at_limit.len(), 127);
+        assert_eq!(over_limit.len(), 129);
+        assert_eq!(
+            find_mnemonic_index_from_word(&at_limit, MnemonicLanguage::English),
+            Some(0)
+        );
+        assert_eq!(
+            find_mnemonic_index_from_word(&over_limit, MnemonicLanguage::English),
+            None
+        );
     }
 
     #[test]
