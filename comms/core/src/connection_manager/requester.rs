@@ -141,6 +141,16 @@ impl ConnectionManagerRequester {
         Err(error)
     }
 
+    /// Queue a dial cancellation without blocking the calling actor's `select!` loop if the
+    /// ConnectionManager's request channel is saturated.
+    pub(crate) fn try_send_cancel_dial(&mut self, node_id: NodeId) -> Result<(), ConnectionManagerError> {
+        match self.sender.try_send(ConnectionManagerRequest::CancelDial(node_id)) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => Err(ConnectionManagerError::DialQueueFull),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(ConnectionManagerError::SendToActorFailed),
+        }
+    }
+
     /// Return the ListenerInfo for the configured listener once the listener(s) are bound to the socket.
     ///
     /// This is useful when using "assigned port" addresses, such as /ip4/0.0.0.0/tcp/0 or /memory/0 for listening and

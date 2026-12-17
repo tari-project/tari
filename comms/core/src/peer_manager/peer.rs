@@ -172,6 +172,8 @@ impl Peer {
     /// Merges the data with another peer. This is usually used to update a peer before it is saved to the
     /// database so that data is not overwritten
     pub fn merge(&mut self, other: &Peer) {
+        let this_newest = self.addresses.newest_claim_updated_at();
+        let other_newest = other.addresses.newest_claim_updated_at();
         self.addresses.merge(&other.addresses);
         if !other.banned_reason.is_empty() {
             self.banned_reason = other.banned_reason.clone();
@@ -184,9 +186,18 @@ impl Peer {
         if !other.supported_protocols.is_empty() {
             self.supported_protocols = other.supported_protocols.clone();
         }
-        self.metadata = other.metadata.clone();
-        self.features = other.features;
-        self.flags = other.flags;
+        for (key, value) in &other.metadata {
+            self.metadata.insert(*key, value.clone());
+        }
+        let incoming_claim_is_older = match (this_newest, other_newest) {
+            (Some(this), Some(other)) => other < this,
+            (Some(_), None) => other.features.is_empty(),
+            _ => false,
+        };
+        if !incoming_claim_is_older {
+            self.features = other.features;
+        }
+        self.flags |= other.flags;
         if !other.user_agent.is_empty() {
             self.user_agent = other.user_agent.clone();
         }
@@ -566,5 +577,81 @@ mod test {
         policy
             .check_resolved(&dns_address, &"172.17.0.2:18189".parse().unwrap())
             .unwrap();
+    }
+
+    #[test]
+    fn merge_preserves_seed_flag_disjoint_metadata_and_newer_claim_features() {
+        use chrono::Utc;
+        use tari_crypto::keys::SecretKey;
+
+        use crate::{
+            peer_manager::{IdentitySignature, PeerIdentityClaim},
+            types::CommsSecretKey,
+        };
+
+        let addr = "/ip4/23.23.23.23/tcp/18189".parse::<Multiaddr>().unwrap();
+        let secret = CommsSecretKey::random(&mut rand::rng());
+        let pk = CommsPublicKey::from_secret_key(&secret);
+        let node_id = NodeId::from_key(&pk);
+
+        let claim_source = |features: PeerFeatures, updated_at| {
+            let addresses = vec![addr.clone()];
+            PeerAddressSource::FromDiscovery {
+                peer_identity_claim: PeerIdentityClaim {
+                    addresses: addresses.clone(),
+                    features,
+                    signature: IdentitySignature::sign_new(&secret, features, &addresses, updated_at),
+                },
+            }
+        };
+
+        let now = Utc::now();
+        let mut stored = Peer::new(
+            pk.clone(),
+            node_id.clone(),
+            MultiaddressesWithStats::from_addresses_with_source(
+                vec![addr.clone()],
+                &claim_source(PeerFeatures::COMMUNICATION_NODE, now),
+            ),
+            PeerFlags::SEED,
+            PeerFeatures::COMMUNICATION_NODE,
+            vec![],
+            "tari/node/1.0".to_string(),
+        );
+        stored.set_metadata(1, vec![9, 9]);
+        stored.set_metadata(2, vec![1, 1]);
+
+        // Merge an incoming peer carrying no SEED flag, only metadata key 2, and a stale claim from an hour ago.
+        let mut incoming = Peer::new(
+            pk,
+            node_id,
+            MultiaddressesWithStats::from_addresses_with_source(
+                vec![addr.clone()],
+                &claim_source(PeerFeatures::COMMUNICATION_CLIENT, now - chrono::Duration::hours(1)),
+            ),
+            PeerFlags::NONE,
+            PeerFeatures::COMMUNICATION_CLIENT,
+            vec![],
+            String::new(),
+        );
+        incoming.set_metadata(2, vec![2, 2]);
+
+        stored.merge(&incoming);
+
+        assert!(
+            stored.is_seed(),
+            "merging an ordinary update must not erase PeerFlags::SEED"
+        );
+        assert_eq!(
+            stored.get_metadata(1),
+            Some(&vec![9, 9]),
+            "merging must preserve metadata keys not present on the incoming peer"
+        );
+        assert_eq!(stored.get_metadata(2), Some(&vec![2, 2]));
+        assert_eq!(
+            stored.features,
+            PeerFeatures::COMMUNICATION_NODE,
+            "an older signed claim must not overwrite features from a newer signed claim"
+        );
     }
 }
