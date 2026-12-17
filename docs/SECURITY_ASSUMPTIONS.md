@@ -179,16 +179,19 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
 - **Assumption:** A peer running a compatible version sends RPC requests that decode within the method's decode budget
   and fit the request size limit. A version mismatch or a client bug may cause a few rejections, but the client gives
   up or succeeds well before 10 within 10 minutes.
-- **What that means:** The RPC server bans a peer for 10 minutes once 10 of its requests, across all its sessions,
-  were rejected before a handler ran within 10 minutes (an oversized request, a request that does not decode, or a
-  payload over its decode budget); a request that succeeds clears the count. A peer on an incompatible version that
-  keeps calling can be banned for that time. The limits are set with
+- **What that means:** An RPC server bans a peer for 10 minutes once 10 of its requests, across all its sessions on
+  that RPC server, were rejected before a handler ran within 10 minutes (an oversized request, a request that does not
+  decode, or a payload over its decode budget); a request that succeeds clears the count. A peer on an incompatible
+  version that keeps calling can be banned for that time. The limits are set with
   `RpcServerBuilder::with_pre_handler_rejection_ban`.
   Messages over the request size limit that arrive while a response is streaming are ignored unread and do not count.
+  A frame whose length prefix exceeds the codec's hard frame limit is a framing error: nothing is allocated for it, it
+  ends the session, and it does not count.
 - **Not covered:** A handler's own `BadRequest` (a semantically invalid request) and an admission refusal (`Busy`, see
   A-P2PRPC-01) must not count, and one peer must not be able to get another banned. A peer that sends a valid request between
   its bad ones (for example 9 bad to 1 valid) is never banned; each bad request still costs the server only a bounded
-  decode-budget scan.
+  decode-budget scan. The count is kept per RPC server: a base node runs more than one (the base node RPC server and
+  the DHT one in `base_layer/p2p`), so a peer can reach one short of the limit on each without a ban.
 - **Where:** `comms/core` (`protocol/rpc/server`, `protocol/rpc/status.rs`, `protocol/rpc/message.rs`).
 - **Recorded:** 2026-12-17.
 
