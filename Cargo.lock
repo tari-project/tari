@@ -7896,6 +7896,7 @@ dependencies = [
  "tari_sidechain",
  "tari_utilities",
  "thiserror 2.0.21",
+ "unicode-normalization",
  "utoipa",
  "wasm-bindgen",
  "zeroize",

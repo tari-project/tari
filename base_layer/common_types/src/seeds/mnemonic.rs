@@ -29,6 +29,7 @@ use tari_utilities::{
     SafePassword,
     bit::{bytes_to_bits, checked_bits_to_uint},
 };
+use unicode_normalization::UnicodeNormalization;
 
 use crate::seeds::{
     diacritics::*,
@@ -136,26 +137,29 @@ impl MnemonicLanguage {
 
 /// Finds and returns the index of a specific word in a mnemonic word list defined by the specified language
 fn find_mnemonic_index_from_word(word: &str, language: MnemonicLanguage) -> Option<usize> {
-    let lowercase_word = Hidden::hide(word.to_lowercase());
+    // The Korean and part of the Japanese word lists are stored decomposed, and BIP-39 specifies NFKD, so NFC and
+    // compatibility forms (e.g. full-width Latin) must be normalised before the lookup
+    let decomposed = Hidden::hide(word.nfkd().collect::<String>());
+    let normalised = Hidden::hide(decomposed.reveal().to_lowercase());
     let search_result = match language {
         // Search through languages are ordered according to the predominance (number of speakers in the world) of that
         // language
         MnemonicLanguage::ChineseSimplified => {
-            MNEMONIC_CHINESE_SIMPLIFIED_WORDS.binary_search(&lowercase_word.reveal().as_str())
+            MNEMONIC_CHINESE_SIMPLIFIED_WORDS.binary_search(&normalised.reveal().as_str())
         },
         MnemonicLanguage::English => {
-            MNEMONIC_ENGLISH_WORDS.binary_search(&remove_diacritics(lowercase_word.reveal()).reveal().as_str())
+            MNEMONIC_ENGLISH_WORDS.binary_search(&remove_diacritics(normalised.reveal()).reveal().as_str())
         },
         MnemonicLanguage::French => {
-            MNEMONIC_FRENCH_WORDS.binary_search(&remove_diacritics(lowercase_word.reveal()).reveal().as_str())
+            MNEMONIC_FRENCH_WORDS.binary_search(&remove_diacritics(normalised.reveal()).reveal().as_str())
         },
         MnemonicLanguage::Italian => {
-            MNEMONIC_ITALIAN_WORDS.binary_search(&remove_diacritics(lowercase_word.reveal()).reveal().as_str())
+            MNEMONIC_ITALIAN_WORDS.binary_search(&remove_diacritics(normalised.reveal()).reveal().as_str())
         },
-        MnemonicLanguage::Japanese => MNEMONIC_JAPANESE_WORDS.binary_search(&lowercase_word.reveal().as_str()),
-        MnemonicLanguage::Korean => MNEMONIC_KOREAN_WORDS.binary_search(&lowercase_word.reveal().as_str()),
+        MnemonicLanguage::Japanese => MNEMONIC_JAPANESE_WORDS.binary_search(&normalised.reveal().as_str()),
+        MnemonicLanguage::Korean => MNEMONIC_KOREAN_WORDS.binary_search(&normalised.reveal().as_str()),
         MnemonicLanguage::Spanish => {
-            MNEMONIC_SPANISH_WORDS.binary_search(&remove_diacritics(lowercase_word.reveal()).reveal().as_str())
+            MNEMONIC_SPANISH_WORDS.binary_search(&remove_diacritics(normalised.reveal()).reveal().as_str())
         },
     };
     search_result.ok()
@@ -520,6 +524,59 @@ mod test {
             let mnemonic_seq = mnemonic::from_bytes(&secretkey_bytes, MnemonicLanguage::English).unwrap();
             let mnemonic_bytes = mnemonic::to_bytes(&mnemonic_seq).unwrap();
             assert_eq!(&secretkey_bytes, mnemonic_bytes.reveal(), "failed len = {len}");
+        }
+    }
+
+    #[test]
+    fn nfc_words_resolve_to_the_stored_word_index() {
+        for (language, list) in [
+            (MnemonicLanguage::Japanese, &MNEMONIC_JAPANESE_WORDS),
+            (MnemonicLanguage::Korean, &MNEMONIC_KOREAN_WORDS),
+        ] {
+            for (index, word) in list.iter().enumerate() {
+                let composed = word.nfc().collect::<String>();
+                assert_eq!(find_mnemonic_index_from_word(word, language), Some(index));
+                assert_eq!(find_mnemonic_index_from_word(&composed, language), Some(index));
+            }
+        }
+    }
+
+    #[test]
+    fn full_width_latin_resolves_for_english() {
+        assert_eq!(
+            find_mnemonic_index_from_word("ａｂａｎｄｏｎ", MnemonicLanguage::English),
+            Some(0)
+        );
+        assert_eq!(
+            find_mnemonic_index_from_word("ＡＢＡＮＤＯＮ", MnemonicLanguage::English),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn nfc_seed_restores_the_same_cipher_seed() {
+        use crate::seeds::cipher_seed::CipherSeed;
+
+        for language in [MnemonicLanguage::Japanese, MnemonicLanguage::Korean] {
+            // Most Japanese words are unaffected by NFC, so draw seeds until one contains a word that is
+            let (seed, stored, composed) = loop {
+                let seed = CipherSeed::random();
+                let stored = seed.to_mnemonic(language, None).unwrap();
+                let composed = SeedWords::new(
+                    (0..stored.len())
+                        .map(|i| Hidden::hide(stored.get_word(i).unwrap().nfc().collect::<String>()))
+                        .collect(),
+                );
+                if stored != composed {
+                    break (seed, stored, composed);
+                }
+            };
+            assert_eq!(CipherSeed::from_mnemonic(&stored, None).unwrap(), seed);
+            assert_eq!(CipherSeed::from_mnemonic(&composed, None).unwrap(), seed);
+            assert_eq!(
+                CipherSeed::from_mnemonic_with_language(&composed, language, None).unwrap(),
+                seed
+            );
         }
     }
 

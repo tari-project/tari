@@ -38,6 +38,7 @@ serde = { workspace = true, features = ["derive"] }
 strum = "0.22"
 strum_macros = "0.22"
 thiserror = { workspace = true }
+unicode-normalization = "0.1"
 primitive-types = { version = "0.12", features = ["serde"] }
 utoipa = "6.0.0"
 wasm-bindgen = { version = "0.2.100", optional = true }
