@@ -164,6 +164,11 @@ impl ProcessLauncher {
             .env_remove("MINOTARI_WALLET_GRPC_PASSWORD")
             .env_remove("MINOTARI_MCP_WALLET_PASSWORD");
 
+        let inherited = std::env::vars_os().filter_map(|(key, _)| key.into_string().ok());
+        for key in shadowing_env_vars(&self.config.env_vars, inherited) {
+            command.env_remove(key);
+        }
+
         // Set environment variables
         for (key, value) in &self.config.env_vars {
             command.env(key, value);
@@ -398,6 +403,25 @@ impl ProcessLauncher {
     }
 }
 
+/// Inherited env vars that would override an explicit `TARI_<rest>` setting: the config loader applies a
+/// network-scoped `TARI_<NETWORK>__<rest>` after the unscoped value. Keys are matched case-insensitively, as the loader
+/// lowercases them.
+fn shadowing_env_vars(explicit: &HashMap<String, String>, inherited: impl Iterator<Item = String>) -> Vec<String> {
+    let scoped_rest = |key: &str| {
+        let key = key.to_lowercase();
+        let (_network, rest) = key.strip_prefix("tari_")?.split_once("__")?;
+        Some(rest.to_string())
+    };
+    let explicit_rests: Vec<String> = explicit
+        .keys()
+        .filter_map(|key| key.to_lowercase().strip_prefix("tari_").map(str::to_string))
+        .filter(|rest| rest.contains("__"))
+        .collect();
+    inherited
+        .filter(|key| scoped_rest(key).is_some_and(|rest| explicit_rests.contains(&rest)))
+        .collect()
+}
+
 /// Builder for launch configurations
 pub struct LaunchConfigBuilder {
     executable_path: Option<PathBuf>,
@@ -620,6 +644,32 @@ mod tests {
         assert_eq!(config.args, vec!["--test".to_string()]);
         assert_eq!(config.env_vars.get("TEST_VAR"), Some(&"test_value".to_string()));
         assert_eq!(config.startup_timeout, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn network_scoped_copies_of_explicit_env_vars_are_removed() {
+        let explicit = HashMap::from([
+            ("TARI_WALLET__CONFIG_DIR".to_string(), "/run".to_string()),
+            (
+                "TARI_WALLET__GRPC_AUTHENTICATION__PASSWORD".to_string(),
+                "pw".to_string(),
+            ),
+            ("MINOTARI_WALLET_PASSWORD".to_string(), "pw".to_string()),
+        ]);
+        let inherited = [
+            "TARI_MAINNET__WALLET__CONFIG_DIR",
+            "tari_esmeralda__wallet__grpc_authentication__password",
+            "TARI_WALLET__CONFIG_DIR",
+            "TARI_MAINNET__WALLET__GRPC_TLS_ENABLED",
+            "TARI_MAINNET__BASE_NODE__CONFIG_DIR",
+            "MINOTARI_WALLET_PASSWORD",
+        ]
+        .map(String::from);
+
+        assert_eq!(shadowing_env_vars(&explicit, inherited.into_iter()), [
+            "TARI_MAINNET__WALLET__CONFIG_DIR",
+            "tari_esmeralda__wallet__grpc_authentication__password",
+        ]);
     }
 
     #[test]

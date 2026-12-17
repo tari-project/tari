@@ -58,12 +58,12 @@ pub use transaction_tools::{
 };
 pub use wallet_state::WalletStateTool;
 
-/// Registry for wallet-specific MCP tools
 /// The wallet client for control tools, which create, broadcast or cancel transactions. Built without a per-request
 /// timeout so a slow spend is not abandoned after the wallet may already have sent it; a distinct type so it cannot be
 /// swapped with the read client.
 pub struct SpendClient(pub Arc<WalletGrpcClient<Channel>>);
 
+/// Registry for wallet-specific MCP tools
 pub struct WalletToolRegistry;
 
 impl WalletToolRegistry {
