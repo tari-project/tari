@@ -139,7 +139,10 @@ impl MnemonicLanguage {
 fn find_mnemonic_index_from_word(word: &str, language: MnemonicLanguage) -> Option<usize> {
     // The Korean and part of the Japanese word lists are stored decomposed, and BIP-39 specifies NFKD, so NFC and
     // compatibility forms (e.g. full-width Latin) must be normalised before the lookup
-    let decomposed = Hidden::hide(word.nfkd().collect::<String>());
+    // NFKD expands UTF-8 by at most 11x (Unicode normalization FAQ); sized up front so the buffer never reallocates
+    // and leaves an unzeroized copy behind
+    let mut decomposed = Hidden::hide(String::with_capacity(word.len().saturating_mul(11)));
+    decomposed.reveal_mut().extend(word.nfkd());
     let normalised = Hidden::hide(decomposed.reveal().to_lowercase());
     let search_result = match language {
         // Search through languages are ordered according to the predominance (number of speakers in the world) of that
@@ -551,6 +554,11 @@ mod test {
             find_mnemonic_index_from_word("ＡＢＡＮＤＯＮ", MnemonicLanguage::English),
             Some(0)
         );
+        // The "ﬁ" ligature is only folded to "fi" by NFKD
+        assert_eq!(
+            find_mnemonic_index_from_word("\u{FB01}le", MnemonicLanguage::English),
+            Some(MNEMONIC_ENGLISH_WORDS.binary_search(&"file").unwrap())
+        );
     }
 
     #[test]
@@ -559,18 +567,18 @@ mod test {
 
         for language in [MnemonicLanguage::Japanese, MnemonicLanguage::Korean] {
             // Most Japanese words are unaffected by NFC, so draw seeds until one contains a word that is
-            let (seed, stored, composed) = loop {
-                let seed = CipherSeed::random();
-                let stored = seed.to_mnemonic(language, None).unwrap();
-                let composed = SeedWords::new(
-                    (0..stored.len())
-                        .map(|i| Hidden::hide(stored.get_word(i).unwrap().nfc().collect::<String>()))
-                        .collect(),
-                );
-                if stored != composed {
-                    break (seed, stored, composed);
-                }
-            };
+            let (seed, stored, composed) = (0..100)
+                .find_map(|_| {
+                    let seed = CipherSeed::random();
+                    let stored = seed.to_mnemonic(language, None).unwrap();
+                    let composed = SeedWords::new(
+                        (0..stored.len())
+                            .map(|i| Hidden::hide(stored.get_word(i).unwrap().nfc().collect::<String>()))
+                            .collect(),
+                    );
+                    (stored != composed).then_some((seed, stored, composed))
+                })
+                .unwrap_or_else(|| panic!("no {language} seed with an NFC-sensitive word in 100 draws"));
             assert_eq!(CipherSeed::from_mnemonic(&stored, None).unwrap(), seed);
             assert_eq!(CipherSeed::from_mnemonic(&composed, None).unwrap(), seed);
             assert_eq!(
