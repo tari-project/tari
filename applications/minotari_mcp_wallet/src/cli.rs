@@ -131,7 +131,8 @@ pub struct Cli {
     #[clap(long, env = "MINOTARI_MCP_WALLET_ENABLE_GRPC")]
     pub wallet_grpc_enabled: bool,
 
-    /// Wallet: Alternative gRPC address for launched wallet
+    /// Wallet: Alternative gRPC address for launched wallet. Leave --wallet-grpc-address on loopback: it only names
+    /// an already-running wallet, and a non-loopback one disables auto-launch
     #[clap(long, env = "MINOTARI_MCP_WALLET_ALT_GRPC_ADDRESS")]
     pub wallet_alt_grpc_address: Option<String>,
 

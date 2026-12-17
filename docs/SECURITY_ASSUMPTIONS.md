@@ -256,11 +256,12 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   through the child's environment, and the server talks to it only at the address it reports, pinned to that
   certificate. With `--wallet-alt-grpc-address` set to a non-loopback interface, the launched wallet listens and is
   reached over that network path, still with pinned TLS and the per-run credential, so it relies on that path being
-  trusted. A wallet already listening on the configured address is used instead of launching one, as is the configured
-  wallet when auto-launch is off, with the configured CA (`tls_ca_path`) and Basic credentials (from the environment
-  or a password file), and must pass an identify call at startup. Auto-launch only falls back to launching a wallet
-  when the configured address is loopback, no CA is configured and nothing listens there; an external wallet (a CA or
-  a non-loopback address configured) that is unreachable or fails the check fails startup instead of being replaced.
+  trusted. The configured wallet address then stays on loopback; it only names an already-running wallet. A wallet
+  already listening on the configured address is used instead of launching one, as is the configured wallet when
+  auto-launch is off, with the configured CA (`tls_ca_path`) and Basic credentials (from the environment or a password
+  file), and must pass an identify call at startup. Auto-launch only falls back to launching a wallet when the
+  configured address is loopback, no CA is configured and nothing listens there; an external wallet (a CA or a
+  non-loopback address configured) that is unreachable or fails the check fails startup instead of being replaced.
   Only a configured CA verifies that wallet's identity: without one a warning is logged, whatever holds that address
   is trusted as the wallet, and configured credentials are sent to it unencrypted. Plaintext to a non-loopback wallet
   is refused unless `allow_insecure` is set. The node MCP server can authenticate to its base node (Basic credentials
