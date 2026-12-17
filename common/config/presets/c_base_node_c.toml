@@ -300,10 +300,11 @@ listener_self_liveness_check_interval = 15
 #tor.forward_address =
 # If set, the listener will bind to this address instead of the forward_address. You need to make sure that this listener is connectable from the forward_address.
 #tor.listener_address_override =
-# Allow a tor.control_address that is not loopback (127.0.0.0/8, ::1). Even with cookie
-# authentication the control protocol is plaintext and `ADD_ONION` carries the onion private key; only enable this over
-# a link you trust. (default = false)
-#tor.allow_non_loopback_control_address = false
+# Allow a tor.control_address that is not loopback (127.0.0.0/8, ::1), e.g. Tor in a separate container; a warning is
+# logged at startup. Even with cookie authentication the control protocol is plaintext and `ADD_ONION` carries the onion
+# private key, so only use a non-loopback address over a link you trust. Set to false to refuse non-loopback addresses.
+# (default = true)
+#tor.allow_non_loopback_control_address = true
 
 # Use a SOCKS5 proxy transport. This transport recognises any addresses supported by the proxy.
 # (use: type = "socks5")

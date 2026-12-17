@@ -396,12 +396,13 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
 
 ### A-TOR-01: The Tor control port the node is configured with is the operator's Tor
 
-- **Assumption:** The Tor control server at `tor.control_address` is the operator's own Tor, reached over loopback
-  TCP. (`/unix` addresses pass the loopback check, but the control client cannot dial them yet.) The node sends it
-  `ADD_ONION` with the onion service private key in plaintext and, at startup, takes the SOCKS address from it. With
-  `tor.allow_non_loopback_control_address = true` the operator also vouches for the network path to a remote control
-  port. The node only authenticates the server with SAFECOOKIE against a cookie the server cannot choose:
-  `cookie=@<path>` or `cookie=<hex>`.
+- **Assumption:** The Tor control server at `tor.control_address` is the operator's own Tor, normally reached over
+  loopback TCP. (`/unix` addresses pass the loopback check, but the control client cannot dial them yet.) The node
+  sends it `ADD_ONION` with the onion service private key in plaintext and, at startup, takes the SOCKS address from
+  it. Whenever the control address is not loopback (for example Tor in a separate container), the operator also
+  vouches for the network path to it: such addresses are allowed by default and log a warning at startup, and
+  `tor.allow_non_loopback_control_address = false` refuses them. The node only authenticates the server with
+  SAFECOOKIE against a cookie the server cannot choose: `cookie=@<path>` or `cookie=<hex>`.
 - **What that means:** In every other mode, whoever answers on the control port is trusted: password authentication
   (including the libtor default on unix, a password on a loopback TCP port that is probed and then bound, so another
   process can take the port in between), `none`, and the first contact under `auto`. That party learns the onion
@@ -433,8 +434,8 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   (reading pauses when the queue is full), and events keep only a short name, so one connection holds a few MiB of
   reply data at most (the queued replies, one being assembled and the one the client is reading) and the server
   cannot exhaust memory before it is authenticated. Malformed lines are logged truncated. Credentials and onion keys
-  are redacted from trace logs. A non-loopback `control_address` is refused unless explicitly allowed. A control
-  password containing CR or LF is rejected, so it cannot inject control commands.
+  are redacted from trace logs. A control password containing CR or LF is rejected, so it cannot inject control
+  commands.
 - **Where:** `comms/core/src/tor`, `base_layer/p2p` (`tor_authentication.rs`, `transport.rs`, `initialization.rs`),
   `infrastructure/libtor`.
 - **Recorded:** 2026-12-14, in the pull request that added SAFECOOKIE and pinned Tor control authentication.

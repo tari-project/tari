@@ -219,9 +219,10 @@ pub struct TorTransportConfig {
     /// The tor identity to use to create the hidden service. If None, a new one will be generated.
     #[serde(skip)]
     pub identity: Option<TorIdentity>,
-    /// Allow a `control_address` that is not loopback or a unix socket. The control protocol is plaintext and
-    /// `ADD_ONION` carries the onion private key, so only enable this over a link you trust.
-    #[serde(default)]
+    /// Allow a `control_address` that is not loopback or a unix socket (logged as a warning at startup). The control
+    /// protocol is plaintext and `ADD_ONION` carries the onion private key; set to false to refuse such addresses.
+    /// Defaults to true so setups with Tor in a separate container keep working.
+    #[serde(default = "default_allow_non_loopback_control_address")]
     pub allow_non_loopback_control_address: bool,
 }
 
@@ -268,9 +269,13 @@ impl Default for TorTransportConfig {
             forward_address: None,
             listener_address_override: None,
             identity: None,
-            allow_non_loopback_control_address: false,
+            allow_non_loopback_control_address: default_allow_non_loopback_control_address(),
         }
     }
+}
+
+fn default_allow_non_loopback_control_address() -> bool {
+    true
 }
 
 /// True for `/ip4/127.0.0.0/8/tcp/*`, `/ip6/::1/tcp/*` and `/unix/*`. DNS names, `localhost` included, are not
@@ -302,6 +307,18 @@ mod control_address_test {
         assert!(!is_loopback("/ip6/fe80::1/tcp/9051"));
         assert!(!is_loopback("/dns4/localhost/tcp/9051"));
         assert!(!is_loopback("/ip4/127.0.0.1/udp/9051"));
+    }
+
+    #[test]
+    fn non_loopback_control_address_is_allowed_when_the_key_is_absent() {
+        let toml = toml::to_string(&TorTransportConfig::default()).unwrap();
+        let toml: String = toml
+            .lines()
+            .filter(|line| !line.starts_with("allow_non_loopback_control_address"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let config: TorTransportConfig = toml::from_str(&toml).unwrap();
+        assert!(config.allow_non_loopback_control_address);
     }
 
     #[test]

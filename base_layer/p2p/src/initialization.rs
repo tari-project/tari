@@ -310,10 +310,19 @@ fn initialize_hidden_service(
     mut config: TorTransportConfig,
     shutdown_signal: ShutdownSignal,
 ) -> Result<tor::HiddenServiceController, CommsInitializationError> {
-    if !config.allow_non_loopback_control_address && !is_loopback_control_address(&config.control_address) {
-        return Err(CommsInitializationError::NonLoopbackTorControlAddress(
-            config.control_address,
-        ));
+    if !is_loopback_control_address(&config.control_address) {
+        if !config.allow_non_loopback_control_address {
+            return Err(CommsInitializationError::NonLoopbackTorControlAddress(
+                config.control_address,
+            ));
+        }
+        warn!(
+            target: LOG_TARGET,
+            "tor.control_address `{}` is not loopback: the Tor control protocol is plaintext and ADD_ONION sends the \
+             onion service private key over this link; only use it over a link you trust, or set \
+             `tor.allow_non_loopback_control_address = false` to refuse it",
+            config.control_address
+        );
     }
     let mut builder = tor::HiddenServiceBuilder::new()
         .with_shutdown_signal(shutdown_signal)
@@ -839,23 +848,21 @@ mod test {
     }
 
     #[test]
-    fn non_loopback_control_address_is_refused_by_default() {
+    fn non_loopback_control_address_is_allowed_by_default() {
         let shutdown = tari_shutdown::Shutdown::new();
         let config = TorTransportConfig {
             control_address: "/ip4/10.0.0.5/tcp/9051".parse().unwrap(),
             ..Default::default()
         };
-        let err = initialize_hidden_service(config.clone(), shutdown.to_signal())
-            .err()
-            .unwrap();
-        assert!(matches!(err, CommsInitializationError::NonLoopbackTorControlAddress(_)));
-        assert!(matches!(err.to_exit_error().exit_code, ExitCode::ConfigError));
+        initialize_hidden_service(config.clone(), shutdown.to_signal()).unwrap();
 
         let config = TorTransportConfig {
-            allow_non_loopback_control_address: true,
+            allow_non_loopback_control_address: false,
             ..config
         };
-        initialize_hidden_service(config, shutdown.to_signal()).unwrap();
+        let err = initialize_hidden_service(config, shutdown.to_signal()).err().unwrap();
+        assert!(matches!(err, CommsInitializationError::NonLoopbackTorControlAddress(_)));
+        assert!(matches!(err.to_exit_error().exit_code, ExitCode::ConfigError));
     }
 
     #[tokio::test]
