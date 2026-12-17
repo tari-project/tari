@@ -192,6 +192,7 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   its bad ones (for example 9 bad to 1 valid) is never banned; each bad request still costs the server only a bounded
   decode-budget scan. The count is kept per RPC server: a base node runs more than one (the base node RPC server and
   the DHT one in `base_layer/p2p`), so a peer can reach one short of the limit on each without a ban.
+  The limits are only set in code: node and wallet configuration cannot tune or disable the ban without a rebuild.
 - **Where:** `comms/core` (`protocol/rpc/server`, `protocol/rpc/status.rs`, `protocol/rpc/message.rs`).
 - **Recorded:** 2026-12-17.
 

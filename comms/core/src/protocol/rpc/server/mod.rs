@@ -1398,7 +1398,7 @@ where
         );
         #[cfg(feature = "metrics")]
         metrics::status_error_counter(&self.protocol, super::RpcStatusCode::BadRequest).inc();
-        self.count_pre_handler_rejection().await;
+        self.count_pre_handler_rejection();
         let rejection = oversized_request_response(request_id, len);
         self.send_with_deadline(rejection.to_encoded_bytes().into(), SESSION_CLOSE_TIMEOUT)
             .await
@@ -1412,7 +1412,7 @@ where
         let decoded_msg = match proto::rpc::RpcRequest::decode(&mut request) {
             Ok(msg) => msg,
             Err(err) => {
-                self.count_pre_handler_rejection().await;
+                self.count_pre_handler_rejection();
                 return Err(err.into());
             },
         };
@@ -1550,7 +1550,7 @@ where
                 // Still counted, or a FIN (or hang-up) right behind each bad request would hide it. An abandoned
                 // success does not reset the count: the client never received it.
                 if matches!(&abandoned, Ok(Err(status)) if status.is_rejected_before_handler()) {
-                    self.count_pre_handler_rejection().await;
+                    self.count_pre_handler_rejection();
                 }
                 return match reason {
                     // The session carries on with the next request. An abandoned call is not activity.
@@ -1603,7 +1603,7 @@ where
                     "{} Service returned an error: {}", self.logging_context_string, err
                 );
                 if err.is_rejected_before_handler() {
-                    self.count_pre_handler_rejection().await;
+                    self.count_pre_handler_rejection();
                 }
                 let resp = proto::rpc::RpcResponse {
                     request_id,
@@ -1623,7 +1623,7 @@ where
     }
 
     /// Counts a request rejected before a handler ran, and bans the peer if that takes it to the limit
-    async fn count_pre_handler_rejection(&mut self) {
+    fn count_pre_handler_rejection(&self) {
         if !self.rejections.record(&self.node_id) {
             return;
         }
@@ -1631,20 +1631,21 @@ where
             "Sent {} RPC requests that were rejected before a handler ran within {:.0?}",
             self.config.max_pre_handler_rejections, self.config.pre_handler_rejection_window
         );
+        let ban_duration = self.config.pre_handler_rejection_ban_duration;
         warn!(
             target: LOG_TARGET,
-            "({}) Banning peer for {:.0?}: {}",
-            self.logging_context_string,
-            self.config.pre_handler_rejection_ban_duration,
-            reason
+            "({}) Banning peer for {:.0?}: {}", self.logging_context_string, ban_duration, reason
         );
-        if let Err(err) = self
-            .comms_provider
-            .ban_peer(&self.node_id, self.config.pre_handler_rejection_ban_duration, reason)
-            .await
-        {
-            warn!(target: LOG_TARGET, "({}) Failed to ban peer: {}", self.logging_context_string, err);
-        }
+        // Off the session task: the request can wait on a full connectivity queue, and must not hold a session that
+        // is being stopped
+        let mut comms_provider = self.comms_provider.clone();
+        let node_id = self.node_id.clone();
+        let logging_context = self.logging_context_string.clone();
+        tokio::spawn(async move {
+            if let Err(err) = comms_provider.ban_peer(&node_id, ban_duration, reason).await {
+                warn!(target: LOG_TARGET, "({}) Failed to ban peer: {}", logging_context, err);
+            }
+        });
     }
 
     fn protocol_name(&self) -> Cow<'_, str> {
