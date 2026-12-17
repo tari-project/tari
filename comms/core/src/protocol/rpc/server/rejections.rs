@@ -41,16 +41,25 @@ use crate::peer_manager::NodeId;
 pub(super) struct RejectionCounter {
     max_rejections: usize,
     window: Duration,
-    /// The time of each of a peer's rejections within the window, oldest first
     peers: Mutex<Peers>,
 }
 
 #[derive(Default)]
 struct Peers {
-    times: HashMap<NodeId, VecDeque<Instant>>,
+    entries: HashMap<NodeId, PeerRejections>,
     /// The number of peers left by the last prune. The map is pruned again once it has doubled, so pruning costs O(1)
     /// per rejection amortised.
     pruned_len: usize,
+}
+
+#[derive(Default)]
+struct PeerRejections {
+    /// The time of each rejection within the window, oldest first. Once tripped, only the time of the trip.
+    times: VecDeque<Instant>,
+    /// The peer reached the limit (and a ban was asked for) within the window. Until the window passes nothing more
+    /// is counted, so a peer that stays connected (its ban still queued, or allow-listed) is not banned again and
+    /// again.
+    tripped: bool,
 }
 
 /// Below this many peers the map is not worth pruning
@@ -65,8 +74,9 @@ impl RejectionCounter {
         }
     }
 
-    /// Records a rejection for `node_id`. Returns true, and forgets the peer, if it has now had `max_rejections`
-    /// within the window. Never true (and nothing is recorded) if `max_rejections` is 0.
+    /// Records a rejection for `node_id`. Returns true if it has now had `max_rejections` within the window, and then
+    /// not again for that peer until the window has passed. Never true (and nothing is recorded) if `max_rejections`
+    /// is 0.
     pub fn record(&self, node_id: &NodeId) -> bool {
         if self.max_rejections == 0 {
             return false;
@@ -74,32 +84,41 @@ impl RejectionCounter {
         let now = Instant::now();
         let mut guard = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
         let peers = &mut *guard;
-        if peers.times.len() >= cmp::max(MIN_PRUNE_LEN, peers.pruned_len.saturating_mul(2)) {
-            // Drops every peer whose last rejection is outside the window, so the map only holds recent offenders
+        let within_window = |t: &Instant| now.duration_since(*t) < self.window;
+        if peers.entries.len() >= cmp::max(MIN_PRUNE_LEN, peers.pruned_len.saturating_mul(2)) {
+            // Drops every peer whose last rejection (or trip) is outside the window, so the map only holds recent
+            // offenders
             peers
-                .times
-                .retain(|_, times| times.back().is_some_and(|t| now.duration_since(*t) < self.window));
-            peers.pruned_len = peers.times.len();
+                .entries
+                .retain(|_, peer| peer.times.back().is_some_and(within_window));
+            peers.pruned_len = peers.entries.len();
         }
-        let times = peers.times.entry(node_id.clone()).or_default();
-        while times.front().is_some_and(|t| now.duration_since(*t) >= self.window) {
-            times.pop_front();
+        let peer = peers.entries.entry(node_id.clone()).or_default();
+        if peer.tripped {
+            if peer.times.back().is_some_and(within_window) {
+                return false;
+            }
+            peer.tripped = false;
         }
-        times.push_back(now);
-        if times.len() < self.max_rejections {
+        while peer.times.front().is_some_and(|t| !within_window(t)) {
+            peer.times.pop_front();
+        }
+        peer.times.push_back(now);
+        if peer.times.len() < self.max_rejections {
             return false;
         }
-        peers.times.remove(node_id);
+        peer.tripped = true;
+        peer.times.clear();
+        peer.times.push_back(now);
         true
     }
 
-    /// Forgets the rejections of `node_id`, after a request from it succeeded
+    /// Forgets the rejections of `node_id`, after a request from it succeeded. A trip is kept until its window passes.
     pub fn reset(&self, node_id: &NodeId) {
-        self.peers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .times
-            .remove(node_id);
+        let mut peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
+        if peers.entries.get(node_id).is_some_and(|peer| !peer.tripped) {
+            peers.entries.remove(node_id);
+        }
     }
 }
 
@@ -120,8 +139,23 @@ mod test {
         assert!(!counter.record(&peer));
         assert!(!counter.record(&peer));
         assert!(counter.record(&peer));
-        // The peer starts again from zero after a ban
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_trips_once_per_window() {
+        let counter = RejectionCounter::new(3, Duration::from_secs(60));
+        let peer = node_id(1);
+        let trips = (0..6).filter(|_| counter.record(&peer)).count();
+        assert_eq!(trips, 1);
+        // A success does not clear the trip
+        counter.reset(&peer);
         assert!(!counter.record(&peer));
+
+        // Once the window has passed, the peer starts again from zero
+        time::advance(Duration::from_secs(60)).await;
+        assert!(!counter.record(&peer));
+        assert!(!counter.record(&peer));
+        assert!(counter.record(&peer));
     }
 
     #[tokio::test(start_paused = true)]
@@ -174,7 +208,7 @@ mod test {
         // The map is at the prune size, so this rejection prunes every stale peer
         assert!(!counter.record(&node_id(stale)));
         let peers = counter.peers.lock().unwrap();
-        assert_eq!(peers.times.len(), 1);
+        assert_eq!(peers.entries.len(), 1);
         assert_eq!(peers.pruned_len, 0);
     }
 }
