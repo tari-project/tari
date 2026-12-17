@@ -22,13 +22,12 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use futures::pin_mut;
 use log::*;
 use tari_comms::{
     Minimized,
     PeerConnection,
     connection_manager::ConnectionDirection,
-    connectivity::ConnectivityRequester,
+    connectivity::{ConnectivityEvent, ConnectivityEventRx, ConnectivityRequester},
     peer_manager::NodeId,
 };
 use tari_shutdown::ShutdownSignal;
@@ -79,6 +78,7 @@ struct PeerPingPong {
 
 pub struct MonitorPeersService {
     comms: ConnectivityRequester,
+    connectivity_events: ConnectivityEventRx,
     liveness_handle: LivenessHandle,
     shutdown_signal: ShutdownSignal,
     auto_ping_interval: Duration,
@@ -92,6 +92,7 @@ impl MonitorPeersService {
         auto_ping_interval: Duration,
     ) -> Self {
         Self {
+            connectivity_events: comms.get_event_subscription(),
             comms,
             liveness_handle,
             shutdown_signal,
@@ -105,8 +106,6 @@ impl MonitorPeersService {
     #[allow(clippy::too_many_lines)]
     pub async fn run(mut self) {
         let mut interval_timer = time::interval(self.auto_ping_interval.saturating_mul(10));
-        let liveness_events = self.liveness_handle.get_event_stream();
-        pin_mut!(liveness_events);
 
         let mut peer_liveness_stats: HashMap<NodeId, PeerLiveness<Stats, 7>> = HashMap::new();
 
@@ -117,6 +116,14 @@ impl MonitorPeersService {
                 biased;
                 _ = self.shutdown_signal.wait() => {
                     break;
+                }
+
+                // Never `Closed`: `self.comms` holds a sender for this channel
+                event = self.connectivity_events.recv() => {
+                    match event {
+                        Ok(event) => remove_disconnected_peer_stats(&mut peer_liveness_stats, &event),
+                        Err(err) => debug!(target: LOG_TARGET, "Monitor peers connectivity event stream error: {err}"),
+                    }
                 }
 
                 _ = interval_timer.tick() => {
@@ -160,6 +167,8 @@ impl MonitorPeersService {
                         }
                     }
 
+                    // Subscribe per round so that events from the idle gap between rounds are not replayed
+                    let mut liveness_events = self.liveness_handle.get_event_stream();
                     let mut peer_ping_pongs = match self.liveness_handle
                         .send_pings(active_peer_node_ids.clone())
                         .await
@@ -190,11 +199,10 @@ impl MonitorPeersService {
                             }
 
                             event = liveness_events.recv() => {
-                                let event_str = format!("{event:?}");
                                 match event {
                                     Ok(arc_event) => {
                                         if let LivenessEvent::ReceivedPong(pong) = &*arc_event {
-                                            if let Some(ping_pong) = peer_ping_pongs.iter_mut().find(|p| p.expected_nonce == pong.nonce) {
+                                            if let Some(ping_pong) = peer_ping_pongs.iter_mut().find(|p| p.expected_nonce == pong.nonce && p.node_id == pong.node_id) {
                                                 ping_pong.received_nonce = Some(pong.nonce);
                                             }
                                             if peer_ping_pongs.iter().all(|p| p.received_nonce.is_some()) {
@@ -205,11 +213,8 @@ impl MonitorPeersService {
                                     Err(RecvError::Closed) => {
                                         return;
                                     },
-                                    Err(ref e) => {
-                                        debug!(
-                                            target: LOG_TARGET,
-                                            "Liveness event error: {event_str:?} ({e})"
-                                        );
+                                    Err(e) => {
+                                        debug!(target: LOG_TARGET, "Liveness event error: {e}");
                                     },
                                 }
                             },
@@ -237,6 +242,15 @@ impl MonitorPeersService {
                 },
             }
         }
+    }
+}
+
+fn remove_disconnected_peer_stats(
+    peer_liveness_stats: &mut HashMap<NodeId, PeerLiveness<Stats, 7>>,
+    event: &ConnectivityEvent,
+) {
+    if let ConnectivityEvent::PeerDisconnected(node_id, _) | ConnectivityEvent::PeerBanned(node_id) = event {
+        peer_liveness_stats.remove(node_id);
     }
 }
 
@@ -340,7 +354,89 @@ mod test {
     use tokio::sync::broadcast;
 
     use super::*;
-    use crate::services::liveness::{LivenessRequest, LivenessResponse};
+    use crate::services::liveness::{LivenessRequest, LivenessResponse, Metadata, PingPongEvent};
+
+    /// Runs the monitor against one outbound peer that answers every ping with a pong claiming to be from
+    /// `pong_from` (or itself), and returns how many times the peer connection was disconnected.
+    async fn disconnects_after_rounds_with_pong_from(pong_from: Option<NodeId>) -> usize {
+        let (connectivity, connectivity_mock) = create_connectivity_mock();
+        let connectivity_state = connectivity_mock.get_shared_state();
+        connectivity_mock.spawn();
+
+        let (_, _, outbound_conn, outbound_conn_state) = new_peer_connection_mock_pair().await;
+        connectivity_state.add_active_connection(outbound_conn).await;
+
+        let (sender, mut receiver) = reply_channel::unbounded();
+        let (publisher, _) = broadcast::channel(10);
+        let liveness_handle = LivenessHandle::new(sender, publisher.clone());
+        let ping_rounds = Arc::new(AtomicUsize::new(0));
+        let ping_rounds_task = ping_rounds.clone();
+        tokio::spawn(async move {
+            while let Some(req_ctx) = receiver.next().await {
+                let (req, reply) = req_ctx.split();
+                if let LivenessRequest::SendPings(node_ids) = req {
+                    let nonces = (0..node_ids.len() as u64).collect();
+                    reply.send(Ok(LivenessResponse::Ok(Some(nonces)))).unwrap();
+                    for (nonce, node_id) in (0u64..).zip(node_ids) {
+                        let node_id = pong_from.clone().unwrap_or(node_id);
+                        let pong = PingPongEvent::new(node_id, None, Metadata::new(), nonce);
+                        let _result = publisher.send(Arc::new(LivenessEvent::ReceivedPong(Box::new(pong))));
+                    }
+                    ping_rounds_task.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+
+        let shutdown = Shutdown::new();
+        let service = MonitorPeersService::new(
+            connectivity,
+            liveness_handle,
+            shutdown.to_signal(),
+            Duration::from_millis(15),
+        );
+        let join_handle = tokio::spawn(service.run());
+
+        // Three unanswered rounds cull the peer; the 5th round starting means the 4th was evaluated
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ping_rounds.load(Ordering::SeqCst) < 5 {
+                time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        shutdown.trigger();
+        tokio::time::timeout(Duration::from_secs(2), join_handle)
+            .await
+            .unwrap()
+            .unwrap();
+        outbound_conn_state.call_count()
+    }
+
+    #[tokio::test]
+    async fn monitor_matches_pong_by_nonce_and_node_id() {
+        assert_eq!(disconnects_after_rounds_with_pong_from(None).await, 0);
+        let other = NodeId::from_key(&tari_comms::types::CommsPublicKey::default());
+        assert!(disconnects_after_rounds_with_pong_from(Some(other)).await > 0);
+    }
+
+    #[test]
+    fn peer_disconnect_prunes_monitor_stats() {
+        let disconnected = NodeId::from_key(&tari_comms::types::CommsPublicKey::default());
+        let banned = NodeId::default();
+        let mut stats = HashMap::new();
+        stats.insert(disconnected.clone(), PeerLiveness::new());
+        stats.insert(banned.clone(), PeerLiveness::new());
+
+        remove_disconnected_peer_stats(&mut stats, &ConnectivityEvent::PeerConnectFailed(banned.clone()));
+        assert_eq!(stats.len(), 2);
+        remove_disconnected_peer_stats(
+            &mut stats,
+            &ConnectivityEvent::PeerDisconnected(disconnected, Minimized::No),
+        );
+        remove_disconnected_peer_stats(&mut stats, &ConnectivityEvent::PeerBanned(banned));
+        assert!(stats.is_empty());
+    }
 
     #[tokio::test]
     async fn shutdown_during_pong_wait_does_not_cull_peer() {

@@ -58,8 +58,19 @@ impl Metadata {
     }
 }
 
+/// Keeps only the known metadata keys, so a peer cannot have arbitrary entries forwarded to liveness subscribers.
 impl From<HashMap<i32, Vec<u8>>> for Metadata {
-    fn from(inner: HashMap<i32, Vec<u8>>) -> Self {
+    fn from(mut inner: HashMap<i32, Vec<u8>>) -> Self {
+        inner.retain(|key, _| {
+            let known = matches!(
+                MetadataKey::try_from(*key),
+                Ok(MetadataKey::ChainMetadata | MetadataKey::ContactsLiveness)
+            );
+            if !known {
+                trace!(target: LOG_TARGET, "Dropping unknown liveness metadata key {key}");
+            }
+            known
+        });
         Self { inner }
     }
 }
@@ -221,6 +232,12 @@ impl LivenessState {
 
     pub fn failed_pings_iter(&self) -> impl Iterator<Item = (&NodeId, &usize)> {
         self.failed_pings.iter()
+    }
+
+    /// Forgets the latency and failed ping count of a peer that is no longer connected.
+    pub fn remove_peer(&mut self, node_id: &NodeId) {
+        self.peer_latency.remove(node_id);
+        self.failed_pings.remove(node_id);
     }
 
     pub fn clear_failed_pings(&mut self, node_ids: &[NodeId]) {
