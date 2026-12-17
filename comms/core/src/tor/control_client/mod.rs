@@ -21,8 +21,10 @@
 // USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 mod client;
-pub(super) use client::read_cookie_file_hex;
+pub(super) use client::read_cookie_file;
 pub use client::{Authentication, TorControlPortClient};
+#[cfg(test)]
+pub(super) use client::{SAFECOOKIE_CLIENT_KEY, SAFECOOKIE_SERVER_KEY, safecookie_hmac};
 
 mod error;
 pub use error::TorClientError;

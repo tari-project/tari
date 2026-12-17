@@ -44,7 +44,7 @@ impl TorControlEvent {
     pub fn try_from_response(resp: &ResponseLine) -> Result<Self, ControlEventError> {
         debug_assert!(resp.is_event());
 
-        let mut parts = resp.value.splitn(2, ' ');
+        let mut parts = resp.value.splitn(2, char::is_whitespace);
         let event_type = parts.next().ok_or(ControlEventError::EmptyResponse)?;
 
         match event_type {
@@ -57,7 +57,40 @@ impl TorControlEvent {
                     _ => Err(ControlEventError::InvalidEventData),
                 }
             },
-            s => Ok(TorControlEvent::Unsupported(s.to_owned())),
+            // Only the (truncated) name is kept, so a large event body cannot pile up in event channels.
+            s => Ok(TorControlEvent::Unsupported(s.chars().take(64).collect())),
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::tor::control_client::response::EVENT_CODE;
+
+    #[test]
+    fn unsupported_event_keeps_only_a_short_name() {
+        let resp = ResponseLine {
+            value: format!("{}\n{}", "A".repeat(512 * 1024), "B".repeat(512 * 1024)),
+            code: EVENT_CODE,
+            has_more: false,
+            is_multiline: true,
+        };
+        let event = TorControlEvent::try_from_response(&resp).unwrap();
+        assert!(matches!(event, TorControlEvent::Unsupported(name) if name == "A".repeat(64)));
+    }
+
+    #[test]
+    fn network_liveness_events_are_parsed() {
+        let resp = ResponseLine {
+            value: "NETWORK_LIVENESS UP".to_string(),
+            code: EVENT_CODE,
+            has_more: false,
+            is_multiline: false,
+        };
+        assert!(matches!(
+            TorControlEvent::try_from_response(&resp).unwrap(),
+            TorControlEvent::NetworkLivenessUp
+        ));
     }
 }
