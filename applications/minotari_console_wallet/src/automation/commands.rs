@@ -346,6 +346,7 @@ pub async fn register_validator_node(
     validator_node_signature: CompressedSignature,
     validator_node_claim_public_key: CompressedPublicKey,
     sidechain_deployment_key: Option<PrivateKey>,
+    min_epoch: VnEpoch,
     epoch: VnEpoch,
     selection_criteria: UtxoSelectionCriteria,
     fee_per_gram: MicroMinotari,
@@ -358,6 +359,7 @@ pub async fn register_validator_node(
             validator_node_signature,
             validator_node_claim_public_key,
             sidechain_deployment_key,
+            min_epoch,
             epoch,
             selection_criteria,
             fee_per_gram,
@@ -2543,6 +2545,7 @@ pub async fn command_runner(
                             args.sidechain_deployment_key.first().expect("Already checked"),
                         )?)
                     },
+                    args.min_epoch,
                     args.epoch,
                     UtxoSelectionCriteria::default(),
                     MicroMinotari::from(config.fee_per_gram),

@@ -289,10 +289,12 @@ impl Cursor<'_> {
     fn sidechain_feature(&mut self) -> Result<(SideChainKind, Option<[u8; 32]>), MetadataPreimageError> {
         let (kind, key) = match self.u8()? {
             0 => {
-                // `ValidatorNodeRegistration`: signature (public key, signature), claim public key, max epoch.
+                // `ValidatorNodeRegistration`: signature (public key, signature), claim public key, max epoch, min
+                // epoch.
                 let key = self.public_key()?;
                 self.signature()?;
                 self.public_key()?;
+                self.u64()?;
                 self.u64()?;
                 (SideChainKind::ValidatorNodeRegistration, Some(key))
             },
@@ -393,6 +395,7 @@ mod test {
         out.extend(key(0x52));
         out.extend(key(0x53));
         out.extend_from_slice(&9u64.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
         out.push(0);
         out
     }

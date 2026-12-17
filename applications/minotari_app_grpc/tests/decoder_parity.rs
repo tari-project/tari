@@ -1321,6 +1321,7 @@ fn side_chain_samples() -> Vec<Sample> {
         data: SideChainFeatureData::ValidatorNodeRegistration(Box::new(ValidatorNodeRegistration::new(
             ValidatorNodeSignature::new(random_public_key(), signature()),
             random_public_key(),
+            VnEpoch(3),
             VnEpoch(10),
         ))),
         sidechain_id: sidechain_id.clone(),

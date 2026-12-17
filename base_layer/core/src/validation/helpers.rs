@@ -304,6 +304,13 @@ pub fn check_validator_node_registration<B: BlockchainBackend>(
             current_epoch,
         });
     }
+    if current_epoch < vn_reg.min_epoch() {
+        return Err(ValidationError::ValidatorNodeRegistrationMinEpoch {
+            public_key: vn_reg.public_key().to_string(),
+            min_epoch: vn_reg.min_epoch(),
+            current_epoch,
+        });
+    }
 
     if db.validator_node_exists(
         sidechain_features.sidechain_public_key(),

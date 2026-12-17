@@ -60,7 +60,7 @@ pub(crate) use work::{OutputHashCache, WorkMeter};
 mod macros;
 
 #[cfg(test)]
-mod test;
+pub(crate) mod test;
 
 use borsh::BorshDeserialize;
 use tari_crypto::hash_domain;

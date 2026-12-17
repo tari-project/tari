@@ -162,6 +162,12 @@ pub enum ValidationError {
         current_epoch: VnEpoch,
         max_epoch: VnEpoch,
     },
+    #[error("Validator registration {public_key} invalid: min epoch {min_epoch} > current epoch {current_epoch}")]
+    ValidatorNodeRegistrationMinEpoch {
+        public_key: String,
+        current_epoch: VnEpoch,
+        min_epoch: VnEpoch,
+    },
     #[error("{output_type} output rule disallows the spend: {details}")]
     OutputSpendRuleDisallow { output_type: OutputType, details: String },
     #[error("Output type '{output_type}' does not match sidechain data")]
@@ -233,6 +239,7 @@ impl ValidationError {
             err @ ValidationError::ValidatorNodeExitActivationEpochMismatch { .. } |
             err @ ValidationError::ValidatorNodeExitNotPermitted |
             err @ ValidationError::ValidatorNodeRegistrationMaxEpoch { .. } |
+            err @ ValidationError::ValidatorNodeRegistrationMinEpoch { .. } |
             err @ ValidationError::OutputTypeNotMatchSidechainData { .. } |
             err @ ValidationError::AggregatedBodyValidationError(_) |
             err @ ValidationError::CuckarooPowError(_) |

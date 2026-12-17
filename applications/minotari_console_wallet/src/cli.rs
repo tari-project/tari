@@ -698,7 +698,11 @@ pub struct RegisterValidatorNodeArgs {
     #[clap(long, value_parser = parse_hex, required = true)]
     pub validator_node_signature: Vec<Vec<u8>>,
     pub validator_node_claim_public_key: UniPublicKey,
+    /// The max epoch the validator node signed
     pub epoch: VnEpoch,
+    /// The min epoch the validator node signed
+    #[clap(long)]
+    pub min_epoch: VnEpoch,
     #[clap(long, value_parser = parse_hex, required = false)]
     pub sidechain_deployment_key: Vec<Vec<u8>>,
     #[clap(short, long, default_value = "Registering VN")]

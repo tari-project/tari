@@ -51,6 +51,13 @@ hash_domain!(
     0
 );
 
+// Hash domain of the challenge a sidechain id's knowledge proof signs
+hash_domain!(
+    SideChainIdHashDomain,
+    "com.tari.base_layer.core.transactions.side_chain.sidechain_id",
+    1
+);
+
 hash_domain!(KeyManagerDomain, "com.tari.base_layer.key_manager", 1);
 
 hash_domain!(

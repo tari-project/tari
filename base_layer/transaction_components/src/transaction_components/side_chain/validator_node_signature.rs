@@ -41,12 +41,14 @@ impl ValidatorNodeSignature {
 
     /// Signs a validator node registration. `network` is the network byte (`Network::as_byte`) of the chain the
     /// registration is intended for; it is part of the signed message so that the signature cannot be replayed on
-    /// another network.
+    /// another network. The registration is only valid from `min_epoch` to `max_epoch`, which bounds how long a copy
+    /// of it can be replayed.
     pub fn sign_for_registration(
         private_key: &PrivateKey,
         network: u8,
         sidechain_pk: Option<&CompressedPublicKey>,
         claim_public_key: &CompressedPublicKey,
+        min_epoch: VnEpoch,
         max_epoch: VnEpoch,
     ) -> Self {
         let (secret_nonce, public_nonce) = CompressedPublicKey::random_keypair(&mut rand::rng());
@@ -57,6 +59,7 @@ impl ValidatorNodeSignature {
             &public_nonce,
             sidechain_pk,
             claim_public_key,
+            min_epoch,
             max_epoch,
         );
         let signature = UncompressedSignature::sign_raw_uniform(private_key, secret_nonce, &message)
@@ -102,6 +105,7 @@ impl ValidatorNodeSignature {
         public_nonce: &CompressedPublicKey,
         sidechain_pk: Option<&CompressedPublicKey>,
         claim_public_key: &CompressedPublicKey,
+        min_epoch: VnEpoch,
         max_epoch: VnEpoch,
     ) -> [u8; 64] {
         validator_registration_hasher(network)
@@ -110,6 +114,7 @@ impl ValidatorNodeSignature {
             .chain(&sidechain_pk)
             .chain(claim_public_key)
             .chain(&max_epoch)
+            .chain(&min_epoch)
             .finalize_into_array()
     }
 
@@ -135,6 +140,7 @@ impl ValidatorNodeSignature {
         network: u8,
         sidechain_pk: Option<&CompressedPublicKey>,
         claim_public_key: &CompressedPublicKey,
+        min_epoch: VnEpoch,
         max_epoch: VnEpoch,
     ) -> bool {
         let message = Self::construct_registration_signature_message(
@@ -143,6 +149,7 @@ impl ValidatorNodeSignature {
             self.signature.get_compressed_public_nonce(),
             sidechain_pk,
             claim_public_key,
+            min_epoch,
             max_epoch,
         );
         match (self.signature.to_schnorr_signature(), self.public_key.to_public_key()) {
@@ -194,9 +201,19 @@ mod test {
     fn registration_signature_is_bound_to_the_network() {
         let sk = PrivateKey::random(&mut rand::rng());
         let claim = CompressedPublicKey::from_secret_key(&sk);
-        let sig = ValidatorNodeSignature::sign_for_registration(&sk, IGOR, None, &claim, VnEpoch(5));
-        assert!(sig.is_valid_registration_signature_for(IGOR, None, &claim, VnEpoch(5)));
-        assert!(!sig.is_valid_registration_signature_for(LOCALNET, None, &claim, VnEpoch(5)));
+        let sig = ValidatorNodeSignature::sign_for_registration(&sk, IGOR, None, &claim, VnEpoch(1), VnEpoch(5));
+        assert!(sig.is_valid_registration_signature_for(IGOR, None, &claim, VnEpoch(1), VnEpoch(5)));
+        assert!(!sig.is_valid_registration_signature_for(LOCALNET, None, &claim, VnEpoch(1), VnEpoch(5)));
+    }
+
+    #[test]
+    fn registration_signature_is_bound_to_the_min_epoch() {
+        let sk = PrivateKey::random(&mut rand::rng());
+        let claim = CompressedPublicKey::from_secret_key(&sk);
+        let sig = ValidatorNodeSignature::sign_for_registration(&sk, IGOR, None, &claim, VnEpoch(3), VnEpoch(5));
+        assert!(sig.is_valid_registration_signature_for(IGOR, None, &claim, VnEpoch(3), VnEpoch(5)));
+        assert!(!sig.is_valid_registration_signature_for(IGOR, None, &claim, VnEpoch(2), VnEpoch(5)));
+        assert!(!sig.is_valid_registration_signature_for(IGOR, None, &claim, VnEpoch(0), VnEpoch(5)));
     }
 
     #[test]
@@ -214,9 +231,9 @@ mod test {
         // labels ("vn_registration" vs "vn_exit") separate them regardless of the remaining fields.
         let sk = PrivateKey::random(&mut rand::rng());
         let claim = CompressedPublicKey::default();
-        let reg = ValidatorNodeSignature::sign_for_registration(&sk, IGOR, None, &claim, VnEpoch(5));
+        let reg = ValidatorNodeSignature::sign_for_registration(&sk, IGOR, None, &claim, VnEpoch(0), VnEpoch(5));
         assert!(!reg.is_valid_exit_signature_for(IGOR, None, VnEpoch(0), VnEpoch(5)));
         let exit = ValidatorNodeSignature::sign_for_exit(&sk, IGOR, None, VnEpoch(0), VnEpoch(5));
-        assert!(!exit.is_valid_registration_signature_for(IGOR, None, &claim, VnEpoch(5)));
+        assert!(!exit.is_valid_registration_signature_for(IGOR, None, &claim, VnEpoch(0), VnEpoch(5)));
     }
 }

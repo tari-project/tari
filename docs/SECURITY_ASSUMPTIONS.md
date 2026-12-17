@@ -348,6 +348,34 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
 - **Where:** `base_layer/transaction_components` (`transaction_builder`, `multisig`), `base_layer/wallet`.
 - **Recorded:** 2026-11-25.
 
+### A-CLOCK-01: A base node's clock is within one future time limit of honest peers
+
+- **Assumption:** A base node measures the future time limit (FTL) for block timestamps from its own clock, and its
+  ban decisions for that check rely on the clock being no more than one FTL offset (540 s on mainnet) behind the
+  clocks of honest peers. Keeping the clock right is the operator's responsibility.
+- **What that means:** A block that is beyond the limit by at most one more FTL offset is put down to clock skew: it
+  is refused but not recorded as bad, a peer that relayed it once is not banned, and a sync peer that served its
+  header is banned for the short period only. A node whose clock is further behind than that refuses blocks the network
+  accepts, issues the long ban to the peers that send them, and falls out of sync until its clock is corrected.
+- **Not covered:** A peer must not be able to change a node's view of the time. A block that is refused and not
+  recorded as bad must not be resent without cost. A timestamp further ahead than the margin keeps the long ban.
+  Inside the margin the node remembers the refused hash until the timestamp is within the limit (at most one FTL
+  offset): in that time a copy from any peer is dropped before the proof of work check, reconciliation and
+  `add_block`. The memory is bounded (32 hashes, 64 senders each), and its bounds are part of this entry:
+  - Nothing is evicted. A hash is only forgotten once its timestamp is within the limit.
+  - While 32 hashes are held, a further block within the margin is not remembered. It is dropped after the
+    minimum-difficulty proof of work check, without being validated and without a ban, however often it is sent. Each
+    copy costs the node that check; a block below the minimum difficulty keeps the long ban. This includes a block
+    whose parent the node does not hold, which would otherwise have been kept as an orphan.
+  - Resends are only tracked for the first 64 senders of a hash. One of them that sends the hash a second time gets
+    the short ban. A later sender is not remembered and is never banned for resending; its copies are dropped before
+    the proof of work check like any other.
+
+  The check itself is not relaxed: a block beyond the limit on the local clock is never accepted.
+- **Where:** `base_layer/core` (`validation/header`, `base_node/comms_interface`, `base_node/sync/header_sync`),
+  `base_layer/transaction_components` (`ConsensusConstants::ftl`, `ftl_clock_skew_limit`).
+- **Recorded:** 2026-11-24, pull request #8383.
+
 ### A-CONSENSUS-01: Nodes trust the pre-fork checkpoints and target caps shipped with the release
 
 - **Assumption:** On MainNet and Esmeralda, the base node accepts a chain below the derived Monero coinbase activation
@@ -404,6 +432,73 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
 - **Where:** `applications/minotari_app_utilities` (`identity_management`), `applications/minotari_node`,
   `applications/minotari_peer_sync`.
 - **Recorded:** 2026-12-14.
+
+### A-TOR-01: The Tor control port the node is configured with is the operator's Tor
+
+- **Assumption:** The Tor control server at `tor.control_address` is the operator's own Tor, normally reached over
+  loopback TCP. (`/unix` addresses pass the loopback check, but the control client cannot dial them yet.) The node
+  sends it `ADD_ONION` with the onion service private key in plaintext and, at startup, takes the SOCKS address from
+  it. Whenever the control address is not loopback (for example Tor in a separate container), the operator also
+  vouches for the network path to it: such addresses are allowed by default and log a warning at startup, and
+  `tor.allow_non_loopback_control_address = false` refuses them. The node only authenticates the server with
+  SAFECOOKIE against a cookie the server cannot choose: `cookie=@<path>` or `cookie=<hex>`.
+- **What that means:** In every other mode, whoever answers on the control port is trusted: password authentication
+  (including the libtor default on unix, a password on a loopback TCP port that is probed and then bound, so another
+  process can take the port in between), `none`, and the first contact under `auto`. That party learns the onion
+  private key, can supply the SOCKS address at startup, and on a first run (no persisted Tor identity) the key it
+  generates through `ADD_ONION` is the one the node persists. `auto` is trust on first use at every process start,
+  because the pinned method is held in memory only. A pinned `none` (configured, or `auto` detecting `NULL`) also
+  trusts whoever answers on every reconnect: the node sends a bare `AUTHENTICATE` and then `ADD_ONION` with the
+  persisted key. Even with the cookie path checks below, a process holding the port can name the legitimate cookie of
+  another Tor instance that the node user can read and relay the SAFECOOKIE exchange to that Tor, since SAFECOOKIE has
+  no channel binding. The same relay works against an explicit `cookie=@<path>` if the real Tor is reachable on
+  another control endpoint at the same time. Operators who need the server authenticated should set `cookie=@<path>`
+  and make sure the configured control port is the only one the matching Tor exposes. On Windows only the cookie path
+  as given is checked: there are no directory checks and intermediate directory symlinks are followed, so Windows
+  operators who need this should also set `cookie=@<path>`. Moving libtor to a unix-socket control port with cookie
+  authentication is a known follow-up; it also needs the control client to support unix sockets.
+- **Not covered:** Cookie bytes are never sent over the control connection: cookie authentication is SAFECOOKIE only,
+  and a server whose `SERVERHASH` does not prove it knows the cookie is refused before `AUTHENTICATE`. `auto` does
+  not fall back to plain `COOKIE` or `HASHEDPASSWORD`, and reads a server-named cookie file only if the path is
+  absolute (not a Windows UNC or device path), is not a symlink, is named `control_auth_cookie` or
+  `control.authcookie`, and is a regular file of exactly 32 bytes. On unix the path is canonicalised and the canonical
+  path is what is read and pinned, so a later change to an intermediate symlink cannot redirect it. The cookie's
+  directory must not be writable by group or others, and every ancestor directory must be owned by root or by the
+  cookie file's owner and may be writable by group or others only if it is sticky (like `/tmp`). After the first
+  successful authentication the detected method is pinned; when it is SAFECOOKIE, a process that takes over the port
+  after a Tor restart cannot make the node re-detect, read a new path or send `ADD_ONION` to it. Startup gives up if
+  the control port does not complete authentication within 60 seconds. Control-port replies are bounded: 64 KiB per
+  line and 1 MiB per reply, whether a `250+` body or a run of `250-` lines, with every line (empty ones included)
+  charged a fixed overhead. A reply over the limit drops the connection. At most 4 replies are queued for the client
+  (reading pauses when the queue is full), and events keep only a short name, so one connection holds a few MiB of
+  reply data at most (the queued replies, one being assembled and the one the client is reading) and the server
+  cannot exhaust memory before it is authenticated. Malformed lines are logged truncated. Credentials and onion keys
+  are redacted from trace logs. A control password containing CR or LF is rejected, so it cannot inject control
+  commands.
+- **Where:** `comms/core/src/tor`, `base_layer/p2p` (`tor_authentication.rs`, `transport.rs`, `initialization.rs`),
+  `infrastructure/libtor`.
+- **Recorded:** 2026-12-14, in the pull request that added SAFECOOKIE and pinned Tor control authentication.
+
+### A-SIDECHAIN-01: A sidechain id proof shows knowledge of the sidechain key, not consent to one output
+
+- **Assumption:** The knowledge proof in a sidechain feature's `SideChainId` shows that whoever made it knew the
+  sidechain private key, for that feature's message: the validator node public key for a registration or exit, the
+  claim public key for a burn, and the template's signature message for a template registration. For registrations,
+  exits and template registrations the proof is also bound to the feature type and the network. Base layer consensus
+  checks only that. Sidechains that need consent to a particular output are trusted to check it themselves.
+- **What that means:** A proof can be copied, unchanged, onto another output with the same feature type, network and
+  message: a new registration or exit by the same validator node key, or a new burn to the same claim key. In this
+  release a burn's proof is the legacy form, a Schnorr signature over the claim public key bytes that is bound to
+  neither the feature type nor the network. Any legacy-format proof over the same key bytes therefore verifies on a
+  burn, as it did before the bound proof was introduced: for example an old-format registration or exit proof for a
+  validator node key equal to the burn's claim key, or a burn proof from another network. Burns move to the bound
+  proof at a scheduled fork, because nodes of earlier releases reject it.
+- **Not covered:** For registrations, exits and template registrations: a proof made for one feature type verifying
+  for another, a proof verifying on a network it was not made for, or a legacy-format proof being accepted. For all
+  feature types: anyone without the sidechain private key producing a proof that verifies.
+- **Where:** `base_layer/transaction_components` (`side_chain/sidechain_feature.rs`, `output_features.rs`,
+  `validation/aggregate_body`).
+- **Recorded:** 2026-12-15.
 
 ## Withdrawn entries
 
