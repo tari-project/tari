@@ -19,12 +19,12 @@
 //  SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
 //  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 //  USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-use std::{io, iter, mem};
+use std::{io, io::Cursor, iter, mem};
 
 use log::*;
 use monero::{
     VarInt,
-    blockdata::transaction::{ExtraField, RawExtraField, SubField},
+    blockdata::transaction::{ExtraField, RawExtraField, SubField, TxOut},
     consensus,
     consensus::{
         Decodable,
@@ -45,6 +45,7 @@ use tari_utilities::hex::HexError;
 use tiny_keccak::{Hasher, Keccak};
 
 use super::{
+    bounded_decode::{ErrorFn, check_count_fits, decode_coinbase_inputs, decode_prefix_component, skip_counted},
     error::MergeMineError,
     fixed_array::FixedByteArray,
     merkle_tree::{create_merkle_proof, expected_branch_len, tree_hash},
@@ -525,9 +526,50 @@ pub fn extract_aux_merkle_root_from_block(monero: &monero::Block) -> Result<Opti
 pub fn deserialize_monero_block_from_hex<T>(data: T) -> Result<monero::Block, MergeMineError>
 where T: AsRef<[u8]> {
     let bytes = hex::decode(data).map_err(|_| HexError::HexConversionError {})?;
+    check_monero_block_blob(&bytes)?;
     let obj = consensus::deserialize::<monero::Block>(&bytes)
         .map_err(|e| MergeMineError::ValidationError(format!("blocktemplate blob invalid: {e}")))?;
     Ok(obj)
+}
+
+/// Walks a Monero block blob without reserving memory from any count in it, so `consensus::deserialize` is only
+/// handed blobs whose every list fits in the bytes supplied. Requiring the miner transaction to have the coinbase
+/// shape (one `Gen` input, null RingCT) keeps monero's nested list decoders out of reach.
+fn check_monero_block_blob(bytes: &[u8]) -> Result<(), MergeMineError> {
+    const MIN_TX_OUT_SIZE: u64 = 34;
+    const TX_HASH_SIZE: u64 = 32;
+    let err: ErrorFn = |e| MergeMineError::ValidationError(format!("blocktemplate blob invalid: {e}"));
+    let mut cursor = Cursor::new(bytes);
+    decode_prefix_component::<monero::BlockHeader>(&mut cursor, "header", err)?;
+    let version = decode_prefix_component::<VarInt>(&mut cursor, "miner tx version", err)?.0;
+    if version != 1 && version != 2 {
+        return Err(err(format!("miner tx version must be 1 or 2, but was {version}")));
+    }
+    decode_prefix_component::<VarInt>(&mut cursor, "unlock time", err)?;
+    decode_coinbase_inputs(&mut cursor, err)?;
+    let outputs = decode_prefix_component::<VarInt>(&mut cursor, "outputs", err)?.0;
+    check_count_fits(&cursor, outputs, MIN_TX_OUT_SIZE, "outputs", err)?;
+    for _ in 0..outputs {
+        decode_prefix_component::<TxOut>(&mut cursor, "output", err)?;
+    }
+    skip_counted(&mut cursor, 1, "extra", err)?;
+    if version == 2 {
+        let rct_type = decode_prefix_component::<u8>(&mut cursor, "rct type", err)?;
+        if rct_type != 0 {
+            return Err(err(format!(
+                "a coinbase must have a null rct type (0x00), but it was {rct_type:#04x}"
+            )));
+        }
+    }
+    skip_counted(&mut cursor, TX_HASH_SIZE, "tx hashes", err)?;
+    let consumed = usize::try_from(cursor.position()).unwrap_or(usize::MAX);
+    if consumed != bytes.len() {
+        return Err(err(format!(
+            "the block ends after {consumed} bytes but {} bytes were supplied",
+            bytes.len()
+        )));
+    }
+    Ok(())
 }
 
 /// Serializes the given Monero block into a hex-encoded string
@@ -2896,6 +2938,186 @@ mod test {
             // Truncate, often mid sub-field.
             bytes.truncate(target_len);
             assert_parse_matches_monero(&RawExtraField(bytes));
+        }
+    }
+
+    mod block_blob_check {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+        use super::*;
+
+        const GEN_INPUT: &[u8] = &[0x01, 0xff, 0x00];
+
+        /// A default header, then a miner tx with version `version`, unlock time 0 and the given encoded parts, then
+        /// `tail` (the rct type for v2, then `tx_hashes`).
+        fn blob(version: u8, inputs: &[u8], outputs: &[u8], extra: &[u8], tail: &[u8]) -> Vec<u8> {
+            [
+                consensus::serialize(&monero::Block::default().header),
+                vec![version, 0x00],
+                inputs.to_vec(),
+                outputs.to_vec(),
+                extra.to_vec(),
+                tail.to_vec(),
+            ]
+            .concat()
+        }
+
+        /// `count` followed by `actual` `ToKey` outputs.
+        fn outputs(count: u8, actual: usize) -> Vec<u8> {
+            let mut bytes = vec![count];
+            for _ in 0..actual {
+                bytes.extend([0x00, 0x02]);
+                bytes.extend([0x07u8; 32]);
+            }
+            bytes
+        }
+
+        /// `count` followed by `actual` tx hashes.
+        fn tx_hashes(count: u8, actual: usize) -> Vec<u8> {
+            [vec![count], vec![0x09u8; 32usize.saturating_mul(actual)]].concat()
+        }
+
+        fn honest_blobs() -> Vec<Vec<u8>> {
+            vec![
+                hex::decode(TEST_BLOCK_TEMPLATE_BLOB).unwrap(),
+                hex::decode("0c0c94debaf805beb3489c722a285c092a32e7c6893abfc7d069699c8326fc3445a749c5276b6200000000029b892201ffdf882201b699d4c8b1ec020223df524af2a2ef5f870adb6e1ceb03a475c39f8b9ef76aa50b46ddd2a18349402b012839bfa19b7524ec7488917714c216ca254b38ed0424ca65ae828a7c006aeaf10208f5316a7f6b99cca60000").unwrap(),
+                blob(2, GEN_INPUT, &outputs(1, 1), &[0x00], &[&[0x00][..], &tx_hashes(0, 0)].concat()),
+                blob(2, GEN_INPUT, &outputs(0, 0), &[0x02, 0xaa, 0xbb], &[&[0x00][..], &tx_hashes(3, 3)].concat()),
+                blob(1, GEN_INPUT, &outputs(2, 2), &[0x01, 0xaa], &tx_hashes(1, 1)),
+                blob(1, GEN_INPUT, &outputs(1, 1), &[0x00], &tx_hashes(0, 0)),
+            ]
+        }
+
+        fn has_coinbase_shape(block: &monero::Block) -> bool {
+            let prefix = &block.miner_tx.prefix;
+            let shape_rct = match prefix.version.0 {
+                1 => true,
+                2 => block.miner_tx.rct_signatures.sig.as_ref().map(|s| s.rct_type) == Some(RctType::Null),
+                _ => false,
+            };
+            shape_rct && prefix.inputs.len() == 1 && matches!(prefix.inputs[0], TxIn::Gen { .. })
+        }
+
+        fn assert_rejected(bytes: &[u8]) {
+            let err = deserialize_monero_block_from_hex(hex::encode(bytes)).unwrap_err();
+            assert!(
+                matches!(&err, MergeMineError::ValidationError(m) if m.starts_with("blocktemplate blob invalid: ")),
+                "{err}"
+            );
+        }
+
+        #[test]
+        fn honest_blobs_decode_as_monero_does() {
+            for bytes in honest_blobs() {
+                let expected = deserialize::<monero::Block>(&bytes).unwrap();
+                assert_eq!(
+                    deserialize_monero_block_from_hex(hex::encode(&bytes)).unwrap(),
+                    expected
+                );
+            }
+        }
+
+        #[test]
+        fn non_coinbase_shapes_are_rejected() {
+            let outs = outputs(1, 1);
+            let v2_tail = [&[0x00][..], &tx_hashes(0, 0)].concat();
+            // Two inputs, zero inputs, a `ToKey` input.
+            assert_rejected(&blob(2, &[0x02, 0xff, 0x00, 0xff, 0x00], &outs, &[0x00], &v2_tail));
+            assert_rejected(&blob(2, &[0x00], &outs, &[0x00], &v2_tail));
+            assert_rejected(&blob(
+                2,
+                &[0x01, 0x02, 0x00, 0x01, 0x02, 0x00],
+                &outs,
+                &[0x00],
+                &v2_tail,
+            ));
+            for version in [0, 3] {
+                assert_rejected(&blob(version, GEN_INPUT, &outs, &[0x00], &v2_tail));
+            }
+            for rct_type in 0x01..=0x06 {
+                assert_rejected(&blob(
+                    2,
+                    GEN_INPUT,
+                    &outs,
+                    &[0x00],
+                    &[&[rct_type][..], &tx_hashes(0, 0)].concat(),
+                ));
+            }
+        }
+
+        #[test]
+        fn counts_one_above_what_fits_are_rejected() {
+            let v2_tail = [&[0x00][..], &tx_hashes(0, 0)].concat();
+            // One output plus three trailing bytes leaves room for one 34-byte output, not two.
+            assert_rejected(&blob(2, GEN_INPUT, &outputs(2, 1), &[0x00], &v2_tail));
+            // Three extra bytes plus the two byte tail.
+            assert_rejected(&blob(2, GEN_INPUT, &outputs(1, 1), &[0x06, 1, 2, 3], &v2_tail));
+            assert_rejected(&blob(
+                2,
+                GEN_INPUT,
+                &outputs(1, 1),
+                &[0x00],
+                &[&[0x00][..], &tx_hashes(2, 1)].concat(),
+            ));
+        }
+
+        #[test]
+        fn truncated_or_extended_blobs_are_rejected() {
+            for bytes in honest_blobs() {
+                for len in 0..bytes.len() {
+                    assert_rejected(&bytes[..len]);
+                }
+                assert_rejected(&[bytes, vec![0x00]].concat());
+            }
+        }
+
+        /// Whatever the check accepts monero decodes, and whatever monero decodes with the coinbase shape the
+        /// check accepts.
+        #[test]
+        fn check_matches_monero_on_mutated_blobs() {
+            const COUNTS: [u64; 6] = [0, 1, 2, 4_194_304, 33_554_432, u64::MAX];
+            let honest = honest_blobs();
+            let mut rng = StdRng::seed_from_u64(0x0b10_c0de);
+            for _ in 0..20_000 {
+                let mut bytes = honest[rng.random_range(0..honest.len())].clone();
+                for _ in 0..rng.random_range(1..=3u8) {
+                    let at = rng.random_range(0..=bytes.len());
+                    match rng.random_range(0..6u8) {
+                        0 if at < bytes.len() => bytes[at] ^= 1 << rng.random_range(0..8u8),
+                        1 => bytes.truncate(at),
+                        2 => {
+                            let count = if rng.random_bool(0.8) {
+                                COUNTS[rng.random_range(0..COUNTS.len())]
+                            } else {
+                                rng.random()
+                            };
+                            let replace = rng.random_range(0..=2usize).min(bytes.len() - at);
+                            bytes.splice(at..at + replace, consensus::serialize(&VarInt(count)));
+                        },
+                        3 => {
+                            let end = rng.random_range(at..=bytes.len());
+                            let dup = bytes[at..end].to_vec();
+                            bytes.splice(end..end, dup);
+                        },
+                        4 => bytes.insert(at, rng.random()),
+                        _ => bytes = (0..rng.random_range(0..200)).map(|_| rng.random::<u8>()).collect(),
+                    }
+                }
+                let monero = deserialize::<monero::Block>(&bytes);
+                match check_monero_block_blob(&bytes) {
+                    Ok(()) => assert_eq!(
+                        deserialize_monero_block_from_hex(hex::encode(&bytes)).unwrap(),
+                        monero.unwrap(),
+                        "{}",
+                        hex::encode(&bytes)
+                    ),
+                    Err(e) => assert!(
+                        !monero.is_ok_and(|block| has_coinbase_shape(&block)),
+                        "{e}: {}",
+                        hex::encode(&bytes)
+                    ),
+                }
+            }
         }
     }
 }
