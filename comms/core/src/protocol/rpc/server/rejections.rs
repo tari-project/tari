@@ -66,8 +66,11 @@ impl RejectionCounter {
     }
 
     /// Records a rejection for `node_id`. Returns true, and forgets the peer, if it has now had `max_rejections`
-    /// within the window.
+    /// within the window. Never true (and nothing is recorded) if `max_rejections` is 0.
     pub fn record(&self, node_id: &NodeId) -> bool {
+        if self.max_rejections == 0 {
+            return false;
+        }
         let now = Instant::now();
         let mut guard = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
         let peers = &mut *guard;
@@ -150,6 +153,14 @@ mod test {
         assert!(!counter.record(&node_id(1)));
         assert!(!counter.record(&node_id(2)));
         assert!(counter.record(&node_id(1)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_disables_the_ban() {
+        let counter = RejectionCounter::new(0, Duration::from_secs(60));
+        for _ in 0..3 {
+            assert!(!counter.record(&node_id(1)));
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -336,7 +336,7 @@ impl RpcServerBuilder {
 
     /// Ban a peer for `ban_duration` once `max_rejections` of its requests, across all its sessions, were rejected
     /// before a handler ran within `window` (see [RejectionCounter] for what counts). A request that succeeds clears
-    /// the peer's count.
+    /// the peer's count. A `max_rejections` of 0 disables the ban.
     pub fn with_pre_handler_rejection_ban(
         mut self,
         max_rejections: usize,
@@ -1385,8 +1385,9 @@ where
         Ok(())
     }
 
-    /// Replies `BadRequest` to a request over [rpc::RPC_MAX_REQUEST_SIZE], which was not read. Counted, but never
-    /// banned for on its own: a peer running a version with a larger request cap may send such a request honestly.
+    /// Replies `BadRequest` to a request over [rpc::RPC_MAX_REQUEST_SIZE], which was not read. One rejection never
+    /// bans: a peer running a version with a larger request cap may send such a request honestly. Repeated ones count
+    /// toward the pre-handler rejection ban (see [RpcServerBuilder::with_pre_handler_rejection_ban]).
     async fn reject_oversized_request(&mut self, request_id: u32, len: usize) -> Result<(), RpcServerError> {
         debug!(
             target: LOG_TARGET,
