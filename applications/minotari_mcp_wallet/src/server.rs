@@ -58,6 +58,7 @@ use rand::{TryRng, rngs::SysRng};
 use tari_common_types::grpc_authentication::GrpcAuthentication;
 use tari_utilities::SafePassword;
 use tonic::{codegen::http::Uri, transport::Channel};
+use zeroize::Zeroizing;
 
 use crate::{
     cli::Cli,
@@ -526,11 +527,11 @@ impl WalletMcpServer {
         );
         env_vars.insert(
             "TARI_WALLET__GRPC_AUTHENTICATION__PASSWORD".to_string(),
-            password.clone(),
+            password.to_string(),
         );
         let auth = GrpcAuthentication::Basic {
             username: AUTO_LAUNCH_USERNAME.to_string(),
-            password: SafePassword::from(password),
+            password: SafePassword::from(password.as_str()),
         };
 
         env_vars.insert("TARI_WALLET__GRPC_TLS_ENABLED".to_string(), "true".to_string());
@@ -566,14 +567,17 @@ impl WalletMcpServer {
         std::fs::create_dir_all(base_path).map_err(io_err)?;
         let dir = std::fs::canonicalize(base_path)
             .map_err(io_err)?
-            .join(format!("{PER_RUN_TLS_DIR_PREFIX}{}", random_hex::<8>()?));
+            .join(format!("{PER_RUN_TLS_DIR_PREFIX}{}", random_hex::<8>()?.as_str()));
         let mut dir_builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut dir_builder, 0o700);
         dir_builder.create(&dir).map_err(io_err)?;
         let guard = TlsDirGuard(dir);
 
-        for (name, pem) in [("server.pem", cert), ("server.key", key)] {
+        for (name, pem) in [
+            ("server.pem", Zeroizing::new(cert)),
+            ("server.key", Zeroizing::new(key)),
+        ] {
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
@@ -602,12 +606,12 @@ impl WalletMcpServer {
 }
 
 /// `N` bytes from the operating system's RNG, hex encoded.
-fn random_hex<const N: usize>() -> McpResult<String> {
-    let mut bytes = [0u8; N];
+fn random_hex<const N: usize>() -> McpResult<Zeroizing<String>> {
+    let mut bytes = Zeroizing::new([0u8; N]);
     SysRng
-        .try_fill_bytes(&mut bytes)
+        .try_fill_bytes(bytes.as_mut_slice())
         .map_err(|e| McpError::server_error(format!("Could not read the system RNG: {e}")))?;
-    Ok(hex::encode(bytes))
+    Ok(Zeroizing::new(hex::encode(bytes.as_slice())))
 }
 
 #[cfg(test)]

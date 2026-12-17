@@ -250,16 +250,19 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   only limits calls made through the MCP server: an agent or process that can reach the wallet's gRPC interface
   directly (with the wallet's gRPC credentials if Basic authentication is enabled; see A-GRPC-01), or that can restart
   the MCP server, can bypass or reset it. A wallet the wallet MCP server auto-launches gets a per-run generated Basic
-  credential and a per-run self-signed TLS certificate (written owner-only to a directory under the base path, unique
-  to the run and removed when startup ends or fails; the CA stays in memory, so a directory left behind by a killed
-  MCP process holds a key nothing trusts), both passed only through the child's environment, and the server talks to
-  it only at the address it reports, pinned to that certificate. A wallet already listening on the configured address
-  is used instead of launching one, as is the configured wallet when auto-launch is off, with the configured CA
-  (`tls_ca_path`) and Basic credentials (from the environment or a password file), and must pass an identify call at
-  startup. Only a configured CA verifies that wallet's identity: without one a warning is logged, whatever holds that
-  address is trusted as the wallet, and configured credentials are sent to it unencrypted. Plaintext to a
-  non-loopback wallet is refused unless `allow_insecure` is set. The node MCP server can authenticate to its base node
-  (Basic credentials from the environment or a password file, and TLS); see A-GRPC-02.
+  credential and a per-run self-signed TLS certificate (written to a directory under the base path, owner-only on Unix
+  and inheriting the base path's ACLs on Windows, unique to the run and removed when startup ends or fails; the CA
+  stays in memory, so a directory left behind by a killed MCP process holds a key nothing trusts), both passed only
+  through the child's environment, and the server talks to it only at the address it reports, pinned to that
+  certificate. With `--wallet-alt-grpc-address` set to a non-loopback interface, the launched wallet listens and is
+  reached over that network path, still with pinned TLS and the per-run credential, so it relies on that path being
+  trusted. A wallet already listening on the configured address is used instead of launching one, as is the configured
+  wallet when auto-launch is off, with the configured CA (`tls_ca_path`) and Basic credentials (from the environment
+  or a password file), and must pass an identify call at startup. Only a configured CA verifies that wallet's
+  identity: without one a warning is logged, whatever holds that address is trusted as the wallet, and configured
+  credentials are sent to it unencrypted. Plaintext to a non-loopback wallet is refused unless `allow_insecure` is
+  set. The node MCP server can authenticate to its base node (Basic credentials from the environment or a password
+  file, and TLS); see A-GRPC-02.
 - **Not covered:** Reaching a control tool when control operations are disabled, calling a gRPC method the server does
   not list as a tool, passing a discovered tool arguments its input schema does not accept, moving more than the
   configured spend budget or paying more than the fee ceiling through the MCP server, making the server use unbounded

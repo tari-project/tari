@@ -43,7 +43,7 @@ use crate::{
 };
 
 /// Process launch configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LaunchConfig {
     /// Executable path (will be auto-discovered if None)
     pub executable_path: Option<PathBuf>,
@@ -57,6 +57,20 @@ pub struct LaunchConfig {
     pub startup_timeout: Duration,
     /// Health check configuration
     pub health_check_config: HealthCheckConfig,
+}
+
+// Env var values can hold secrets (passwords, credentials), so only their keys are shown.
+impl std::fmt::Debug for LaunchConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchConfig")
+            .field("executable_path", &self.executable_path)
+            .field("args", &self.args)
+            .field("env_vars", &self.env_vars.keys().collect::<Vec<_>>())
+            .field("working_dir", &self.working_dir)
+            .field("startup_timeout", &self.startup_timeout)
+            .field("health_check_config", &self.health_check_config)
+            .finish()
+    }
 }
 
 /// Health check configuration for launched processes
@@ -404,8 +418,8 @@ impl ProcessLauncher {
 }
 
 /// Inherited env vars that would override an explicit `TARI_<rest>` setting: the config loader applies a
-/// network-scoped `TARI_<NETWORK>__<rest>` after the unscoped value. Keys are matched case-insensitively, as the loader
-/// lowercases them.
+/// network-scoped `TARI_<NETWORK>__<rest>` after the unscoped value, and lowercases keys, so a differently cased copy
+/// of the explicit key (which `Command::env` does not replace) competes with it too.
 fn shadowing_env_vars(explicit: &HashMap<String, String>, inherited: impl Iterator<Item = String>) -> Vec<String> {
     let scoped_rest = |key: &str| {
         let key = key.to_lowercase();
@@ -417,8 +431,13 @@ fn shadowing_env_vars(explicit: &HashMap<String, String>, inherited: impl Iterat
         .filter_map(|key| key.to_lowercase().strip_prefix("tari_").map(str::to_string))
         .filter(|rest| rest.contains("__"))
         .collect();
+    let is_case_variant = |key: &str| {
+        explicit
+            .keys()
+            .any(|explicit_key| explicit_key != key && explicit_key.eq_ignore_ascii_case(key))
+    };
     inherited
-        .filter(|key| scoped_rest(key).is_some_and(|rest| explicit_rests.contains(&rest)))
+        .filter(|key| is_case_variant(key) || scoped_rest(key).is_some_and(|rest| explicit_rests.contains(&rest)))
         .collect()
 }
 
@@ -660,6 +679,7 @@ mod tests {
             "TARI_MAINNET__WALLET__CONFIG_DIR",
             "tari_esmeralda__wallet__grpc_authentication__password",
             "TARI_WALLET__CONFIG_DIR",
+            "tari_wallet__config_dir",
             "TARI_MAINNET__WALLET__GRPC_TLS_ENABLED",
             "TARI_MAINNET__BASE_NODE__CONFIG_DIR",
             "MINOTARI_WALLET_PASSWORD",
@@ -669,6 +689,7 @@ mod tests {
         assert_eq!(shadowing_env_vars(&explicit, inherited.into_iter()), [
             "TARI_MAINNET__WALLET__CONFIG_DIR",
             "tari_esmeralda__wallet__grpc_authentication__password",
+            "tari_wallet__config_dir",
         ]);
     }
 
