@@ -21,7 +21,7 @@
 // USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     convert::TryFrom,
     time::{Duration, Instant},
 };
@@ -242,6 +242,14 @@ impl LivenessState {
         self.failed_pings.remove(node_id);
     }
 
+    /// Keeps per-peer state only for `connected` peers, for when disconnect events were missed.
+    pub fn retain_peers(&mut self, connected: &HashSet<&NodeId>) {
+        self.inflight_pings
+            .retain(|_, (node_id, _)| connected.contains(node_id));
+        self.peer_latency.retain(|node_id, _| connected.contains(node_id));
+        self.failed_pings.retain(|node_id, _| connected.contains(node_id));
+    }
+
     pub fn clear_failed_pings(&mut self, node_ids: &[NodeId]) {
         for node_id in node_ids {
             self.failed_pings.remove(node_id);
@@ -404,6 +412,29 @@ mod test {
         // Expiry ran (it counted `other`), but did not bring back the removed peer
         assert!(state.failed_pings.contains_key(&other));
         assert!(state.failed_pings_iter().all(|(node_id, _)| *node_id != removed));
+    }
+
+    #[test]
+    fn retain_peers_keeps_only_connected_peers() {
+        let mut state = LivenessState::new();
+        let connected = NodeId::default();
+        let (_, pk) = CommsPublicKey::random_keypair(&mut rand::rng());
+        let gone = NodeId::from_key(&pk);
+        for (nonce, node_id) in [(1, &connected), (2, &gone)] {
+            state.add_inflight_ping(nonce, node_id.clone(), MAX_INFLIGHT_TTL);
+            state.record_pong(nonce, node_id).unwrap();
+            state.add_inflight_ping(nonce + 10, node_id.clone(), MAX_INFLIGHT_TTL);
+            state.failed_pings.insert(node_id.clone(), 1);
+        }
+
+        state.retain_peers(&HashSet::from([&connected]));
+
+        assert!(state.get_avg_latency(&connected).is_some());
+        assert!(state.is_inflight(11));
+        assert!(state.failed_pings.contains_key(&connected));
+        assert!(state.get_avg_latency(&gone).is_none());
+        assert!(!state.is_inflight(12));
+        assert!(!state.failed_pings.contains_key(&gone));
     }
 
     #[test]

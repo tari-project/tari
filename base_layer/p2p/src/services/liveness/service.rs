@@ -20,7 +20,7 @@
 // WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 // USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use std::{iter, sync::Arc, time::Instant};
+use std::{collections::HashSet, iter, sync::Arc, time::Instant};
 
 use futures::{Stream, future::Either, pin_mut, stream::StreamExt};
 use log::*;
@@ -161,7 +161,11 @@ where
                 event = self.connectivity_events.recv() => {
                     match event {
                         Ok(event) => self.handle_connectivity_event(&event),
-                        Err(err) => debug!(target: LOG_TARGET, "Liveness connectivity event stream error: {err}"),
+                        Err(err) => {
+                            debug!(target: LOG_TARGET, "Liveness connectivity event stream error: {err}");
+                            // Disconnect events may have been missed
+                            self.retain_connected_peers().await;
+                        },
                     }
                 },
 
@@ -472,6 +476,16 @@ where
     fn handle_connectivity_event(&mut self, event: &ConnectivityEvent) {
         if let ConnectivityEvent::PeerDisconnected(node_id, _) | ConnectivityEvent::PeerBanned(node_id) = event {
             self.state.remove_peer(node_id);
+        }
+    }
+
+    async fn retain_connected_peers(&mut self) {
+        match self.connectivity.get_active_connections().await {
+            Ok(conns) => {
+                let connected = conns.iter().map(|c| c.peer_node_id()).collect::<HashSet<_>>();
+                self.state.retain_peers(&connected);
+            },
+            Err(err) => warn!(target: LOG_TARGET, "Failed to get active connections to prune liveness state: {err}"),
         }
     }
 
@@ -1033,6 +1047,52 @@ mod test {
         service.handle_connectivity_event(&ConnectivityEvent::PeerBanned(banned.clone()));
         assert!(service.state.get_avg_latency(&disconnected).is_none());
         assert!(service.state.get_avg_latency(&banned).is_none());
+    }
+
+    #[tokio::test]
+    async fn lagged_connectivity_events_prune_to_connected_peers() {
+        let (connectivity, mock) = create_connectivity_mock();
+        let mock_state = mock.spawn();
+        let (sender, receiver) = reply_channel::unbounded();
+        let (publisher, _) = broadcast::channel(200);
+        let mut handle = LivenessHandle::new(sender, publisher.clone());
+        let connected = random_node_id();
+        let gone = random_node_id();
+        let (conn, _requests) = create_dummy_peer_connection(connected.clone());
+        mock_state.add_active_connection(conn).await;
+        let mut state = LivenessState::new();
+        for (nonce, node_id) in [(1, &connected), (2, &gone)] {
+            state.add_inflight_ping(nonce, node_id.clone(), MAX_INFLIGHT_TTL);
+            state.record_pong(nonce, node_id).unwrap();
+        }
+        let shutdown = Shutdown::new();
+        let (outbound_tx, _) = mpsc::unbounded_channel();
+        let service = LivenessService::new(
+            Default::default(),
+            receiver,
+            stream::empty(),
+            state,
+            connectivity,
+            OutboundMessageRequester::new(outbound_tx),
+            publisher,
+            shutdown.to_signal(),
+            build_peer_manager(),
+        );
+        // Overflow the mock's event channel (capacity 10, rounded up to 16) before the service reads it, so its first
+        // read is `Lagged`
+        for _ in 0..32 {
+            mock_state.publish_event(ConnectivityEvent::PeerConnectFailed(random_node_id()));
+        }
+        task::spawn(service.run());
+
+        time::timeout(Duration::from_secs(5), async {
+            while handle.get_avg_latency(gone.clone()).await.unwrap().is_some() {
+                time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(handle.get_avg_latency(connected).await.unwrap().is_some());
     }
 
     #[tokio::test]
