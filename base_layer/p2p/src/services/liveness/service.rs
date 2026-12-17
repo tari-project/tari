@@ -482,8 +482,14 @@ where
     async fn retain_connected_peers(&mut self) {
         match self.connectivity.get_active_connections().await {
             Ok(conns) => {
-                let connected = conns.iter().map(|c| c.peer_node_id()).collect::<HashSet<_>>();
-                self.state.retain_peers(&connected);
+                // Monitored peers are pinged before they are connected, and their state is bounded by the config
+                let monitored_peers = self.monitored_peers.read().await;
+                let keep = conns
+                    .iter()
+                    .map(|c| c.peer_node_id())
+                    .chain(monitored_peers.iter())
+                    .collect::<HashSet<_>>();
+                self.state.retain_peers(&keep);
             },
             Err(err) => warn!(target: LOG_TARGET, "Failed to get active connections to prune liveness state: {err}"),
         }
@@ -1060,17 +1066,26 @@ mod test {
         let gone = random_node_id();
         let (conn, _requests) = create_dummy_peer_connection(connected.clone());
         mock_state.add_active_connection(conn).await;
+        // A monitored peer that is not connected (yet) keeps its in-flight ping
+        let monitored_pong = create_dummy_message(PingPongMessage::pong_with_metadata(3, Metadata::new()));
+        let monitored = monitored_pong.source_peer.node_id.clone();
         let mut state = LivenessState::new();
         for (nonce, node_id) in [(1, &connected), (2, &gone)] {
             state.add_inflight_ping(nonce, node_id.clone(), MAX_INFLIGHT_TTL);
             state.record_pong(nonce, node_id).unwrap();
         }
+        state.add_inflight_ping(3, monitored.clone(), MAX_INFLIGHT_TTL);
+        let (ping_tx, ping_rx) = mpsc::unbounded_channel();
+        let mut subscriber = publisher.subscribe();
         let shutdown = Shutdown::new();
         let (outbound_tx, _) = mpsc::unbounded_channel();
         let service = LivenessService::new(
-            Default::default(),
+            LivenessConfig {
+                monitored_peers: vec![monitored],
+                ..Default::default()
+            },
             receiver,
-            stream::empty(),
+            wrappers::UnboundedReceiverStream::new(ping_rx),
             state,
             connectivity,
             OutboundMessageRequester::new(outbound_tx),
@@ -1093,6 +1108,13 @@ mod test {
         .await
         .unwrap();
         assert!(handle.get_avg_latency(connected).await.unwrap().is_some());
+
+        ping_tx.send(monitored_pong).unwrap();
+        let event = time::timeout(Duration::from_secs(5), subscriber.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(&*event, LivenessEvent::ReceivedPong(pong) if pong.nonce == 3));
     }
 
     #[tokio::test]
