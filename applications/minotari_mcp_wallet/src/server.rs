@@ -333,11 +333,15 @@ impl WalletMcpServer {
     /// The endpoint for a wallet found already listening on the configured address
     fn existing_endpoint(config: &WalletMcpConfig) -> McpResult<WalletEndpoint> {
         let endpoint = WalletEndpoint::configured(config)?;
-        if endpoint.tls_ca.is_none() && matches!(endpoint.auth, GrpcAuthentication::None) {
+        if endpoint.tls_ca.is_none() {
+            let credentials = match endpoint.auth {
+                GrpcAuthentication::Basic { .. } => "; the gRPC credentials are sent unencrypted to whatever holds it",
+                GrpcAuthentication::None => "",
+            };
             log::warn!(
                 "Using the wallet already listening on {} without verifying its identity: anything bound to that port \
-                 is trusted. Set --wallet-grpc-tls-ca-path (MINOTARI_WALLET_GRPC_TLS_CA_PATH) and/or \
-                 --wallet-grpc-username with MINOTARI_WALLET_GRPC_PASSWORD to verify it.",
+                 is trusted{credentials}. Set --wallet-grpc-tls-ca-path (MINOTARI_WALLET_GRPC_TLS_CA_PATH) to verify \
+                 it.",
                 endpoint.url
             );
         }
@@ -762,6 +766,29 @@ mod tests {
             .unwrap();
         assert!(warning.contains("without verifying its identity"), "{warning}");
         assert!(warning.contains("MINOTARI_WALLET_GRPC_TLS_CA_PATH"), "{warning}");
+        assert!(!warning.contains("unencrypted"), "{warning}");
+
+        // Credentials without a CA are still used, but go to whatever holds the port
+        let cli = Cli::try_parse_from([
+            "minotari_mcp_wallet",
+            "--wallet-grpc-address",
+            "127.0.0.1:18143",
+            "--wallet-grpc-username",
+            "admin",
+        ])
+        .unwrap();
+        let env_fn = |key: &str| (key == GRPC_PASSWORD_ENV).then(|| "secret".to_string());
+        let config = WalletMcpConfig::load_with_env(&cli, env_fn).unwrap();
+        let (endpoint, logs) = with_captured_logs(|| WalletMcpServer::existing_endpoint(&config).unwrap());
+        assert!(matches!(endpoint.auth, GrpcAuthentication::Basic { .. }));
+        let warning = logs
+            .iter()
+            .find(|(lvl, _)| *lvl == Level::Warn)
+            .map(|(_, m)| m)
+            .unwrap();
+        assert!(warning.contains("credentials are sent unencrypted"), "{warning}");
+        assert!(warning.contains("without verifying its identity"), "{warning}");
+        assert!(!warning.contains("secret"), "{warning}");
     }
 
     #[test]

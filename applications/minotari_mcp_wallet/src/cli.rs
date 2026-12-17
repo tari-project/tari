@@ -101,7 +101,8 @@ pub struct Cli {
     pub wallet_grpc_password_file: Option<PathBuf>,
 
     /// PEM CA certificate to pin for an externally run wallet's gRPC TLS (connects over https://). With
-    /// auto-launch, the launched wallet must already have a matching server.pem/server.key in its config dir.
+    /// auto-launch, the launched wallet must already have a matching server.pem/server.key in its config dir, and
+    /// server.pem must list 127.0.0.1 as a subject alternative name (the wallet's create-tls-certs does).
     #[clap(long, env = "MINOTARI_WALLET_GRPC_TLS_CA_PATH")]
     pub wallet_grpc_tls_ca_path: Option<PathBuf>,
 

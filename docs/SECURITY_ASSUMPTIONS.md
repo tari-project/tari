@@ -294,16 +294,18 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   environment). Its per-request timeout applies only to read-only calls; streams and calls that move funds or change
   wallet state have none. For a wallet that is already listening or run separately, it uses the configured CA and Basic
   credentials (a failed handshake or authentication is an error, with no plaintext fallback) and refuses plaintext to a
-  non-loopback host unless `allow_insecure` is set. With the defaults and no CA or credentials configured, it still
-  adopts an existing unauthenticated wallet on the configured loopback port, with a warning: any local process that
-  binds that port first is trusted as the wallet. The node MCP server can authenticate to its base node (Basic
-  credentials from the environment or a password file, and TLS); see A-GRPC-02.
+  non-loopback host unless `allow_insecure` is set. Without a configured CA, the wallet's identity is not verified:
+  with the defaults it adopts an existing unauthenticated wallet on the configured loopback port, and configured Basic
+  credentials are sent unencrypted to whatever holds that port (both with a warning), so any local process that binds
+  the port first is trusted as the wallet. The node MCP server can authenticate to its base node (Basic credentials
+  from the environment or a password file, and TLS); see A-GRPC-02.
 - **Not covered:** Reaching a control tool when control operations are disabled, calling a gRPC method the server does
   not list as a tool, passing a discovered tool arguments its input schema does not accept, moving more than the
-  configured spend budget or paying more than the fee ceiling through the MCP server, the wallet MCP server talking to
-  (or sending its credentials to) anything other than the wallet it auto-launched, or to a wallet that fails a
-  configured CA, and making the server use unbounded memory through upstream data (stream results and peer text must
-  stay bounded). A single request line from the client itself is not yet bounded by the stdio transport.
+  configured spend budget or paying more than the fee ceiling through the MCP server, the wallet MCP server (when it
+  launches the wallet itself) connecting or sending its credentials to anything but that wallet's pinned identity,
+  connecting to a wallet that fails a configured CA or falling back to plaintext when a CA is configured, and making
+  the server use unbounded memory through upstream data (stream results and peer text must stay bounded). A single
+  request line from the client itself is not yet bounded by the stdio transport.
 - **Where:** `applications/minotari_mcp_common`, `applications/minotari_mcp_node`, `applications/minotari_mcp_wallet`.
 - **Recorded:** 2026-11-23.
 
