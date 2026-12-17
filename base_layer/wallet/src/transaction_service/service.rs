@@ -2597,183 +2597,193 @@ where
                 reason: "Range limit coin-join cannot be set for send_one_sided_or_stealth".to_string(),
             });
         }
+        // shortcut: a failed sweep keeps its inputs locked until a restart or the global clear, as cancelling would
+        // make the unmined parent change it spends `Unspent`; upgrade with an output manager release that restores
+        // `EncumberedToBeReceived` for inputs whose receiving transaction is unmined.
+        let sweep = matches!(inputs, OneSidedInputs::Sweep { .. });
+        // shortcut: once confirmed, a failed replacement keeps the original's inputs locked to itself, as the original
+        // may still be mined; upgrade by undoing the swap with spec B's reconcile (see the TODO below).
+        let replacement = matches!(inputs, OneSidedInputs::Select { replacing: Some(_), .. });
         let temp_tx_id = TxId::new_random();
         let mut final_tx_id = None;
         let result: Result<_, TransactionServiceError> = async {
-        // let override the payment_id if the address says we should
-        if let Some(address_payment_id) = address_payment_id(&dest_address) {
-            debug!(target: LOG_TARGET, "Address contains memo, overriding memo {} with {:?}", payment_id, address_payment_id);
-            payment_id = MemoField::new_open(address_payment_id, TxType::PaymentToOther)
-                .map_err(OutputManagerError::InvalidPaymentIdFormat)?;
-        }
+            // let override the payment_id if the address says we should
+            if let Some(address_payment_id) = address_payment_id(&dest_address) {
+                debug!(target: LOG_TARGET, "Address contains memo, overriding memo {} with {:?}", payment_id, address_payment_id);
+                payment_id = MemoField::new_open(address_payment_id, TxType::PaymentToOther)
+                    .map_err(OutputManagerError::InvalidPaymentIdFormat)?;
+            }
 
-        // Prepare sender part of the transaction
-        let script = push_pubkey_script(&Default::default());
-        let covenant = Covenant::default();
-        payment_id = payment_id
-            .add_sender_address(
-                self.resources.one_sided_tari_address.clone(),
-                true,
-                0.into(),
-                if dest_address == self.resources.one_sided_tari_address {
-                    Some(TxType::PaymentToSelf)
-                } else {
-                    Some(TxType::PaymentToOther)
-                },
-            )
-            .map_err(TransactionServiceError::InvalidPaymentId)?;
-        let replacing = match &inputs {
-            OneSidedInputs::Select { replacing, .. } => *replacing,
-            OneSidedInputs::Sweep { .. } => None,
-        };
-        let (mut tx_builder, amount) = match inputs {
-            OneSidedInputs::Select {
-                amount,
-                selection_criteria,
-                fee_per_gram,
-                replacing,
-            } => {
-                let tx_builder = match replacing {
-                    // A replacement spends exactly the original's inputs, which stay locked to the original until the
-                    // swap
-                    Some(original) => {
-                        let UtxoSelectionFilter::MustInclude { commitments } = &selection_criteria.filter else {
-                            return Err(TransactionServiceError::InvalidTransactionInputs);
-                        };
-                        self.resources
-                            .output_manager_service
-                            .prepare_replacement_transaction_to_send(
-                                temp_tx_id,
-                                original,
-                                commitments.clone(),
-                                fee_per_gram,
-                            )
-                            .await?
+            // Prepare sender part of the transaction
+            let script = push_pubkey_script(&Default::default());
+            let covenant = Covenant::default();
+            payment_id = payment_id
+                .add_sender_address(
+                    self.resources.one_sided_tari_address.clone(),
+                    true,
+                    0.into(),
+                    if dest_address == self.resources.one_sided_tari_address {
+                        Some(TxType::PaymentToSelf)
+                    } else {
+                        Some(TxType::PaymentToOther)
                     },
-                    None => {
-                        self.resources
-                            .output_manager_service
-                            .prepare_transaction_to_send(
-                                temp_tx_id,
-                                amount,
-                                selection_criteria.clone(),
-                                output_features.clone(),
-                                fee_per_gram,
-                                script,
-                                covenant,
-                                payment_id.clone(),
-                            )
-                            .await?
-                    },
-                };
-                if let UtxoSelectionFilter::MustInclude { commitments } = selection_criteria.filter {
-                    let inputs = tx_builder.inputs();
-                    for commitment in commitments {
-                        if !inputs.iter().any(|input| input.output.commitment() == &commitment) {
-                            return Err(TransactionServiceError::OutputManagerError(
-                                OutputManagerError::BuildError(format!(
-                                    "The required UTXO with commitment {} was not selected",
-                                    commitment.to_hex()
-                                )),
-                            ));
+                )
+                .map_err(TransactionServiceError::InvalidPaymentId)?;
+            let replacing = match &inputs {
+                OneSidedInputs::Select { replacing, .. } => *replacing,
+                OneSidedInputs::Sweep { .. } => None,
+            };
+            let (mut tx_builder, amount) = match inputs {
+                OneSidedInputs::Select {
+                    amount,
+                    selection_criteria,
+                    fee_per_gram,
+                    replacing,
+                } => {
+                    let tx_builder = match replacing {
+                        // A replacement spends exactly the original's inputs, which stay locked to the original until the
+                        // swap
+                        Some(original) => {
+                            let UtxoSelectionFilter::MustInclude { commitments } = &selection_criteria.filter else {
+                                return Err(TransactionServiceError::InvalidTransactionInputs);
+                            };
+                            self.resources
+                                .output_manager_service
+                                .prepare_replacement_transaction_to_send(
+                                    temp_tx_id,
+                                    original,
+                                    commitments.clone(),
+                                    fee_per_gram,
+                                )
+                                .await?
+                        },
+                        None => {
+                            self.resources
+                                .output_manager_service
+                                .prepare_transaction_to_send(
+                                    temp_tx_id,
+                                    amount,
+                                    selection_criteria.clone(),
+                                    output_features.clone(),
+                                    fee_per_gram,
+                                    script,
+                                    covenant,
+                                    payment_id.clone(),
+                                )
+                                .await?
+                        },
+                    };
+                    if let UtxoSelectionFilter::MustInclude { commitments } = selection_criteria.filter {
+                        let inputs = tx_builder.inputs();
+                        for commitment in commitments {
+                            if !inputs.iter().any(|input| input.output.commitment() == &commitment) {
+                                return Err(TransactionServiceError::OutputManagerError(
+                                    OutputManagerError::BuildError(format!(
+                                        "The required UTXO with commitment {} was not selected",
+                                        commitment.to_hex()
+                                    )),
+                                ));
+                            }
                         }
                     }
-                }
-                (tx_builder, amount)
-            },
-            OneSidedInputs::Sweep { commitments, fee } => {
-                // The memo as the recipient output will carry it, with the fee set below
-                let mut memo = payment_id.clone();
-                memo.set_fee(fee);
-                let tx_builder = self
-                    .resources
-                    .output_manager_service
-                    .prepare_sweep_to_recipient(temp_tx_id, commitments, fee, memo)
-                    .await?;
-                // The stored values the output manager checked the fee against, so nothing is left for change
-                let amount = tx_builder.get_total_input_value()?.saturating_sub(fee);
-                (tx_builder, amount)
-            },
-        };
-        debug!(target: LOG_TARGET, "One sided transaction to {dest_address} with amount {amount}");
-        let fee_estimate = tx_builder.get_fee_estimate_without_change()?;
-        payment_id.set_fee(fee_estimate);
+                    (tx_builder, amount)
+                },
+                OneSidedInputs::Sweep { commitments, fee } => {
+                    // The memo as the recipient output will carry it, with the fee set below
+                    let mut memo = payment_id.clone();
+                    memo.set_fee(fee);
+                    let tx_builder = self
+                        .resources
+                        .output_manager_service
+                        .prepare_sweep_to_recipient(temp_tx_id, commitments, fee, memo)
+                        .await?;
+                    // The stored values the output manager checked the fee against, so nothing is left for change
+                    let amount = tx_builder.get_total_input_value()?.saturating_sub(fee);
+                    (tx_builder, amount)
+                },
+            };
+            debug!(target: LOG_TARGET, "One sided transaction to {dest_address} with amount {amount}");
+            let fee_estimate = tx_builder.get_fee_estimate_without_change()?;
+            payment_id.set_fee(fee_estimate);
 
-        trace!(target: LOG_TARGET, "Finalized payment_id: {payment_id}");
+            trace!(target: LOG_TARGET, "Finalized payment_id: {payment_id}");
 
-        tx_builder.add_stealth_recipient(
-            dest_address.clone(),
-            amount,
-            output_features.clone(),
-            payment_id.clone(),
-        )?;
-        tx_builder.with_memo(payment_id.clone());
-        tx_builder.reserve_sender_offset_keys(&[])?;
-        let finalized = tx_builder.build()?;
-
-        // Finalize
-
-        info!(target: LOG_TARGET, "Finalized one-side transaction TxId: {}", finalized.tx_id);
-
-        // This event being sent is important, but not critical to the protocol being successful. Send only fails if
-        // there are no subscribers.
-        let _result = self
-            .event_publisher
-            .send(Arc::new(TransactionEvent::TransactionCompletedImmediately(
-                finalized.tx_id,
-            )));
-
-        // Broadcast one-sided transaction
-
-        let tx = finalized.transaction.clone();
-        let fee = finalized.fee;
-        let change = finalized.change.clone().map(|change| vec![change]);
-        self.resources
-            .output_manager_service
-            .confirm_replacement_transaction(temp_tx_id, Some(finalized.tx_id), replacing, change)
-            .await
-            .map_err(|e| TransactionServiceProtocolError::new(finalized.tx_id, e.into()))?;
-        final_tx_id = Some(finalized.tx_id);
-        if let Some(original) = replacing {
-            // The original's broadcast protocol stops on its next loop once it is cancelled.
-            // TODO: if the original is mined instead of the replacement it stays cancelled; reconcile it (un-cancel the
-            // original, cancel the replacement) - spec B, "replace_by_fee: build first, swap atomically".
-            if let Err(e) = self.resources.db.reject_completed_transaction(
-                original,
-                TxCancellationReason::Replaced,
-                Some(format!("Replaced by {}", finalized.tx_id)),
-            ) {
-                warn!(target: LOG_TARGET, "Failed to cancel TxId: {original} replaced by {}: {e:?}", finalized.tx_id);
-            }
-        }
-        let sent_hashes = finalized.sent_output_hashes.clone();
-        let change_hashes = finalized.change_output_hashes.clone();
-        self.submit_transaction(
-            transaction_broadcast_join_handles,
-            CompletedTransaction::new_with_output_hashes(
-                finalized.tx_id,
-                self.resources.one_sided_tari_address.clone(),
+            tx_builder.add_stealth_recipient(
                 dest_address.clone(),
                 amount,
-                fee,
-                tx.clone(),
-                LegacyTransactionStatus::Completed,
-                Utc::now(),
-                TransactionDirection::Outbound,
-                None,
-                None,
-                finalized.payment_id.clone(),
-                sent_hashes,
-                vec![],
-                change_hashes,
-                0,
-            )?,
-        )
-        .await?;
+                output_features.clone(),
+                payment_id.clone(),
+            )?;
+            tx_builder.with_memo(payment_id.clone());
+            tx_builder.reserve_sender_offset_keys(&[])?;
+            let finalized = tx_builder.build()?;
 
-        Ok(finalized.tx_id)
+            // Finalize
+
+            info!(target: LOG_TARGET, "Finalized one-side transaction TxId: {}", finalized.tx_id);
+
+            // This event being sent is important, but not critical to the protocol being successful. Send only fails if
+            // there are no subscribers.
+            let _result = self
+                .event_publisher
+                .send(Arc::new(TransactionEvent::TransactionCompletedImmediately(
+                    finalized.tx_id,
+                )));
+
+            // Broadcast one-sided transaction
+
+            let tx = finalized.transaction.clone();
+            let fee = finalized.fee;
+            let change = finalized.change.clone().map(|change| vec![change]);
+            self.resources
+                .output_manager_service
+                .confirm_replacement_transaction(temp_tx_id, Some(finalized.tx_id), replacing, change)
+                .await
+                .map_err(|e| TransactionServiceProtocolError::new(finalized.tx_id, e.into()))?;
+            final_tx_id = Some(finalized.tx_id);
+            if let Some(original) = replacing {
+                // The original's broadcast protocol stops on its next loop once it is cancelled.
+                // TODO: if the original is mined instead of the replacement it stays cancelled; reconcile it (un-cancel the
+                // original, cancel the replacement) - spec B, "replace_by_fee: build first, swap atomically".
+                if let Err(e) = self.resources.db.reject_completed_transaction(
+                    original,
+                    TxCancellationReason::Replaced,
+                    Some(format!("Replaced by {}", finalized.tx_id)),
+                ) {
+                    warn!(target: LOG_TARGET, "Failed to cancel TxId: {original} replaced by {}: {e:?}", finalized.tx_id);
+                }
+            }
+            let sent_hashes = finalized.sent_output_hashes.clone();
+            let change_hashes = finalized.change_output_hashes.clone();
+            self.submit_transaction(
+                transaction_broadcast_join_handles,
+                CompletedTransaction::new_with_output_hashes(
+                    finalized.tx_id,
+                    self.resources.one_sided_tari_address.clone(),
+                    dest_address.clone(),
+                    amount,
+                    fee,
+                    tx.clone(),
+                    LegacyTransactionStatus::Completed,
+                    Utc::now(),
+                    TransactionDirection::Outbound,
+                    None,
+                    None,
+                    finalized.payment_id.clone(),
+                    sent_hashes,
+                    vec![],
+                    change_hashes,
+                    0,
+                )?,
+            )
+            .await?;
+
+            Ok(finalized.tx_id)
         }
         .await;
+        if sweep || (replacement && final_tx_id.is_some()) {
+            return result;
+        }
         self.release_failed_send(temp_tx_id, final_tx_id, result).await
     }
 
@@ -2800,156 +2810,156 @@ where
         let mut final_tx_id = None;
         let result: Result<_, TransactionServiceError> = async {
 
-        // Prepare sender part of the transaction
-        let script = push_pubkey_script(&Default::default());
-        let covenant = Covenant::default();
-        // Every recipient output below carries this memo in its encrypted data, so the input selection has to be
-        // charged for it. The real memo carries the fee, which is not known until the inputs are selected, so a
-        // zero-fee copy is measured here - see `addressed_output_memo`.
-        let measured_memo = addressed_output_memo(
-            payment_id.clone(),
-            self.resources.one_sided_tari_address.clone(),
-            MicroMinotari::zero(),
-            TxType::CoinJoin,
-        )?;
-        let mut tx_builder = self
-            .resources
-            .output_manager_service
-            .prepare_range_limited_coin_join_transaction_to_send(
-                temp_tx_id,
-                selection_criteria,
-                output_features.clone(),
-                fee,
-                script,
-                covenant,
-                measured_memo,
+            // Prepare sender part of the transaction
+            let script = push_pubkey_script(&Default::default());
+            let covenant = Covenant::default();
+            // Every recipient output below carries this memo in its encrypted data, so the input selection has to be
+            // charged for it. The real memo carries the fee, which is not known until the inputs are selected, so a
+            // zero-fee copy is measured here - see `addressed_output_memo`.
+            let measured_memo = addressed_output_memo(
+                payment_id.clone(),
+                self.resources.one_sided_tari_address.clone(),
+                MicroMinotari::zero(),
+                TxType::CoinJoin,
+            )?;
+            let mut tx_builder = self
+                .resources
+                .output_manager_service
+                .prepare_range_limited_coin_join_transaction_to_send(
+                    temp_tx_id,
+                    selection_criteria,
+                    output_features.clone(),
+                    fee,
+                    script,
+                    covenant,
+                    measured_memo,
+                )
+                .await?;
+            let fee_estimate = tx_builder.get_fee_estimate_without_change()?;
+            let amount_without_fee = tx_builder.get_total_input_value()?.saturating_sub(fee_estimate);
+            let dest_address = self.resources.one_sided_tari_address.clone();
+            debug!(
+                target: LOG_TARGET,
+                "Sending range_limit_coin_join transaction to {} with amount {amount_without_fee} fee {fee_estimate} total {}",
+                dest_address.to_hex(), tx_builder.get_total_input_value()?
+            );
+
+            let payment_id = addressed_output_memo(
+                payment_id,
+                self.resources.one_sided_tari_address.clone(),
+                fee_estimate,
+                TxType::CoinJoin,
+            )?;
+            trace!(target: LOG_TARGET, "Finalized payment_id: {payment_id}");
+            self.verify_send(&dest_address, TariAddressFeatures::create_one_sided_only())?;
+
+            // Note: Division by zero is checked during 'prepare_range_limited_coin_join_transaction_to_send'
+            let number_of_outputs = usize::try_from(
+                amount_without_fee
+                    .as_u64()
+                    .checked_div(range_limit_criteria.target_minimum_amount)
+                    .unwrap_or(0),
+            )
+            .map_err(|_e| OutputManagerError::ConversionError("number_of_outputs".to_string()))?
+            .max(1);
+            let mut values = vec![MicroMinotari(range_limit_criteria.target_minimum_amount); number_of_outputs];
+            // Note: 'amount_without_fee >= target_minimum_amount' is checked during
+            //       'prepare_range_limited_coin_join_transaction_to_send'
+            let residual = amount_without_fee.as_u64().saturating_sub(
+                range_limit_criteria
+                    .target_minimum_amount
+                    .saturating_mul(number_of_outputs as u64),
+            );
+            let first = values.get_mut(0).expect("index exists");
+            first.0 = first.0.saturating_add(residual);
+
+            for value in values {
+                tx_builder.add_stealth_recipient(
+                    dest_address.clone(),
+                    value,
+                    output_features.clone(),
+                    payment_id.clone(),
+                )?;
+            }
+            tx_builder.with_memo(payment_id.clone()).with_tx_type(TxType::CoinJoin);
+            tx_builder.reserve_sender_offset_keys(&[])?;
+
+            // Finalize
+            let finalized = tx_builder.build()?;
+            if let Some(change) = finalized.change {
+                let msg = format!(
+                    "One sided range_limit_coin_join transaction cannot have a change output: {}",
+                    change.value()
+                );
+                error!(target: LOG_TARGET, "{}", msg);
+                return Err(TransactionServiceError::RangeLimitError { reason: msg });
+            }
+            if amount_without_fee != finalized.amount {
+                let msg = format!(
+                    "One sided range_limit_coin_join transaction amount mismatch: expected {}, got {}",
+                    amount_without_fee, finalized.amount
+                );
+                error!(target: LOG_TARGET, "{}", msg);
+                return Err(TransactionServiceError::RangeLimitError { reason: msg });
+            }
+            if fee_estimate != finalized.fee {
+                let msg = format!(
+                    "One sided range_limit_coin_join transaction fee mismatch: expected {}, got {}",
+                    fee_estimate, finalized.fee
+                );
+                error!(target: LOG_TARGET, "{}", msg);
+                return Err(TransactionServiceError::RangeLimitError { reason: msg });
+            }
+
+            info!(target: LOG_TARGET, "Finalized one-side transaction TxId: {}", finalized.tx_id);
+
+            // This event being sent is important, but not critical to the protocol being successful. Send only fails if
+            // there are no subscribers.
+            let _result = self
+                .event_publisher
+                .send(Arc::new(TransactionEvent::TransactionCompletedImmediately(
+                    finalized.tx_id,
+                )));
+
+            // Broadcast one-sided transaction
+
+            let tx = finalized.transaction.clone();
+            let final_fee = finalized.fee;
+            let change = finalized.change.clone().map(|change| vec![change]);
+            self.resources
+                .output_manager_service
+                .confirm_pending_transaction(temp_tx_id, Some(finalized.tx_id), change)
+                .await
+                .map_err(|e| TransactionServiceProtocolError::new(finalized.tx_id, e.into()))?;
+            final_tx_id = Some(finalized.tx_id);
+            let sent_hashes = finalized.sent_output_hashes.clone();
+            let change_hashes = finalized.change_output_hashes.clone();
+            let mut final_payment_id = payment_id.clone();
+            final_payment_id.set_fee(final_fee);
+            self.submit_transaction(
+                transaction_broadcast_join_handles,
+                CompletedTransaction::new_with_output_hashes(
+                    finalized.tx_id,
+                    self.resources.one_sided_tari_address.clone(),
+                    dest_address.clone(),
+                    amount_without_fee,
+                    final_fee,
+                    tx.clone(),
+                    LegacyTransactionStatus::Completed,
+                    Utc::now(),
+                    TransactionDirection::Outbound,
+                    None,
+                    None,
+                    final_payment_id,
+                    sent_hashes,
+                    vec![],
+                    change_hashes,
+                    0,
+                )?,
             )
             .await?;
-        let fee_estimate = tx_builder.get_fee_estimate_without_change()?;
-        let amount_without_fee = tx_builder.get_total_input_value()?.saturating_sub(fee_estimate);
-        let dest_address = self.resources.one_sided_tari_address.clone();
-        debug!(
-            target: LOG_TARGET,
-            "Sending range_limit_coin_join transaction to {} with amount {amount_without_fee} fee {fee_estimate} total {}",
-            dest_address.to_hex(), tx_builder.get_total_input_value()?
-        );
 
-        let payment_id = addressed_output_memo(
-            payment_id,
-            self.resources.one_sided_tari_address.clone(),
-            fee_estimate,
-            TxType::CoinJoin,
-        )?;
-        trace!(target: LOG_TARGET, "Finalized payment_id: {payment_id}");
-        self.verify_send(&dest_address, TariAddressFeatures::create_one_sided_only())?;
-
-        // Note: Division by zero is checked during 'prepare_range_limited_coin_join_transaction_to_send'
-        let number_of_outputs = usize::try_from(
-            amount_without_fee
-                .as_u64()
-                .checked_div(range_limit_criteria.target_minimum_amount)
-                .unwrap_or(0),
-        )
-        .map_err(|_e| OutputManagerError::ConversionError("number_of_outputs".to_string()))?
-        .max(1);
-        let mut values = vec![MicroMinotari(range_limit_criteria.target_minimum_amount); number_of_outputs];
-        // Note: 'amount_without_fee >= target_minimum_amount' is checked during
-        //       'prepare_range_limited_coin_join_transaction_to_send'
-        let residual = amount_without_fee.as_u64().saturating_sub(
-            range_limit_criteria
-                .target_minimum_amount
-                .saturating_mul(number_of_outputs as u64),
-        );
-        let first = values.get_mut(0).expect("index exists");
-        first.0 = first.0.saturating_add(residual);
-
-        for value in values {
-            tx_builder.add_stealth_recipient(
-                dest_address.clone(),
-                value,
-                output_features.clone(),
-                payment_id.clone(),
-            )?;
-        }
-        tx_builder.with_memo(payment_id.clone()).with_tx_type(TxType::CoinJoin);
-        tx_builder.reserve_sender_offset_keys(&[])?;
-
-        // Finalize
-        let finalized = tx_builder.build()?;
-        if let Some(change) = finalized.change {
-            let msg = format!(
-                "One sided range_limit_coin_join transaction cannot have a change output: {}",
-                change.value()
-            );
-            error!(target: LOG_TARGET, "{}", msg);
-            return Err(TransactionServiceError::RangeLimitError { reason: msg });
-        }
-        if amount_without_fee != finalized.amount {
-            let msg = format!(
-                "One sided range_limit_coin_join transaction amount mismatch: expected {}, got {}",
-                amount_without_fee, finalized.amount
-            );
-            error!(target: LOG_TARGET, "{}", msg);
-            return Err(TransactionServiceError::RangeLimitError { reason: msg });
-        }
-        if fee_estimate != finalized.fee {
-            let msg = format!(
-                "One sided range_limit_coin_join transaction fee mismatch: expected {}, got {}",
-                fee_estimate, finalized.fee
-            );
-            error!(target: LOG_TARGET, "{}", msg);
-            return Err(TransactionServiceError::RangeLimitError { reason: msg });
-        }
-
-        info!(target: LOG_TARGET, "Finalized one-side transaction TxId: {}", finalized.tx_id);
-
-        // This event being sent is important, but not critical to the protocol being successful. Send only fails if
-        // there are no subscribers.
-        let _result = self
-            .event_publisher
-            .send(Arc::new(TransactionEvent::TransactionCompletedImmediately(
-                finalized.tx_id,
-            )));
-
-        // Broadcast one-sided transaction
-
-        let tx = finalized.transaction.clone();
-        let final_fee = finalized.fee;
-        let change = finalized.change.clone().map(|change| vec![change]);
-        self.resources
-            .output_manager_service
-            .confirm_pending_transaction(temp_tx_id, Some(finalized.tx_id), change)
-            .await
-            .map_err(|e| TransactionServiceProtocolError::new(finalized.tx_id, e.into()))?;
-        final_tx_id = Some(finalized.tx_id);
-        let sent_hashes = finalized.sent_output_hashes.clone();
-        let change_hashes = finalized.change_output_hashes.clone();
-        let mut final_payment_id = payment_id.clone();
-        final_payment_id.set_fee(final_fee);
-        self.submit_transaction(
-            transaction_broadcast_join_handles,
-            CompletedTransaction::new_with_output_hashes(
-                finalized.tx_id,
-                self.resources.one_sided_tari_address.clone(),
-                dest_address.clone(),
-                amount_without_fee,
-                final_fee,
-                tx.clone(),
-                LegacyTransactionStatus::Completed,
-                Utc::now(),
-                TransactionDirection::Outbound,
-                None,
-                None,
-                final_payment_id,
-                sent_hashes,
-                vec![],
-                change_hashes,
-                0,
-            )?,
-        )
-        .await?;
-
-        Ok(finalized.tx_id)
+            Ok(finalized.tx_id)
         }
         .await;
         self.release_failed_send(temp_tx_id, final_tx_id, result).await
@@ -3266,182 +3276,182 @@ where
         let temp_tx_id = TxId::new_random();
         let mut final_tx_id = None;
         let result: Result<_, TransactionServiceError> = async {
-        // let override the payment_id if the address says we should
-        let mut total_send = MicroMinotari::zero();
-        let covenant = Covenant::default();
-        let script = push_pubkey_script(&Default::default());
-        let tip_height = self.db.get_last_scanned_height()?.unwrap_or(0);
-        for (address, amount, memo) in &mut destinations {
-            self.verify_send(address, TariAddressFeatures::create_one_sided_only())?;
-            if let Some(address_payment_id) = address_payment_id(address) {
-                debug!(target: LOG_TARGET, "Address contains memo, overriding memo {} with {:?}", memo, address_payment_id);
-                *memo = MemoField::new_open(address_payment_id, TxType::PaymentToOther)
-                    .map_err(OutputManagerError::InvalidPaymentIdFormat)?;
-            }
-            *memo = memo
-                .clone()
-                .add_sender_address(
-                    self.resources.one_sided_tari_address.clone(),
-                    true,
-                    0.into(),
-                    if *address == self.resources.one_sided_tari_address {
-                        Some(TxType::PaymentToSelf)
-                    } else {
-                        Some(TxType::PaymentToOther)
-                    },
-                )
-                .map_err(TransactionServiceError::InvalidPaymentId)?;
+            // let override the payment_id if the address says we should
+            let mut total_send = MicroMinotari::zero();
+            let covenant = Covenant::default();
+            let script = push_pubkey_script(&Default::default());
+            let tip_height = self.db.get_last_scanned_height()?.unwrap_or(0);
+            for (address, amount, memo) in &mut destinations {
+                self.verify_send(address, TariAddressFeatures::create_one_sided_only())?;
+                if let Some(address_payment_id) = address_payment_id(address) {
+                    debug!(target: LOG_TARGET, "Address contains memo, overriding memo {} with {:?}", memo, address_payment_id);
+                    *memo = MemoField::new_open(address_payment_id, TxType::PaymentToOther)
+                        .map_err(OutputManagerError::InvalidPaymentIdFormat)?;
+                }
+                *memo = memo
+                    .clone()
+                    .add_sender_address(
+                        self.resources.one_sided_tari_address.clone(),
+                        true,
+                        0.into(),
+                        if *address == self.resources.one_sided_tari_address {
+                            Some(TxType::PaymentToSelf)
+                        } else {
+                            Some(TxType::PaymentToOther)
+                        },
+                    )
+                    .map_err(TransactionServiceError::InvalidPaymentId)?;
 
-            // Doing the fee estimate in the oms is going to very complex so lets rather over estimate the fee so that
-            // we have enough to send here
-            let features_and_scripts_byte_size = self
-                .resources
-                .consensus_manager
-                .consensus_constants(tip_height)
-                .transaction_weight_params()
-                .round_up_features_and_scripts_size(
-                    OutputFeatures::default()
-                        .get_serialized_size()
-                        .map_err(|e| OutputManagerError::ConversionError(e.to_string()))?
-                        .saturating_add(
-                            TariScript::default()
-                                .get_serialized_size()
-                                .map_err(|e| OutputManagerError::ConversionError(e.to_string()))?,
-                        )
-                        .saturating_add(
-                            Covenant::new()
-                                .get_serialized_size()
-                                .map_err(|e| OutputManagerError::ConversionError(e.to_string()))?,
-                        )
-                        .saturating_add(memo.get_size()),
-                );
-            let fee_calc = Fee::new(
-                *self
+                // Doing the fee estimate in the oms is going to very complex so lets rather over estimate the fee so that
+                // we have enough to send here
+                let features_and_scripts_byte_size = self
                     .resources
                     .consensus_manager
                     .consensus_constants(tip_height)
-                    .transaction_weight_params(),
-            );
-            let default_output_fee = fee_calc.calculate(fee_per_gram, 0, 0, 1, features_and_scripts_byte_size);
-            total_send = total_send.saturating_add(*amount).saturating_add(default_output_fee);
-        }
+                    .transaction_weight_params()
+                    .round_up_features_and_scripts_size(
+                        OutputFeatures::default()
+                            .get_serialized_size()
+                            .map_err(|e| OutputManagerError::ConversionError(e.to_string()))?
+                            .saturating_add(
+                                TariScript::default()
+                                    .get_serialized_size()
+                                    .map_err(|e| OutputManagerError::ConversionError(e.to_string()))?,
+                            )
+                            .saturating_add(
+                                Covenant::new()
+                                    .get_serialized_size()
+                                    .map_err(|e| OutputManagerError::ConversionError(e.to_string()))?,
+                            )
+                            .saturating_add(memo.get_size()),
+                    );
+                let fee_calc = Fee::new(
+                    *self
+                        .resources
+                        .consensus_manager
+                        .consensus_constants(tip_height)
+                        .transaction_weight_params(),
+                );
+                let default_output_fee = fee_calc.calculate(fee_per_gram, 0, 0, 1, features_and_scripts_byte_size);
+                total_send = total_send.saturating_add(*amount).saturating_add(default_output_fee);
+            }
 
-        // Prepare sender part of the transaction
-        let mut tx_builder = self
-            .resources
-            .output_manager_service
-            .prepare_transaction_to_send(
-                temp_tx_id,
-                total_send,
-                selection_criteria,
-                output_features.clone(),
-                fee_per_gram,
-                script,
-                covenant,
-                destinations.first().expect("already checked").2.clone(),
-            )
-            .await?;
-        let fee_estimate = tx_builder.get_fee_estimate_without_change()?;
-        for (address, amount, memo) in &mut destinations {
-            // Let's override the payment_id if the address says we should
+            // Prepare sender part of the transaction
+            let mut tx_builder = self
+                .resources
+                .output_manager_service
+                .prepare_transaction_to_send(
+                    temp_tx_id,
+                    total_send,
+                    selection_criteria,
+                    output_features.clone(),
+                    fee_per_gram,
+                    script,
+                    covenant,
+                    destinations.first().expect("already checked").2.clone(),
+                )
+                .await?;
+            let fee_estimate = tx_builder.get_fee_estimate_without_change()?;
+            for (address, amount, memo) in &mut destinations {
+                // Let's override the payment_id if the address says we should
 
-            memo.set_fee(fee_estimate);
+                memo.set_fee(fee_estimate);
 
-            tx_builder.add_stealth_recipient(address.clone(), *amount, output_features.clone(), memo.clone())?;
-        }
-        tx_builder.reserve_sender_offset_keys(&[])?;
+                tx_builder.add_stealth_recipient(address.clone(), *amount, output_features.clone(), memo.clone())?;
+            }
+            tx_builder.reserve_sender_offset_keys(&[])?;
 
-        let finalized = tx_builder.build()?;
+            let finalized = tx_builder.build()?;
 
-        // Finalize
+            // Finalize
 
-        info!(target: LOG_TARGET, "Finalized one-side transaction TxId: {}", finalized.tx_id);
+            info!(target: LOG_TARGET, "Finalized one-side transaction TxId: {}", finalized.tx_id);
 
-        // This event being sent is important, but not critical to the protocol being successful. Send only fails if
-        // there are no subscribers.
-        let _result = self
-            .event_publisher
-            .send(Arc::new(TransactionEvent::TransactionCompletedImmediately(
-                finalized.tx_id,
-            )));
+            // This event being sent is important, but not critical to the protocol being successful. Send only fails if
+            // there are no subscribers.
+            let _result = self
+                .event_publisher
+                .send(Arc::new(TransactionEvent::TransactionCompletedImmediately(
+                    finalized.tx_id,
+                )));
 
-        // Broadcast one-sided transaction
+            // Broadcast one-sided transaction
 
-        let tx = finalized.transaction.clone();
-        let change = finalized.change.clone().map(|change| vec![change]);
-        self.resources
-            .output_manager_service
-            .confirm_pending_transaction(temp_tx_id, Some(finalized.tx_id), change)
-            .await
-            .map_err(|e| TransactionServiceProtocolError::new(finalized.tx_id, e.into()))?;
-        final_tx_id = Some(finalized.tx_id);
-        let change_hashes = finalized.change_output_hashes.clone();
+            let tx = finalized.transaction.clone();
+            let change = finalized.change.clone().map(|change| vec![change]);
+            self.resources
+                .output_manager_service
+                .confirm_pending_transaction(temp_tx_id, Some(finalized.tx_id), change)
+                .await
+                .map_err(|e| TransactionServiceProtocolError::new(finalized.tx_id, e.into()))?;
+            final_tx_id = Some(finalized.tx_id);
+            let change_hashes = finalized.change_output_hashes.clone();
 
-        check_transaction_size(&tx, finalized.tx_id)?;
+            check_transaction_size(&tx, finalized.tx_id)?;
 
-        let mut tx_ids = Vec::new();
-        let mut completed_txs = Vec::new();
-        let view_key = self.resources.transaction_key_manager_service.get_view_key().pub_key;
+            let mut tx_ids = Vec::new();
+            let mut completed_txs = Vec::new();
+            let view_key = self.resources.transaction_key_manager_service.get_view_key().pub_key;
 
-        for (i, (address, amount, memo)) in destinations.into_iter().enumerate() {
-            let tx_id = if i == 0 {
-                finalized.tx_id
-            } else {
-                finalized
-                    .sent_outputs
+            for (i, (address, amount, memo)) in destinations.into_iter().enumerate() {
+                let tx_id = if i == 0 {
+                    finalized.tx_id
+                } else {
+                    finalized
+                        .sent_outputs
+                        .get(i)
+                        .ok_or(TransactionServiceError::Other(
+                            "sent_outputs index out of bounds".to_string(),
+                        ))?
+                        .output
+                        .calculate_tx_id(view_key.as_bytes())
+                };
+
+                let sent_hash = finalized
+                    .sent_output_hashes
                     .get(i)
+                    .copied()
                     .ok_or(TransactionServiceError::Other(
-                        "sent_outputs index out of bounds".to_string(),
-                    ))?
-                    .output
-                    .calculate_tx_id(view_key.as_bytes())
-            };
+                        "sent_output_hashes index out of bounds".to_string(),
+                    ))?;
 
-            let sent_hash = finalized
-                .sent_output_hashes
-                .get(i)
-                .copied()
-                .ok_or(TransactionServiceError::Other(
-                    "sent_output_hashes index out of bounds".to_string(),
-                ))?;
+                tx_ids.push(tx_id);
+                let mut final_payment_id = memo.clone();
+                final_payment_id.set_fee(finalized.fee);
+                let completed_tx = CompletedTransaction::new_with_output_hashes(
+                    tx_id,
+                    self.resources.one_sided_tari_address.clone(),
+                    address,
+                    amount,
+                    finalized.fee,
+                    tx.clone(),
+                    LegacyTransactionStatus::Completed,
+                    Utc::now(),
+                    TransactionDirection::Outbound,
+                    None,
+                    None,
+                    final_payment_id,
+                    vec![sent_hash],
+                    vec![],
+                    change_hashes.clone(),
+                    0,
+                )?;
+                completed_txs.push(completed_tx);
+            }
 
-            tx_ids.push(tx_id);
-            let mut final_payment_id = memo.clone();
-            final_payment_id.set_fee(finalized.fee);
-            let completed_tx = CompletedTransaction::new_with_output_hashes(
-                tx_id,
-                self.resources.one_sided_tari_address.clone(),
-                address,
-                amount,
-                finalized.fee,
-                tx.clone(),
-                LegacyTransactionStatus::Completed,
-                Utc::now(),
-                TransactionDirection::Outbound,
-                None,
-                None,
-                final_payment_id,
-                vec![sent_hash],
-                vec![],
-                change_hashes.clone(),
-                0,
-            )?;
-            completed_txs.push(completed_tx);
-        }
+            let first_completed_tx = completed_txs.remove(0);
+            self.submit_transaction(transaction_broadcast_join_handles, first_completed_tx)
+                .await?;
 
-        let first_completed_tx = completed_txs.remove(0);
-        self.submit_transaction(transaction_broadcast_join_handles, first_completed_tx)
-            .await?;
+            for completed_tx in completed_txs {
+                self.db.insert_completed_transaction(completed_tx.tx_id, completed_tx)?;
+                trace!(
+                    target: LOG_TARGET,
+                    "Created transaction for ({}).", finalized.tx_id
+                );
+            }
 
-        for completed_tx in completed_txs {
-            self.db.insert_completed_transaction(completed_tx.tx_id, completed_tx)?;
-            trace!(
-                target: LOG_TARGET,
-                "Created transaction for ({}).", finalized.tx_id
-            );
-        }
-
-        Ok(tx_ids)
+            Ok(tx_ids)
         }
         .await;
         self.release_failed_send(temp_tx_id, final_tx_id, result).await
@@ -3484,293 +3494,293 @@ where
         let mut final_tx_id = None;
         let result: Result<_, TransactionServiceError> = async {
 
-        if claim_public_key.is_none() && sidechain_deployment_key.is_some() {
-            return Err(TransactionServiceError::InvalidBurnTransaction(
-                "A sidechain deployment key was provided without a claim public key".to_string(),
-            ));
-        }
+            if claim_public_key.is_none() && sidechain_deployment_key.is_some() {
+                return Err(TransactionServiceError::InvalidBurnTransaction(
+                    "A sidechain deployment key was provided without a claim public key".to_string(),
+                ));
+            }
 
-        // Derive the commitment mask and sender-offset key up front so we can place the stealth
-        // claim key C = H(r·P)·G + P on chain (rather than the recipient's P). C looks like a
-        // random nonce — unlinkable to P across burns — and gives L2 wallets that scan the chain
-        // a discoverability signal (the L2 can compute expected C from R + p and match). The L2
-        // claim does not require C to be on chain: the off-chain burn proof carries C and binds
-        // the mask-key ownership signature to it, so a wallet may also choose to emit burns with
-        // a default-valued on-chain claim key without breaking claim validity.
-        //
-        // For L2-bound burns r is seed-deterministic so the L1 wallet can regenerate the burn
-        // proof from seed alone after recovery; for plain burns (no L2 recipient) r remains a
-        // random key — there is no proof to regenerate later.
-        let (commitment_mask_key, _) = self
-            .resources
-            .transaction_key_manager_service
-            .get_next_commitment_mask_and_script_key()?;
-        let (derived_sender_offset_key, stealth_claim_public_key) =
-            if let Some(ref account_public_key) = claim_public_key {
-                let r = self
-                    .resources
-                    .transaction_key_manager_service
-                    .derive_burn_sender_offset_key(&commitment_mask_key.key_id)?;
-                let c = self
-                    .resources
-                    .transaction_key_manager_service
-                    .compute_stealth_claim_public_key(&r.key_id, account_public_key)?;
-                (Some(r), Some(c))
-            } else {
-                (None, None)
-            };
-
-        let output_features = match stealth_claim_public_key.as_ref() {
-            // L2-bound burn: on-chain claim_public_key carries the stealth address C, unlinkable
-            // to the recipient P. sidechain_deployment_key (if provided) identifies the target L2
-            // network via the sidechain_id Schnorr signature over the (now-stealth) claim key.
-            Some(c) => OutputFeatures::create_burn_confidential_output(c.clone(), sidechain_deployment_key.as_ref()),
-            None => OutputFeatures::create_burn_output(),
-        };
-
-        // Prepare sender part of the transaction
-        let covenant = Covenant::default();
-        let script = script!(Nop)?;
-        let temp_payment_id = payment_id
-            .clone()
-            .add_sender_address(
-                self.resources.one_sided_tari_address.clone(),
-                false,
-                0.into(),
-                Some(TxType::Burn),
-            )
-            .map_err(TransactionServiceError::InvalidPaymentId)?;
-        let mut tx_builder = self
-            .resources
-            .output_manager_service
-            .prepare_transaction_to_send(
-                temp_tx_id,
-                amount,
-                selection_criteria.clone(),
-                output_features.clone(),
-                fee_per_gram,
-                script,
-                covenant,
-                temp_payment_id,
-            )
-            .await?;
-        let fee = tx_builder.get_fee_estimate_without_change()?;
-
-        let payment_id = payment_id
-            .add_sender_address(
-                self.resources.one_sided_tari_address.clone(),
-                false,
-                fee,
-                Some(TxType::Burn),
-            )
-            .map_err(TransactionServiceError::InvalidPaymentId)?;
-        trace!(
-            target: LOG_TARGET,
-            "Burning transaction start - TxId: {}, amount: {}, fee per gram: {}, payment id: {}, claim pk: {}, \
-            selection: {}",
-            temp_tx_id, amount, fee_per_gram, payment_id, claim_public_key.clone().unwrap_or_default(), selection_criteria
-        );
-
-        tx_builder.with_tx_type(TxType::Burn);
-        tx_builder.with_kernel_features(KernelFeatures::create_burn());
-
-        // Both burn shapes publish a `Nop` script and a burn output type; what differs is where the sender offset
-        // key comes from.
-        let burn_features_and_scripts_size = recipient_output_features_and_scripts_size(
-            self.resources
-                .consensus_manager
-                .consensus_constants(0)
-                .transaction_weight_params(),
-            &output_features,
-            &script!(Nop)?,
-            &Covenant::default(),
-            &payment_id,
-        )?;
-
-        match derived_sender_offset_key {
-            // An L2-bound burn's `r` is derived from the commitment mask so the burn proof can be rebuilt from seed
-            // alone, so it cannot come from the builder's reservation. The output is built here around that key, and
-            // what it contributes to the script offset is registered by hand. Such a burn therefore relies on its
-            // change output to fold in the input script keys, and will not build without one.
-            Some(r) => {
-                let r_private = self
-                    .resources
-                    .transaction_key_manager_service
-                    .key_manager()
-                    .get_private_key(&r.key_id)?;
-                // Ristretto scalar arithmetic, not integer arithmetic: this cannot overflow.
-                #[allow(clippy::arithmetic_side_effects)]
-                let negated_r = PrivateKey::default() - r_private;
-                tx_builder.with_host_derived_partial_script_offset(negated_r);
-
-                // For L2-bound burns, encrypt the recovery payload with DH(P, r) so the L2 wallet can decrypt with
-                // DH(R, p) (where R = sender_offset_public_key on chain, p = L2 account secret). The L1 wallet does
-                // not rely on decrypting `encrypted_data` to recover its own burns on a seed-only rescan - it traces
-                // them via the spent input outputs it owns.
-                let recovery_key_id = TariKeyId::DHEncryptedData {
-                    public_key: claim_public_key.clone().ok_or_else(|| {
-                        TransactionServiceError::ServiceError(
-                            "An L2 bound burn must have a claim public key".to_string(),
-                        )
-                    })?,
-                    private_key: r.key_id.clone().into(),
-                };
-                let output = WalletOutputBuilder::new(amount, commitment_mask_key.key_id.clone())
-                    .with_features(output_features)
-                    .with_script(script!(Nop)?)
-                    .with_input_data(Default::default())
-                    .with_sender_offset_public_key(r.pub_key.clone())
-                    .with_script_key(TariKeyId::Zero)
-                    .with_minimum_value_promise(MicroMinotari::zero())
-                    .encrypt_data_for_recovery(
-                        &self.resources.transaction_key_manager_service,
-                        Some(&recovery_key_id),
-                        payment_id.clone(),
-                    )?
-                    .sign_metadata_signature(&self.resources.transaction_key_manager_service, &r.key_id)?
-                    .try_build(&self.resources.transaction_key_manager_service)?;
-
-                tx_builder.reserve_sender_offset_keys(&[PendingOutput::custom_sender_offset(
-                    amount,
-                    burn_features_and_scripts_size,
-                )])?;
-                tx_builder.add_burn_recipient(output, r.key_id.clone(), Some(recovery_key_id))?;
-            },
-            // A plain burn has no L2 to decrypt the payload, so it falls back to the L1 view key and its sender
-            // offset key comes from the builder's single reservation like any other output.
-            None => {
-                tx_builder.with_recipient_spec(
-                    RecipientSpec::burn(amount, output_features, payment_id.clone())
-                        .with_script(script!(Nop)?)
-                        .with_script_key(RecipientScriptKey::Zero),
-                )?;
-                tx_builder.reserve_sender_offset_keys(&[])?;
-            },
-        };
-
-        let finalized = tx_builder.build()?;
-        // Either shape puts exactly one recipient output on the transaction, and this is the published version of
-        // it - the builder rewrites the encrypted data with the final fee - so it is what the wallet stores and what
-        // the burn proof is built from.
-        let burned_output = finalized
-            .sent_outputs
-            .first()
-            .ok_or_else(|| TransactionServiceError::ServiceError("The burn output was not built".to_string()))?
-            .output
-            .clone();
-
-        self.resources
-            .output_manager_service
-            .add_output_with_tx_id(temp_tx_id, burned_output, None)
-            .await?;
-
-        let change = finalized.change.map(|change| vec![change]);
-        self.resources
-            .output_manager_service
-            .confirm_pending_transaction(temp_tx_id, Some(finalized.tx_id), change)
-            .await
-            .map_err(|e| TransactionServiceProtocolError::new(finalized.tx_id, e.into()))?;
-        final_tx_id = Some(finalized.tx_id);
-
-        info!(target: LOG_TARGET, "Finalized burning transaction - TxId: {}", finalized.tx_id);
-
-        // This event being sent is important, but not critical to the protocol being successful. Send only fails if
-        // there are no subscribers.
-        let _result = self
-            .event_publisher
-            .send(Arc::new(TransactionEvent::TransactionCompletedImmediately(
-                finalized.tx_id,
-            )));
-        let mut final_payment_id = payment_id.clone();
-        final_payment_id.set_fee(finalized.fee);
-        let completed_transaction = CompletedTransaction::new_with_output_hashes(
-            finalized.tx_id,
-            self.resources.one_sided_tari_address.clone(),
-            TariAddress::default(),
-            amount,
-            finalized.fee,
-            finalized.transaction,
-            LegacyTransactionStatus::Completed,
-            Utc::now(),
-            TransactionDirection::Outbound,
-            None,
-            None,
-            final_payment_id,
-            finalized.sent_output_hashes,
-            vec![],
-            finalized.change_output_hashes,
-            0,
-        )?;
-
-        let burn_kernel = completed_transaction
-            .transaction
-            .body
-            .kernels()
-            .iter()
-            .find(|k| k.features.is_burned())
-            .ok_or(TransactionServiceError::InvalidBurnTransaction(
-                "No burn kernel found in transaction".to_string(),
-            ))?
-            .clone();
-
-        self.submit_transaction(transaction_broadcast_join_handles, completed_transaction)
-            .await?;
-        info!(target: LOG_TARGET, "Submitted burning transaction - TxId: {}", finalized.tx_id);
-
-        // Generate claim proof if needed
-        let mut burn_proof = None;
-        if let (Some(claim_public_key), Some(stealth_claim_public_key)) = (claim_public_key, stealth_claim_public_key) {
-            let tx_output = finalized
-                .sent_outputs
-                .first()
-                .expect("a recipient was added, so there must be at least one output");
-            let output_hash = tx_output.output.output_hash();
-            let commitment = tx_output.output.commitment().clone();
-
-            // The ownership proof commits to C (the stealth claim key), not P. A third party
-            // holding the proof cannot construct an L2 claim — only the L2 wallet holding p can
-            // derive the spend secret s = H(R·p) + p against C. C is not carried in the proof:
-            // both ends recompute it from (R, P, p) and the on-chain ConfidentialOutputData
-            // echoes it for the wallets that want chain-side discoverability.
+            // Derive the commitment mask and sender-offset key up front so we can place the stealth
+            // claim key C = H(r·P)·G + P on chain (rather than the recipient's P). C looks like a
+            // random nonce — unlinkable to P across burns — and gives L2 wallets that scan the chain
+            // a discoverability signal (the L2 can compute expected C from R + p and match). The L2
+            // claim does not require C to be on chain: the off-chain burn proof carries C and binds
+            // the mask-key ownership signature to it, so a wallet may also choose to emit burns with
+            // a default-valued on-chain claim key without breaking claim validity.
             //
-            // The proof is also bound to the target sidechain (the deployment key's public key,
-            // which is what `SideChainId::sign` records on-chain) so it cannot be replayed to claim
-            // the burn on a different sidechain/application (tari-ootle#445).
-            let sidechain_id = sidechain_deployment_key
-                .as_ref()
-                .map(CompressedPublicKey::from_secret_key);
-            let ownership_proof = self
+            // For L2-bound burns r is seed-deterministic so the L1 wallet can regenerate the burn
+            // proof from seed alone after recovery; for plain burns (no L2 recipient) r remains a
+            // random key — there is no proof to regenerate later.
+            let (commitment_mask_key, _) = self
                 .resources
                 .transaction_key_manager_service
-                .generate_burn_claim_signature(
-                    &commitment_mask_key.key_id,
-                    amount.as_u64(),
-                    &stealth_claim_public_key,
-                    sidechain_id.as_ref(),
-                )?;
-            let proof = PartialBurnClaimProof {
-                claim_public_key,
-                commitment,
-                ownership_proof,
-                kernel_excess: burn_kernel.excess.as_bytes().to_vec(),
-                kernel_excess_nonce: burn_kernel.excess_sig.get_compressed_public_nonce().to_vec(),
-                kernel_excess_signature: burn_kernel.excess_sig.get_signature().to_vec(),
-                // The key that was actually published on the burn output. For an L2 bound burn that is the
-                // seed-derived `r`, which is what makes the proof reconstructible after recovery.
-                sender_offset_public_key: tx_output.output.sender_offset_public_key().clone(),
+                .get_next_commitment_mask_and_script_key()?;
+            let (derived_sender_offset_key, stealth_claim_public_key) =
+                if let Some(ref account_public_key) = claim_public_key {
+                    let r = self
+                        .resources
+                        .transaction_key_manager_service
+                        .derive_burn_sender_offset_key(&commitment_mask_key.key_id)?;
+                    let c = self
+                        .resources
+                        .transaction_key_manager_service
+                        .compute_stealth_claim_public_key(&r.key_id, account_public_key)?;
+                    (Some(r), Some(c))
+                } else {
+                    (None, None)
+                };
+
+            let output_features = match stealth_claim_public_key.as_ref() {
+                // L2-bound burn: on-chain claim_public_key carries the stealth address C, unlinkable
+                // to the recipient P. sidechain_deployment_key (if provided) identifies the target L2
+                // network via the sidechain_id Schnorr signature over the (now-stealth) claim key.
+                Some(c) => OutputFeatures::create_burn_confidential_output(c.clone(), sidechain_deployment_key.as_ref()),
+                None => OutputFeatures::create_burn_output(),
             };
 
-            self.db.insert_burn_proof(
-                output_hash,
-                &proof,
-                &burn_kernel,
-                tx_output.output.encrypted_data(),
-                tx_output.output.value(),
-            )?;
-            burn_proof = Some(proof);
-        }
+            // Prepare sender part of the transaction
+            let covenant = Covenant::default();
+            let script = script!(Nop)?;
+            let temp_payment_id = payment_id
+                .clone()
+                .add_sender_address(
+                    self.resources.one_sided_tari_address.clone(),
+                    false,
+                    0.into(),
+                    Some(TxType::Burn),
+                )
+                .map_err(TransactionServiceError::InvalidPaymentId)?;
+            let mut tx_builder = self
+                .resources
+                .output_manager_service
+                .prepare_transaction_to_send(
+                    temp_tx_id,
+                    amount,
+                    selection_criteria.clone(),
+                    output_features.clone(),
+                    fee_per_gram,
+                    script,
+                    covenant,
+                    temp_payment_id,
+                )
+                .await?;
+            let fee = tx_builder.get_fee_estimate_without_change()?;
 
-        Ok((finalized.tx_id, burn_proof))
+            let payment_id = payment_id
+                .add_sender_address(
+                    self.resources.one_sided_tari_address.clone(),
+                    false,
+                    fee,
+                    Some(TxType::Burn),
+                )
+                .map_err(TransactionServiceError::InvalidPaymentId)?;
+            trace!(
+                target: LOG_TARGET,
+                "Burning transaction start - TxId: {}, amount: {}, fee per gram: {}, payment id: {}, claim pk: {}, \
+                selection: {}",
+                temp_tx_id, amount, fee_per_gram, payment_id, claim_public_key.clone().unwrap_or_default(), selection_criteria
+            );
+
+            tx_builder.with_tx_type(TxType::Burn);
+            tx_builder.with_kernel_features(KernelFeatures::create_burn());
+
+            // Both burn shapes publish a `Nop` script and a burn output type; what differs is where the sender offset
+            // key comes from.
+            let burn_features_and_scripts_size = recipient_output_features_and_scripts_size(
+                self.resources
+                    .consensus_manager
+                    .consensus_constants(0)
+                    .transaction_weight_params(),
+                &output_features,
+                &script!(Nop)?,
+                &Covenant::default(),
+                &payment_id,
+            )?;
+
+            match derived_sender_offset_key {
+                // An L2-bound burn's `r` is derived from the commitment mask so the burn proof can be rebuilt from seed
+                // alone, so it cannot come from the builder's reservation. The output is built here around that key, and
+                // what it contributes to the script offset is registered by hand. Such a burn therefore relies on its
+                // change output to fold in the input script keys, and will not build without one.
+                Some(r) => {
+                    let r_private = self
+                        .resources
+                        .transaction_key_manager_service
+                        .key_manager()
+                        .get_private_key(&r.key_id)?;
+                    // Ristretto scalar arithmetic, not integer arithmetic: this cannot overflow.
+                    #[allow(clippy::arithmetic_side_effects)]
+                    let negated_r = PrivateKey::default() - r_private;
+                    tx_builder.with_host_derived_partial_script_offset(negated_r);
+
+                    // For L2-bound burns, encrypt the recovery payload with DH(P, r) so the L2 wallet can decrypt with
+                    // DH(R, p) (where R = sender_offset_public_key on chain, p = L2 account secret). The L1 wallet does
+                    // not rely on decrypting `encrypted_data` to recover its own burns on a seed-only rescan - it traces
+                    // them via the spent input outputs it owns.
+                    let recovery_key_id = TariKeyId::DHEncryptedData {
+                        public_key: claim_public_key.clone().ok_or_else(|| {
+                            TransactionServiceError::ServiceError(
+                                "An L2 bound burn must have a claim public key".to_string(),
+                            )
+                        })?,
+                        private_key: r.key_id.clone().into(),
+                    };
+                    let output = WalletOutputBuilder::new(amount, commitment_mask_key.key_id.clone())
+                        .with_features(output_features)
+                        .with_script(script!(Nop)?)
+                        .with_input_data(Default::default())
+                        .with_sender_offset_public_key(r.pub_key.clone())
+                        .with_script_key(TariKeyId::Zero)
+                        .with_minimum_value_promise(MicroMinotari::zero())
+                        .encrypt_data_for_recovery(
+                            &self.resources.transaction_key_manager_service,
+                            Some(&recovery_key_id),
+                            payment_id.clone(),
+                        )?
+                        .sign_metadata_signature(&self.resources.transaction_key_manager_service, &r.key_id)?
+                        .try_build(&self.resources.transaction_key_manager_service)?;
+
+                    tx_builder.reserve_sender_offset_keys(&[PendingOutput::custom_sender_offset(
+                        amount,
+                        burn_features_and_scripts_size,
+                    )])?;
+                    tx_builder.add_burn_recipient(output, r.key_id.clone(), Some(recovery_key_id))?;
+                },
+                // A plain burn has no L2 to decrypt the payload, so it falls back to the L1 view key and its sender
+                // offset key comes from the builder's single reservation like any other output.
+                None => {
+                    tx_builder.with_recipient_spec(
+                        RecipientSpec::burn(amount, output_features, payment_id.clone())
+                            .with_script(script!(Nop)?)
+                            .with_script_key(RecipientScriptKey::Zero),
+                    )?;
+                    tx_builder.reserve_sender_offset_keys(&[])?;
+                },
+            };
+
+            let finalized = tx_builder.build()?;
+            // Either shape puts exactly one recipient output on the transaction, and this is the published version of
+            // it - the builder rewrites the encrypted data with the final fee - so it is what the wallet stores and what
+            // the burn proof is built from.
+            let burned_output = finalized
+                .sent_outputs
+                .first()
+                .ok_or_else(|| TransactionServiceError::ServiceError("The burn output was not built".to_string()))?
+                .output
+                .clone();
+
+            self.resources
+                .output_manager_service
+                .add_output_with_tx_id(temp_tx_id, burned_output, None)
+                .await?;
+
+            let change = finalized.change.map(|change| vec![change]);
+            self.resources
+                .output_manager_service
+                .confirm_pending_transaction(temp_tx_id, Some(finalized.tx_id), change)
+                .await
+                .map_err(|e| TransactionServiceProtocolError::new(finalized.tx_id, e.into()))?;
+            final_tx_id = Some(finalized.tx_id);
+
+            info!(target: LOG_TARGET, "Finalized burning transaction - TxId: {}", finalized.tx_id);
+
+            // This event being sent is important, but not critical to the protocol being successful. Send only fails if
+            // there are no subscribers.
+            let _result = self
+                .event_publisher
+                .send(Arc::new(TransactionEvent::TransactionCompletedImmediately(
+                    finalized.tx_id,
+                )));
+            let mut final_payment_id = payment_id.clone();
+            final_payment_id.set_fee(finalized.fee);
+            let completed_transaction = CompletedTransaction::new_with_output_hashes(
+                finalized.tx_id,
+                self.resources.one_sided_tari_address.clone(),
+                TariAddress::default(),
+                amount,
+                finalized.fee,
+                finalized.transaction,
+                LegacyTransactionStatus::Completed,
+                Utc::now(),
+                TransactionDirection::Outbound,
+                None,
+                None,
+                final_payment_id,
+                finalized.sent_output_hashes,
+                vec![],
+                finalized.change_output_hashes,
+                0,
+            )?;
+
+            let burn_kernel = completed_transaction
+                .transaction
+                .body
+                .kernels()
+                .iter()
+                .find(|k| k.features.is_burned())
+                .ok_or(TransactionServiceError::InvalidBurnTransaction(
+                    "No burn kernel found in transaction".to_string(),
+                ))?
+                .clone();
+
+            self.submit_transaction(transaction_broadcast_join_handles, completed_transaction)
+                .await?;
+            info!(target: LOG_TARGET, "Submitted burning transaction - TxId: {}", finalized.tx_id);
+
+            // Generate claim proof if needed
+            let mut burn_proof = None;
+            if let (Some(claim_public_key), Some(stealth_claim_public_key)) = (claim_public_key, stealth_claim_public_key) {
+                let tx_output = finalized
+                    .sent_outputs
+                    .first()
+                    .expect("a recipient was added, so there must be at least one output");
+                let output_hash = tx_output.output.output_hash();
+                let commitment = tx_output.output.commitment().clone();
+
+                // The ownership proof commits to C (the stealth claim key), not P. A third party
+                // holding the proof cannot construct an L2 claim — only the L2 wallet holding p can
+                // derive the spend secret s = H(R·p) + p against C. C is not carried in the proof:
+                // both ends recompute it from (R, P, p) and the on-chain ConfidentialOutputData
+                // echoes it for the wallets that want chain-side discoverability.
+                //
+                // The proof is also bound to the target sidechain (the deployment key's public key,
+                // which is what `SideChainId::sign` records on-chain) so it cannot be replayed to claim
+                // the burn on a different sidechain/application (tari-ootle#445).
+                let sidechain_id = sidechain_deployment_key
+                    .as_ref()
+                    .map(CompressedPublicKey::from_secret_key);
+                let ownership_proof = self
+                    .resources
+                    .transaction_key_manager_service
+                    .generate_burn_claim_signature(
+                        &commitment_mask_key.key_id,
+                        amount.as_u64(),
+                        &stealth_claim_public_key,
+                        sidechain_id.as_ref(),
+                    )?;
+                let proof = PartialBurnClaimProof {
+                    claim_public_key,
+                    commitment,
+                    ownership_proof,
+                    kernel_excess: burn_kernel.excess.as_bytes().to_vec(),
+                    kernel_excess_nonce: burn_kernel.excess_sig.get_compressed_public_nonce().to_vec(),
+                    kernel_excess_signature: burn_kernel.excess_sig.get_signature().to_vec(),
+                    // The key that was actually published on the burn output. For an L2 bound burn that is the
+                    // seed-derived `r`, which is what makes the proof reconstructible after recovery.
+                    sender_offset_public_key: tx_output.output.sender_offset_public_key().clone(),
+                };
+
+                self.db.insert_burn_proof(
+                    output_hash,
+                    &proof,
+                    &burn_kernel,
+                    tx_output.output.encrypted_data(),
+                    tx_output.output.value(),
+                )?;
+                burn_proof = Some(proof);
+            }
+
+            Ok((finalized.tx_id, burn_proof))
         }
         .await;
         self.release_failed_send(temp_tx_id, final_tx_id, result).await
@@ -4956,23 +4966,14 @@ where
     ) -> Result<T, TransactionServiceError> {
         let tx_id = final_tx_id.unwrap_or(temp_tx_id);
         if result.is_err() && (final_tx_id.is_none() || matches!(self.db.get_any_transaction(tx_id), Ok(None))) {
-            match self
-                .resources
-                .output_manager_service
-                .cancel_pending_transaction(tx_id)
-                .await
-            {
-                Ok(()) => info!(target: LOG_TARGET, "Released the inputs of failed send TxId: {tx_id}"),
-                // It failed before locking anything
-                Err(OutputManagerError::OutputManagerStorageError(OutputManagerStorageError::ValueNotFound)) => {},
-                Err(e) => warn!(target: LOG_TARGET, "Failed to release the inputs of failed send TxId: {tx_id}: {e}"),
-            }
+            self.release_refused_payload(tx_id).await;
         }
         result
     }
 
-    /// Releases whatever a payload that cannot be submitted still has locked under its `tx_id`, so its other inputs
-    /// can be prepared again. Nothing is left under that tx_id once the payload has been submitted.
+    /// Releases whatever a payload that cannot be submitted, or a send that failed, still has locked under its
+    /// `tx_id`, so its other inputs can be prepared again. Nothing is left under that tx_id once the payload has been
+    /// submitted.
     async fn release_refused_payload(&mut self, tx_id: TxId) {
         match self
             .resources
@@ -4980,7 +4981,7 @@ where
             .cancel_pending_transaction(tx_id)
             .await
         {
-            Ok(()) => info!(target: LOG_TARGET, "Released the inputs of prepared TxId: {tx_id} (submit refused)"),
+            Ok(()) => info!(target: LOG_TARGET, "Released the inputs of unsubmitted TxId: {tx_id}"),
             Err(OutputManagerError::OutputManagerStorageError(OutputManagerStorageError::ValueNotFound)) => {},
             Err(e) => warn!(target: LOG_TARGET, "Failed to release the inputs of TxId: {tx_id}: {e}"),
         }
