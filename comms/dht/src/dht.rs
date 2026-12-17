@@ -1321,6 +1321,42 @@ mod test {
         assert_eq!(series_counts(&dht, &relay).await, (0, 1));
     }
 
+    /// Older relays forward oversized Joins and Discoveries, so one is dropped (not passed on) and counts by the signer
+    /// it claims: in relay H's forwarded series when another peer signed it, in H's own when H did. No relay forwards a
+    /// DiscoveryResponse, so an oversized one is always H's own.
+    #[tokio::test]
+    async fn an_oversized_dht_protocol_message_counts_by_its_claimed_signer() {
+        let sybil = make_node_identity();
+        let relay = make_node_identity();
+        let shutdown = Shutdown::new();
+        let dht = build_flood_test_dht(&[&sybil, &relay], &shutdown).await;
+        let spy = service_spy();
+        let mut service = dht.inbound_middleware_layer().layer(spy.to_service());
+
+        for signer in [&sybil, &relay] {
+            for message_type in [
+                DhtMessageType::Join,
+                DhtMessageType::Discovery,
+                DhtMessageType::DiscoveryResponse,
+            ] {
+                let envelope = signed_envelope(
+                    signer,
+                    message_type,
+                    signer.public_key().clone().into(),
+                    None,
+                    vec![0; crate::config::MAX_DHT_PROTOCOL_BODY_BYTES + 1],
+                );
+                service
+                    .call(make_comms_inbound_message(&relay, envelope.to_encoded_bytes().into()))
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(spy.call_count(), 0);
+        // Own: the three H signed and the DiscoveryResponse from the sybil. Forwarded: the sybil's Join and Discovery.
+        assert_eq!(series_counts(&dht, &relay).await, (4, 2));
+    }
+
     /// A header that does not convert counts by the signer it claims: v6.2 relays check only the length of the
     /// ephemeral key, so they pass on one that is not a curve point
     #[tokio::test]
