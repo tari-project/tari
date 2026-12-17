@@ -24,7 +24,7 @@
 use std::sync::{Arc, RwLock};
 use std::{
     ops::Deref,
-    sync::{LazyLock, Mutex},
+    sync::{Mutex, MutexGuard},
 };
 
 use ledger_transport::{APDUAnswer, APDUCommand};
@@ -65,43 +65,172 @@ struct HidManager {
 }
 
 impl HidManager {
-    fn new() -> Result<Self, LedgerDeviceError> {
-        let hidapi = HidApi::new().map_err(|e| LedgerDeviceError::HidApi(e.to_string()))?;
-        Ok(Self { inner: Some(hidapi) })
+    const fn new_uninitialized() -> Self {
+        Self { inner: None }
     }
 
-    fn refresh_if_needed(&mut self) -> Result<(), LedgerDeviceError> {
-        // We need to clear out the inner HidApi instance before creating a new one
-        // This is because only one instance may exist, even when it no longers holds a connection,
-        // and we want this dropped before replacing
+    fn ensure_hidapi(&mut self) -> Result<&HidApi, LedgerDeviceError> {
+        if self.inner.is_none() {
+            let hidapi = HidApi::new().map_err(|e| LedgerDeviceError::HidApi(e.to_string()))?;
+            self.inner = Some(hidapi);
+        }
+        self.inner
+            .as_ref()
+            .ok_or_else(|| LedgerDeviceError::HidApi("HidApi instance missing after initialization".to_string()))
+    }
+
+    fn refresh(&mut self) -> Result<&HidApi, LedgerDeviceError> {
+        // Clear out the inner HidApi instance before creating a new one: only one active enumeration should be kept,
+        // and dropping the old instance before re-enumerating avoids holding stale device metadata across USB resets.
         self.inner = None;
-
         self.inner = Some(HidApi::new().map_err(|e| LedgerDeviceError::HidApiRefresh(e.to_string()))?);
-
-        Ok(())
+        self.inner
+            .as_ref()
+            .ok_or_else(|| LedgerDeviceError::HidApiRefresh("HidApi instance missing after refresh".to_string()))
     }
 
-    fn get_hidapi(&self) -> Option<&HidApi> {
-        self.inner.as_ref()
+    fn invalidate(&mut self) {
+        self.inner = None;
+    }
+
+    fn open_transport(&mut self) -> Result<TransportNativeHID, LedgerDeviceError> {
+        let api = self.ensure_hidapi()?;
+        if let Ok(transport) = TransportNativeHID::new(api) {
+            return Ok(transport);
+        }
+        let refreshed = self.refresh()?;
+        TransportNativeHID::new(refreshed).map_err(|e| LedgerDeviceError::TransportConnect(e.to_string()))
     }
 }
 
-static HID_MANAGER: LazyLock<Mutex<HidManager>> =
-    LazyLock::new(|| Mutex::new(HidManager::new().expect("Failed to initialize HidManager")));
+static HID_MANAGER: Mutex<HidManager> = Mutex::new(HidManager::new_uninitialized());
 
-pub fn get_transport() -> Result<TransportNativeHID, LedgerDeviceError> {
-    let mut manager = HID_MANAGER
-        .lock()
-        .map_err(|_| LedgerDeviceError::TransportConnect("Mutex lock error".to_string()))?;
+/// Process-wide APDU session lock.
+///
+/// Serialises both single-APDU exchanges and multi-chunk instruction sequences (`GetScriptOffset` and
+/// `GetOneSidedMetadataSignature`) across threads so that:
+/// 1. on HID, at most one `HidDevice` handle is ever open at a time (avoiding `hidapi-rs#81` concurrent-open device
+///    locks and 64-byte HID frame stealing between background wallet scanning and interactive sends);
+/// 2. no unrelated instruction from another thread can interleave between chunks of a multi-chunk request and reset the
+///    device's chunk context.
+static SESSION_LOCK: Mutex<()> = Mutex::new(());
 
-    match TransportNativeHID::new(manager.get_hidapi().unwrap()) {
-        Ok(transport) => Ok(transport),
-        Err(_) => {
-            manager.refresh_if_needed()?;
-            TransportNativeHID::new(manager.get_hidapi().unwrap())
-                .map_err(|e| LedgerDeviceError::TransportConnect(e.to_string()))
+fn lock_session() -> MutexGuard<'static, ()> {
+    match SESSION_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            let guard = poisoned.into_inner();
+            SESSION_LOCK.clear_poison();
+            guard
         },
     }
+}
+
+fn lock_hid_manager() -> MutexGuard<'static, HidManager> {
+    match HID_MANAGER.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            let mut guard = poisoned.into_inner();
+            guard.invalidate();
+            HID_MANAGER.clear_poison();
+            guard
+        },
+    }
+}
+
+pub fn get_transport() -> Result<TransportNativeHID, LedgerDeviceError> {
+    lock_hid_manager().open_transport()
+}
+
+/// An exclusive session to the Ledger transport, held across one logical instruction (one or more APDU chunks).
+pub struct LedgerSession<'a> {
+    backend: SessionBackend<'a>,
+    _session_guard: MutexGuard<'a, ()>,
+}
+
+enum SessionBackend<'a> {
+    #[cfg(feature = "test_transport")]
+    Registered(Arc<dyn LedgerTransport>),
+    Hid {
+        // `transport` is declared before `manager` so the OS HID handle always closes before `HID_MANAGER` unlocks.
+        transport: Option<TransportNativeHID>,
+        manager: MutexGuard<'a, HidManager>,
+    },
+}
+
+impl LedgerSession<'_> {
+    /// Execute one APDU within this exclusive session.
+    pub fn execute<D: Deref<Target = [u8]>>(
+        &mut self,
+        command: &Command<D>,
+    ) -> Result<APDUAnswer<Vec<u8>>, LedgerDeviceError> {
+        match &mut self.backend {
+            #[cfg(feature = "test_transport")]
+            SessionBackend::Registered(transport) => transport.exchange(&command.to_apdu_command()),
+            SessionBackend::Hid { transport, manager } => {
+                if transport.is_none() {
+                    *transport = Some(manager.open_transport()?);
+                }
+                let active = transport.as_ref().ok_or_else(|| {
+                    LedgerDeviceError::TransportConnect("HID transport missing after open".to_string())
+                })?;
+                let result = active
+                    .exchange(&command.inner)
+                    .map_err(|e| LedgerDeviceError::TransportExchange(e.to_string()));
+                if result.is_err() {
+                    // Drop the handle first and force re-enumeration on the next session so a USB reset (e.g. Ledger
+                    // screen saver lock/unlock or app restart) never reuses a stale cached `DeviceInfo`.
+                    *transport = None;
+                    manager.invalidate();
+                }
+                result
+            },
+        }
+    }
+
+    fn close_transport(&mut self) {
+        match &mut self.backend {
+            #[cfg(feature = "test_transport")]
+            SessionBackend::Registered(_) => {},
+            SessionBackend::Hid { transport, .. } => {
+                *transport = None;
+            },
+        }
+    }
+}
+
+impl Drop for LedgerSession<'_> {
+    fn drop(&mut self) {
+        self.close_transport();
+    }
+}
+
+/// Run `f` inside an exclusive Ledger session, preventing concurrent HID handle opens and preventing unrelated
+/// instructions from interleaving into multi-chunk sequences.
+pub fn with_ledger_session<T, F>(f: F) -> Result<T, LedgerDeviceError>
+where F: FnOnce(&mut LedgerSession<'_>) -> Result<T, LedgerDeviceError> {
+    let session_guard = lock_session();
+
+    #[cfg(feature = "test_transport")]
+    if let Some(transport) = registered_transport() {
+        let mut session = LedgerSession {
+            backend: SessionBackend::Registered(transport),
+            _session_guard: session_guard,
+        };
+        return f(&mut session);
+    }
+
+    let manager = lock_hid_manager();
+    let mut session = LedgerSession {
+        backend: SessionBackend::Hid {
+            transport: None,
+            manager,
+        },
+        _session_guard: session_guard,
+    };
+    let result = f(&mut session);
+    session.close_transport();
+    result
 }
 
 /// A connection to a Ledger device that can exchange APDUs with it.
@@ -228,18 +357,10 @@ impl<D: Deref<Target = [u8]>> Command<D> {
     ///
     /// May block indefinitely on user interaction - see [`LedgerTransport`].
     ///
-    /// A fresh HID connection is opened per exchange, which is how this has always worked and is cheap enough that
-    /// reusing one is not worth the reconnect handling. Connection lifetime is each transport's own business, so a
-    /// registered test transport is free to hold a persistent connection instead.
+    /// Serialised process-wide via [`with_ledger_session`] so concurrent wallet tasks never open multiple HID handles
+    /// to the same device (`hidapi-rs#81`) or interleave frames across exchanges.
     pub fn execute(&self) -> Result<APDUAnswer<Vec<u8>>, LedgerDeviceError> {
-        #[cfg(feature = "test_transport")]
-        if let Some(transport) = registered_transport() {
-            return transport.exchange(&self.to_apdu_command());
-        }
-
-        get_transport()?
-            .exchange(&self.inner)
-            .map_err(|e| LedgerDeviceError::TransportExchange(e.to_string()))
+        with_ledger_session(|session| session.execute(self))
     }
 
     /// Send this command over a caller supplied transport.

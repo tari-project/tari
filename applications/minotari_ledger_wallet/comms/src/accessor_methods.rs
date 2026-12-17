@@ -84,10 +84,43 @@ use tari_utilities::{ByteArray, hex::Hex};
 
 use crate::{
     error::LedgerDeviceError,
-    ledger_wallet::{Command, EXPECTED_NAME, MIN_LEDGER_APP_VERSION},
+    ledger_wallet::{Command, EXPECTED_NAME, MIN_LEDGER_APP_VERSION, with_ledger_session},
 };
 
 const LOG_TARGET: &str = "ledger_wallet::accessor_methods";
+
+/// BOLOS OS-level status words returned before or outside the application's own `AppSW` table (for example when the
+/// Ledger screen saver / PIN lock is active or when the device is sitting on the BOLOS dashboard).
+const SW_LOCKED_DEVICE: u16 = 0x5515;
+const SW_BOLOS_LOCKED_ALT: u16 = 0x6804;
+const SW_SECURITY_STATUS_NOT_SATISFIED: u16 = 0x6982;
+const SW_INS_NOT_SUPPORTED_OS: u16 = 0x6d00;
+const SW_CLA_NOT_SUPPORTED: u16 = 0x6e00;
+
+fn describe_status_word(retcode: u16) -> String {
+    if let Ok(sw) = AppSW::try_from(retcode) {
+        return format!("{sw:?} ({retcode:#06x})");
+    }
+    match retcode {
+        SW_LOCKED_DEVICE | SW_BOLOS_LOCKED_ALT | SW_SECURITY_STATUS_NOT_SATISFIED => {
+            format!("Ledger device is locked ({retcode:#06x}); unlock the device and try again")
+        },
+        SW_CLA_NOT_SUPPORTED | SW_INS_NOT_SUPPORTED_OS => {
+            format!("Minotari Wallet application is not open on the Ledger ({retcode:#06x})")
+        },
+        _ => format!("unexpected status word ({retcode:#06x})"),
+    }
+}
+
+fn ensure_ok_status(operation: &str, retcode: u16) -> Result<(), LedgerDeviceError> {
+    if retcode == AppSW::Ok as u16 {
+        return Ok(());
+    }
+    Err(LedgerDeviceError::Processing(format!(
+        "{operation}: {}",
+        describe_status_word(retcode)
+    )))
+}
 
 /// The script signature key
 pub enum ScriptSignatureKey {
@@ -282,6 +315,10 @@ pub fn ledger_get_app_name() -> Result<String, LedgerDeviceError> {
     .execute()
     {
         Ok(response) => {
+            if matches!(response.retcode(), SW_CLA_NOT_SUPPORTED | SW_INS_NOT_SUPPORTED_OS) {
+                return Err(LedgerDeviceError::ApplicationNotStarted);
+            }
+            ensure_ok_status("GetAppName", response.retcode())?;
             let name = match std::str::from_utf8(TextReply::decode(response.data()).text) {
                 Ok(val) => {
                     if val.is_empty() {
@@ -307,6 +344,10 @@ pub fn ledger_get_version() -> Result<String, LedgerDeviceError> {
     .execute()
     {
         Ok(response) => {
+            if matches!(response.retcode(), SW_CLA_NOT_SUPPORTED | SW_INS_NOT_SUPPORTED_OS) {
+                return Err(LedgerDeviceError::ApplicationNotStarted);
+            }
+            ensure_ok_status("GetVersion", response.retcode())?;
             let name = match std::str::from_utf8(TextReply::decode(response.data()).text) {
                 Ok(val) => {
                     if val.is_empty() {
@@ -329,11 +370,12 @@ pub fn ledger_get_public_spend_key(account: u64) -> Result<CompressedPublicKey, 
 
     match Command::from_request(&GetPublicSpendKeyRequest { account }).execute() {
         Ok(result) => {
+            ensure_ok_status("GetPublicSpendKey", result.retcode())?;
             let Ok(reply) = KeyReply::decode(result.data()) else {
                 return Err(LedgerDeviceError::Processing(format!(
-                    "GetPublicSpendKey: expected 1 + 32 bytes, got {} ({:?})",
+                    "GetPublicSpendKey: expected 1 + 32 bytes, got {} ({})",
                     result.data().len(),
-                    AppSW::try_from(result.retcode())?
+                    describe_status_word(result.retcode())
                 )));
             };
             let public_alpha = CompressedPublicKey::from_canonical_bytes(reply.key)?;
@@ -362,11 +404,12 @@ pub fn ledger_get_public_key(
 
     match Command::from_request(&request).execute() {
         Ok(result) => {
+            ensure_ok_status("GetPublicKey", result.retcode())?;
             let Ok(reply) = KeyReply::decode(result.data()) else {
                 return Err(LedgerDeviceError::Processing(format!(
-                    "GetPublicKey: expected 1 + 32 bytes, got {} ({:?})",
+                    "GetPublicKey: expected 1 + 32 bytes, got {} ({})",
                     result.data().len(),
-                    AppSW::try_from(result.retcode())?
+                    describe_status_word(result.retcode())
                 )));
             };
             let public_key = RistrettoPublicKey::from_canonical_bytes(reply.key)?;
@@ -414,11 +457,12 @@ pub fn ledger_get_script_signature(
 
     match command.execute() {
         Ok(result) => {
+            ensure_ok_status("GetScriptSignature", result.retcode())?;
             let Ok(reply) = ComAndPubSigReply::decode(result.data()) else {
                 return Err(LedgerDeviceError::Processing(format!(
-                    "GetScriptSignature: expected 161 bytes, got {} ({:?})",
+                    "GetScriptSignature: expected 161 bytes, got {} ({})",
                     result.data().len(),
-                    AppSW::try_from(result.retcode())?
+                    describe_status_word(result.retcode())
                 )));
             };
             let signature = ComAndPubSignature::new(
@@ -494,22 +538,33 @@ pub fn ledger_get_script_offset(
         derived_script_keys: &derived_script_keys,
     };
 
-    let mut result = None;
-    for chunk in request.chunks() {
-        match Command::from_request(&chunk).execute() {
-            Ok(r) => result = Some(r),
-            Err(e) => return Err(LedgerDeviceError::Processing(format!("GetScriptOffset: {e}"))),
+    let result = with_ledger_session(|session| {
+        let mut last = None;
+        for chunk in request.chunks() {
+            let answer = session
+                .execute(&Command::from_request(&chunk))
+                .map_err(|e| LedgerDeviceError::Processing(format!("GetScriptOffset: {e}")))?;
+            if chunk.more && answer.retcode() != AppSW::Ok as u16 {
+                return Err(LedgerDeviceError::Processing(format!(
+                    "GetScriptOffset: chunk {} refused ({})",
+                    chunk.chunk_number,
+                    describe_status_word(answer.retcode())
+                )));
+            }
+            last = Some(answer);
         }
-    }
+        Ok(last)
+    })?;
 
     match result {
         Some(result) => {
+            ensure_ok_status("GetScriptOffset", result.retcode())?;
             let Ok(reply) = ScriptOffsetReply::decode(result.data()) else {
                 return Err(LedgerDeviceError::Processing(format!(
-                    "GetScriptOffset: expected {} bytes, got {} ({:?})",
+                    "GetScriptOffset: expected {} bytes, got {} ({})",
                     SCRIPT_OFFSET_REPLY_SIZE,
                     result.data().len(),
-                    AppSW::try_from(result.retcode())?
+                    describe_status_word(result.retcode())
                 )));
             };
             let version = reply.version;
@@ -537,11 +592,12 @@ pub fn ledger_get_view_key(account: u64) -> Result<PrivateKey, LedgerDeviceError
 
     match Command::from_request(&GetViewKeyRequest { account }).execute() {
         Ok(result) => {
+            ensure_ok_status("GetViewKey", result.retcode())?;
             let Ok(reply) = KeyReply::decode(result.data()) else {
                 return Err(LedgerDeviceError::Processing(format!(
-                    "GetViewKey: expected 1 + 32 bytes, got {} ({:?})",
+                    "GetViewKey: expected 1 + 32 bytes, got {} ({})",
                     result.data().len(),
-                    AppSW::try_from(result.retcode())?
+                    describe_status_word(result.retcode())
                 )));
             };
             let view_key = PrivateKey::from_canonical_bytes(reply.key)?;
@@ -572,11 +628,12 @@ pub fn ledger_get_dh_shared_secret(
 
     match Command::from_request(&request).execute() {
         Ok(result) => {
+            ensure_ok_status("GetDHSharedSecret", result.retcode())?;
             let Ok(reply) = KeyReply::decode(result.data()) else {
                 return Err(LedgerDeviceError::Processing(format!(
-                    "GetDHSharedSecret: expected 1 + 32 bytes, got {} ({:?})",
+                    "GetDHSharedSecret: expected 1 + 32 bytes, got {} ({})",
                     result.data().len(),
-                    AppSW::try_from(result.retcode())?
+                    describe_status_word(result.retcode())
                 )));
             };
             let shared_secret = CompressedPublicKey::from_canonical_bytes(reply.key)?;
@@ -599,12 +656,13 @@ pub fn ledger_generate_ephemeral_nonce(account: u64) -> Result<(u64, CompressedP
 
     match Command::from_request(&GenerateEphemeralNonceRequest { account }).execute() {
         Ok(result) => {
+            ensure_ok_status("GenerateEphemeralNonce", result.retcode())?;
             let Ok(reply) = EphemeralNonceReply::decode(result.data()) else {
                 return Err(LedgerDeviceError::Processing(format!(
-                    "GenerateEphemeralNonce: expected {} bytes, got {} ({:?})",
+                    "GenerateEphemeralNonce: expected {} bytes, got {} ({})",
                     EPHEMERAL_NONCE_REPLY_SIZE,
                     result.data().len(),
-                    AppSW::try_from(result.retcode())?
+                    describe_status_word(result.retcode())
                 )));
             };
             let version = reply.version;
@@ -672,11 +730,12 @@ pub fn ledger_get_raw_schnorr_signature(
 
     match Command::from_request(&request).execute() {
         Ok(result) => {
+            ensure_ok_status("GetRawSchnorrSignature", result.retcode())?;
             let Ok(reply) = SchnorrReply::decode(result.data()) else {
                 return Err(LedgerDeviceError::Processing(format!(
-                    "GetRawSchnorrSignature: expected 65 bytes, got {} ({:?})",
+                    "GetRawSchnorrSignature: expected 65 bytes, got {} ({})",
                     result.data().len(),
-                    AppSW::try_from(result.retcode())?
+                    describe_status_word(result.retcode())
                 )));
             };
 
@@ -758,11 +817,12 @@ pub fn ledger_get_raw_schnorr_signature_legacy_nonce(
 
     match Command::from_request(&request).execute() {
         Ok(result) => {
+            ensure_ok_status("GetRawSchnorrSignatureLegacyNonce", result.retcode())?;
             let Ok(reply) = SchnorrReply::decode(result.data()) else {
                 return Err(LedgerDeviceError::Processing(format!(
-                    "GetRawSchnorrSignatureLegacyNonce: expected 65 bytes, got {} ({:?})",
+                    "GetRawSchnorrSignatureLegacyNonce: expected 65 bytes, got {} ({})",
                     result.data().len(),
-                    AppSW::try_from(result.retcode())?
+                    describe_status_word(result.retcode())
                 )));
             };
 
@@ -802,11 +862,12 @@ pub fn ledger_get_script_schnorr_signature(
 
     match Command::from_request(&request).execute() {
         Ok(result) => {
+            ensure_ok_status("GetScriptSchnorrSignature", result.retcode())?;
             let Ok(reply) = SchnorrReply::decode(result.data()) else {
                 return Err(LedgerDeviceError::Processing(format!(
-                    "GetScriptSchnorrSignature: expected 65 bytes, got {} ({:?})",
+                    "GetScriptSchnorrSignature: expected 65 bytes, got {} ({})",
                     result.data().len(),
-                    AppSW::try_from(result.retcode())?
+                    describe_status_word(result.retcode())
                 )));
             };
 
@@ -904,38 +965,42 @@ pub fn ledger_get_one_sided_metadata_signature(
     }
     verify_ledger_application()?;
 
-    let mut result = None;
-    for chunk in request.chunks() {
-        let answer = Command::from_request(&chunk)
-            .execute()
-            .map_err(|e| LedgerDeviceError::Instruction(format!("GetOneSidedMetadataSignature: {e}")))?;
-        if answer.retcode() == AppSW::UserCancelled as u16 {
-            return Err(LedgerDeviceError::UserCancelled);
+    let result = with_ledger_session(|session| {
+        let mut last = None;
+        for chunk in request.chunks() {
+            let answer = session
+                .execute(&Command::from_request(&chunk))
+                .map_err(|e| LedgerDeviceError::Instruction(format!("GetOneSidedMetadataSignature: {e}")))?;
+            if answer.retcode() == AppSW::UserCancelled as u16 {
+                return Err(LedgerDeviceError::UserCancelled);
+            }
+            // An application from before the chunked layout does not serve its instruction byte at all, and refuses
+            // the head. Say that the application needs updating rather than reporting a refused chunk.
+            if chunk.chunk_number == 0 && answer.retcode() == AppSW::InsNotSupported as u16 {
+                return Err(LedgerDeviceError::ApplicationOutdated(
+                    "it does not serve the chunked GetOneSidedMetadataSignature".to_string(),
+                ));
+            }
+            // Every chunk but the last is answered with an empty `Ok`; a refusal ends the exchange.
+            if chunk.more && answer.retcode() != AppSW::Ok as u16 {
+                return Err(LedgerDeviceError::Processing(format!(
+                    "GetOneSidedMetadataSignature: chunk {} refused ({})",
+                    chunk.chunk_number,
+                    describe_status_word(answer.retcode())
+                )));
+            }
+            last = Some(answer);
         }
-        // An application from before the chunked layout does not serve its instruction byte at all, and refuses the
-        // head. Say that the application needs updating rather than reporting a refused chunk.
-        if chunk.chunk_number == 0 && answer.retcode() == AppSW::InsNotSupported as u16 {
-            return Err(LedgerDeviceError::ApplicationOutdated(
-                "it does not serve the chunked GetOneSidedMetadataSignature".to_string(),
-            ));
-        }
-        // Every chunk but the last is answered with an empty `Ok`; a refusal ends the exchange.
-        if chunk.more && answer.retcode() != AppSW::Ok as u16 {
-            return Err(LedgerDeviceError::Processing(format!(
-                "GetOneSidedMetadataSignature: chunk {} refused ({:?})",
-                chunk.chunk_number,
-                AppSW::try_from(answer.retcode())
-            )));
-        }
-        result = Some(answer);
-    }
+        Ok(last)
+    })?;
     let result =
         result.ok_or_else(|| LedgerDeviceError::Processing("GetOneSidedMetadataSignature: No result".to_string()))?;
+    ensure_ok_status("GetOneSidedMetadataSignature", result.retcode())?;
     let Ok(reply) = ComAndPubSigReply::decode(result.data()) else {
         return Err(LedgerDeviceError::Processing(format!(
-            "'get_one_sided_metadata_signature' insufficient data - expected 161 got {} bytes ({:?})",
+            "'get_one_sided_metadata_signature' insufficient data - expected 161 got {} bytes ({})",
             result.data().len(),
-            AppSW::try_from(result.retcode())
+            describe_status_word(result.retcode())
         )));
     };
     Ok(ComAndPubSignature::new(
