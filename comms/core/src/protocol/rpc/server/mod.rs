@@ -1541,10 +1541,15 @@ where
                     reason
                 );
                 // The substream is not read meanwhile
-                tokio::select! {
+                let abandoned = tokio::select! {
                     biased;
                     _ = stop_rx.changed() => return Err(RpcServerError::SessionStopped),
-                    _ = &mut call => {},
+                    result = &mut call => result,
+                };
+                // Still counted, or a FIN (or hang-up) right behind each bad request would hide it. An abandoned
+                // success does not reset the count: the client never received it.
+                if matches!(&abandoned, Ok(Err(status)) if status.is_rejected_before_handler()) {
+                    self.count_pre_handler_rejection().await;
                 }
                 return match reason {
                     // The session carries on with the next request. An abandoned call is not activity.

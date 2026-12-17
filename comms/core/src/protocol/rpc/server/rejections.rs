@@ -21,6 +21,7 @@
 //  USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 use std::{
+    cmp,
     collections::{HashMap, VecDeque},
     sync::{Mutex, PoisonError},
     time::Duration,
@@ -41,15 +42,26 @@ pub(super) struct RejectionCounter {
     max_rejections: usize,
     window: Duration,
     /// The time of each of a peer's rejections within the window, oldest first
-    peers: Mutex<HashMap<NodeId, VecDeque<Instant>>>,
+    peers: Mutex<Peers>,
 }
+
+#[derive(Default)]
+struct Peers {
+    times: HashMap<NodeId, VecDeque<Instant>>,
+    /// The number of peers left by the last prune. The map is pruned again once it has doubled, so pruning costs O(1)
+    /// per rejection amortised.
+    pruned_len: usize,
+}
+
+/// Below this many peers the map is not worth pruning
+const MIN_PRUNE_LEN: usize = 64;
 
 impl RejectionCounter {
     pub fn new(max_rejections: usize, window: Duration) -> Self {
         Self {
             max_rejections,
             window,
-            peers: Mutex::new(HashMap::new()),
+            peers: Mutex::new(Peers::default()),
         }
     }
 
@@ -57,10 +69,16 @@ impl RejectionCounter {
     /// within the window.
     pub fn record(&self, node_id: &NodeId) -> bool {
         let now = Instant::now();
-        let mut peers = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
-        // Drops every peer whose last rejection is outside the window, so the map only holds recent offenders
-        peers.retain(|_, times| times.back().is_some_and(|t| now.duration_since(*t) < self.window));
-        let times = peers.entry(node_id.clone()).or_default();
+        let mut guard = self.peers.lock().unwrap_or_else(PoisonError::into_inner);
+        let peers = &mut *guard;
+        if peers.times.len() >= cmp::max(MIN_PRUNE_LEN, peers.pruned_len.saturating_mul(2)) {
+            // Drops every peer whose last rejection is outside the window, so the map only holds recent offenders
+            peers
+                .times
+                .retain(|_, times| times.back().is_some_and(|t| now.duration_since(*t) < self.window));
+            peers.pruned_len = peers.times.len();
+        }
+        let times = peers.times.entry(node_id.clone()).or_default();
         while times.front().is_some_and(|t| now.duration_since(*t) >= self.window) {
             times.pop_front();
         }
@@ -68,7 +86,7 @@ impl RejectionCounter {
         if times.len() < self.max_rejections {
             return false;
         }
-        peers.remove(node_id);
+        peers.times.remove(node_id);
         true
     }
 
@@ -77,6 +95,7 @@ impl RejectionCounter {
         self.peers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .times
             .remove(node_id);
     }
 }
@@ -131,5 +150,20 @@ mod test {
         assert!(!counter.record(&node_id(1)));
         assert!(!counter.record(&node_id(2)));
         assert!(counter.record(&node_id(1)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_peers_are_pruned() {
+        let counter = RejectionCounter::new(10, Duration::from_secs(60));
+        let stale = u8::try_from(MIN_PRUNE_LEN).unwrap();
+        for byte in 0..stale {
+            assert!(!counter.record(&node_id(byte)));
+        }
+        time::advance(Duration::from_secs(61)).await;
+        // The map is at the prune size, so this rejection prunes every stale peer
+        assert!(!counter.record(&node_id(stale)));
+        let peers = counter.peers.lock().unwrap();
+        assert_eq!(peers.times.len(), 1);
+        assert_eq!(peers.pruned_len, 0);
     }
 }

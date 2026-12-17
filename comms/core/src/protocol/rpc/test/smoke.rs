@@ -2324,3 +2324,35 @@ async fn handler_bad_requests_do_not_count_and_success_resets_the_count() {
     .await;
     assert!(banned, "the peer was not banned");
 }
+
+/// A FIN sent right behind each bad request abandons it, but the rejection is still counted
+#[tokio::test]
+async fn abandoned_pre_handler_rejections_are_still_counted() {
+    use futures::SinkExt;
+
+    let builder = RpcServer::builder()
+        .with_minimum_client_deadline(Duration::from_secs(0))
+        .with_pre_handler_rejection_ban(3, Duration::from_secs(60), Duration::from_secs(300));
+    let (notif_tx, context, connectivity, _shutdown) = setup_server_recording_bans(builder).await;
+    let (_, peer) = connect_peer(&notif_tx, &context).await;
+    let mut framed = open_raw_session(&peer).await;
+
+    for request_id in 1..=3 {
+        // In one write, so the FIN is waiting when the call starts
+        framed
+            .feed(say_hello_frame_with_payload(request_id, vec![0xff]))
+            .await
+            .unwrap();
+        framed
+            .feed(say_hello_frame(request_id, rpc::message::RpcMessageFlags::FIN.bits()))
+            .await
+            .unwrap();
+        framed.flush().await.unwrap();
+    }
+    let banned = holds_within(Duration::from_secs(5), || {
+        let connectivity = connectivity.clone();
+        async move { !connectivity.take_banned_peers().await.is_empty() }
+    })
+    .await;
+    assert!(banned, "the peer was not banned");
+}

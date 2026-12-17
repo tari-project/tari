@@ -184,8 +184,11 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   payload over its decode budget); a request that succeeds clears the count. A peer on an incompatible version that
   keeps calling can be banned for that time. The limits are set with
   `RpcServerBuilder::with_pre_handler_rejection_ban`.
+  Messages over the request size limit that arrive while a response is streaming are ignored unread and do not count.
 - **Not covered:** A handler's own `BadRequest` (a semantically invalid request) and an admission refusal (`Busy`, see
-  A-P2PRPC-01) must not count, and one peer must not be able to get another banned.
+  A-P2PRPC-01) must not count, and one peer must not be able to get another banned. A peer that sends a valid request between
+  its bad ones (for example 9 bad to 1 valid) is never banned; each bad request still costs the server only a bounded
+  decode-budget scan.
 - **Where:** `comms/core` (`protocol/rpc/server`, `protocol/rpc/status.rs`, `protocol/rpc/message.rs`).
 - **Recorded:** 2026-12-17.
 
