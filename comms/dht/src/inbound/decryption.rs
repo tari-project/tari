@@ -334,9 +334,9 @@ where S: Service<DecryptedDhtMessage, Response = (), Error = PipelineError>
         // Relays of every version reject these failures before forwarding, so the source is to blame for them and they
         // count as its own. The exceptions stay counted by the claimed signer: a non-canonical signature encoding
         // (older relays do not check it), a Join that fails to verify (v6.2 and older relays re-encode the
-        // Join body they propagate, which breaks its signature: audit finding A, fixed by #8146), and an oversized DHT
-        // protocol message (older relays forward one; it can count as own once every supported relay version checks
-        // the size).
+        // Join body they propagate, which breaks its signature: audit finding A, fixed by #8146), and an oversized Join
+        // or Discovery (older relays forward one; it can count as own once every supported relay version checks the
+        // size). No relay forwards a DiscoveryResponse, so an oversized one is the source's own.
         let own = || metrics::set_flood_series(FloodSeries::Own);
         if !message.is_semantically_valid() {
             own();
@@ -357,6 +357,9 @@ where S: Service<DecryptedDhtMessage, Response = (), Error = PipelineError>
         // Checked on the received bytes so that relays which cannot decrypt a Discovery apply it too, and before the
         // signature so that an oversized body costs no verification
         if message.dht_header.message_type.is_dht_message() && message.body.len() > MAX_DHT_PROTOCOL_BODY_BYTES {
+            if !message.dht_header.message_type.is_forwardable() {
+                own();
+            }
             return Err(DecryptionError::OversizedDhtProtocolMessage);
         }
 
