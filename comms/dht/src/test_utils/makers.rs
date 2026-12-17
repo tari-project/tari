@@ -65,6 +65,22 @@ pub fn make_node_identity() -> Arc<NodeIdentity> {
     make_identity(PeerFeatures::COMMUNICATION_NODE)
 }
 
+/// A node identity claiming `count` addresses of the largest shape peer validation accepts: a 253-byte DNS name and a
+/// TCP port
+pub fn make_identity_with_max_length_addresses(count: usize) -> Arc<NodeIdentity> {
+    let addresses = (0..count)
+        .map(|i| {
+            let name = format!("{:a>63}.{}.{}.{}", i, "b".repeat(63), "c".repeat(63), "d".repeat(61));
+            format!("/dns4/{name}/tcp/18189").parse().unwrap()
+        })
+        .collect();
+    Arc::new(NodeIdentity::random_multiple_addresses(
+        &mut rand::rng(),
+        addresses,
+        PeerFeatures::COMMUNICATION_NODE,
+    ))
+}
+
 pub fn create_good_standing_peer(node_identity: &NodeIdentity) -> Peer {
     let mut peer = node_identity.to_peer();
     let addresses: Vec<_> = peer.addresses.address_iter().cloned().collect();

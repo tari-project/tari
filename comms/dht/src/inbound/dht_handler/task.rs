@@ -837,10 +837,11 @@ mod test {
     use super::*;
     use crate::{
         actor::DhtRequest,
+        config::MAX_DHT_PROTOCOL_BODY_BYTES,
         envelope::{DhtMessageFlags, DhtMessageHeader},
         inbound::DhtInboundMessage,
         outbound::DhtOutboundRequest,
-        test_utils::{build_peer_manager, make_node_identity, service_spy},
+        test_utils::{build_peer_manager, make_identity_with_max_length_addresses, make_node_identity, service_spy},
         version::DhtProtocolVersion,
     };
 
@@ -1181,6 +1182,23 @@ mod test {
         assert!(received.result.is_ok());
         assert!(received.bans.is_empty());
         assert!(received.peer_manager.exists(signer.public_key()).await.unwrap());
+        assert_eq!(received.outbound_bodies.len(), 1);
+        assert_eq!(received.outbound_bodies[0].to_vec(), raw_body);
+    }
+
+    #[tokio::test]
+    async fn a_largest_honest_join_is_propagated_as_received() {
+        let relay = make_node_identity();
+        let signer = make_identity_with_max_length_addresses(5);
+        let mut message = make_message(&relay, &signer, DhtMessageType::Join, JoinMessage::from(&signer));
+        // A trailing extra under the size limit is relayed unchanged too
+        message.raw_body.extend_from_slice(&[0x10, 0x01]);
+        let raw_body = message.raw_body.clone();
+        assert!(raw_body.len() < MAX_DHT_PROTOCOL_BODY_BYTES);
+
+        let received = process(DhtConfig::default_local_test(), message).await;
+        assert!(received.result.is_ok());
+        assert!(received.bans.is_empty());
         assert_eq!(received.outbound_bodies.len(), 1);
         assert_eq!(received.outbound_bodies[0].to_vec(), raw_body);
     }

@@ -29,7 +29,6 @@ use tari_comms::{
     peer_manager::{IdentitySignature, PeerFeatures},
 };
 use tari_comms_dht::{envelope::DhtMessageType, outbound::SendMessageParams};
-use tari_test_utils::async_assert_eventually;
 use tari_utilities::ByteArray;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -93,17 +92,14 @@ async fn large_join_messages_with_many_addresses() {
     let node_b_peer_manager = node_b.comms.peer_manager();
     let node_c_peer_manager = node_c.comms.peer_manager();
 
-    // Check that Node B bans node A
-    async_assert_eventually!(
-        node_b_peer_manager
+    // Node B drops the oversized Join without a ban (older relays still forward them) and does not propagate it
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !node_b_peer_manager
             .is_peer_banned(node_a.node_identity().node_id())
             .await
-            .unwrap(),
-        expect = true,
-        max_attempts = 20,
-        interval = Duration::from_secs(1)
+            .unwrap()
     );
-    // Node B did not propagate
     assert!(
         !node_c_peer_manager
             .exists(node_a.node_identity().public_key())
