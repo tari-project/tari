@@ -506,7 +506,8 @@ where
                 mut payment_id,
                 payload_lifetime,
             } => {
-                async {
+                let temp_tx_id = TxId::new_random();
+                let result = async {
                     if selection_criteria.range_limit.is_some() {
                         return Err(TransactionServiceError::RangeLimitError {
                             reason: "Range limit coin-join cannot be set for ons-sided signing transactions"
@@ -515,7 +516,6 @@ where
                     }
                     self.verify_send(&destination, TariAddressFeatures::create_one_sided_only())?;
                     debug!(target: LOG_TARGET, "Locking one sided transaction to {destination} with {amount}");
-                    let temp_tx_id = TxId::new_random();
 
                     // let override the payment_id if the address says we should
                     if let Some(address_payment_id) = address_payment_id(&destination) {
@@ -603,21 +603,22 @@ where
                         Box::new(res),
                     ))
                 }
-                .await
+                .await;
+                self.release_failed_send(temp_tx_id, None, result).await
             },
 
             TransactionServiceRequest::PrepareDepositMultisigTransaction {
                 request,
                 payload_lifetime,
             } => {
-                async {
+                let temp_tx_id = TxId::new_random();
+                let result = async {
                     self.verify_send(&request.recipient_address, TariAddressFeatures::create_one_sided_only())?;
                     // Checked before any input is locked; the offline signer needs the recipient's view key.
                     if request.recipient_address.public_view_key().is_none() {
                         return Err(TransactionError::BuilderError("Missing public view key".to_string()).into());
                     }
 
-                    let temp_tx_id = TxId::new_random();
                     let script = push_pubkey_script(&Default::default());
                     let uuid = Uuid::new_v4();
                     let user_data = uuid.as_bytes().to_vec();
@@ -692,7 +693,8 @@ where
                         response,
                     )))
                 }
-                .await
+                .await;
+                self.release_failed_send(temp_tx_id, None, result).await
             },
 
             TransactionServiceRequest::PrepareWithdrawMultisigTransaction {
@@ -1635,13 +1637,14 @@ where
             },
 
             TransactionServiceRequest::CreateMultisigUtxo { request } => {
-                async {
+                let temp_tx_id = TxId::new_random();
+                let mut final_tx_id = None;
+                let result = async {
                     let fee_per_gram = MicroMinotari::from(1);
                     let selected_criteria = UtxoSelectionCriteria {
                         excluding_multisig: true,
                         ..Default::default()
                     };
-                    let temp_tx_id = TxId::new_random();
                     let uuid = Uuid::new_v4();
                     let payment_id = MemoField::new_address_and_data(
                         request.recipient_address.clone(),
@@ -1687,6 +1690,7 @@ where
                         .confirm_pending_transaction(temp_tx_id, Some(tx_id), change)
                         .await
                         .map_err(|e| TransactionServiceProtocolError::new(tx_id, e.into()))?;
+                    final_tx_id = Some(tx_id);
 
                     drop(
                         self.event_publisher
@@ -1718,7 +1722,8 @@ where
 
                     Ok(TransactionServiceResponse::CreateMultisigUtxo(tx_id))
                 }
-                .await
+                .await;
+                self.release_failed_send(temp_tx_id, final_tx_id, result).await
             },
 
             TransactionServiceRequest::GetMultisigUtxoData { utxo_commitment } => {
@@ -2431,139 +2436,145 @@ where
     ) -> Result<Box<(TxId, CompressedPublicKey, TransactionOutput)>, TransactionServiceError> {
         self.validate_sha_atomic_swap_send(&destination, &selection_criteria)?;
         let temp_tx_id = TxId::new_random();
-        // this can be anything, so lets generate a random private key
-        let pre_image = CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng()));
-        let hash: [u8; 32] = Sha256::digest(pre_image.as_bytes()).into();
+        let mut final_tx_id = None;
+        let result: Result<_, TransactionServiceError> = async {
+            // this can be anything, so lets generate a random private key
+            let pre_image = CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng()));
+            let hash: [u8; 32] = Sha256::digest(pre_image.as_bytes()).into();
 
-        // Anchor the refund unlock height a day ahead of the current chain tip (2 min blocks = 30 blocks/hour * 24h)
-        // rather than `last_scanned_height`, which can lag or be unset and would otherwise lock the refund in the past.
-        const BLOCKS_PER_DAY: u64 = 24 * 30;
-        let height = tip_height.checked_add(BLOCKS_PER_DAY).ok_or_else(|| {
-            TransactionServiceError::ServiceError(
-                "Base node tip height overflowed when computing HTLC refund lock height".to_string(),
-            )
-        })?;
+            // Anchor the refund unlock height a day ahead of the current chain tip (2 min blocks = 30 blocks/hour *
+            // 24h) rather than `last_scanned_height`, which can lag or be unset and would otherwise lock the refund in
+            // the past.
+            const BLOCKS_PER_DAY: u64 = 24 * 30;
+            let height = tip_height.checked_add(BLOCKS_PER_DAY).ok_or_else(|| {
+                TransactionServiceError::ServiceError(
+                    "Base node tip height overflowed when computing HTLC refund lock height".to_string(),
+                )
+            })?;
 
-        // lets create the HTLC script
-        let script = htlc_script(
-            hash,
-            destination.public_spend_key(),
-            height,
-            self.resources.one_sided_tari_address.public_spend_key(),
-        );
+            // lets create the HTLC script
+            let script = htlc_script(
+                hash,
+                destination.public_spend_key(),
+                height,
+                self.resources.one_sided_tari_address.public_spend_key(),
+            );
 
-        // Prepare sender part of the transaction
-        let covenant = Covenant::default();
-        let output_features = OutputFeatures::default();
-        let temp_payment_id = payment_id
-            .clone()
-            .add_sender_address(self.resources.one_sided_tari_address.clone(), false, 0.into(), None)
-            .map_err(TransactionServiceError::InvalidPaymentId)?;
-        let mut tx_builder = self
-            .resources
-            .output_manager_service
-            .prepare_transaction_to_send(
-                temp_tx_id,
-                amount,
-                selection_criteria,
-                output_features.clone(),
-                fee_per_gram,
-                script.clone(),
-                covenant.clone(),
-                temp_payment_id,
+            // Prepare sender part of the transaction
+            let covenant = Covenant::default();
+            let output_features = OutputFeatures::default();
+            let temp_payment_id = payment_id
+                .clone()
+                .add_sender_address(self.resources.one_sided_tari_address.clone(), false, 0.into(), None)
+                .map_err(TransactionServiceError::InvalidPaymentId)?;
+            let mut tx_builder = self
+                .resources
+                .output_manager_service
+                .prepare_transaction_to_send(
+                    temp_tx_id,
+                    amount,
+                    selection_criteria,
+                    output_features.clone(),
+                    fee_per_gram,
+                    script.clone(),
+                    covenant.clone(),
+                    temp_payment_id,
+                )
+                .await?;
+            let fee_estimate = tx_builder.get_fee_estimate_without_change()?;
+
+            let payment_id = payment_id
+                .add_sender_address(self.resources.one_sided_tari_address.clone(), false, fee_estimate, None)
+                .map_err(TransactionServiceError::InvalidPaymentId)?;
+
+            tx_builder.with_tx_type(TxType::ClaimAtomicSwap);
+
+            // The HTLC output is declared, not built: its sender offset key is only reserved once the builder knows how
+            // many outputs the transaction has, because one `get_script_offset` call for the whole transaction is what
+            // keeps both sides of that sum blinded. The claim script is explicit and the script key is this wallet's
+            // spend key, because this wallet is the one that can execute the refund branch.
+            tx_builder.with_recipient_spec(
+                RecipientSpec::stealth(destination.clone(), amount, output_features, payment_id.clone())
+                    .with_keys(RecipientKeys::DiffieHellmanEncrypted)
+                    .with_script(script)
+                    .with_covenant(covenant)
+                    .with_script_key(RecipientScriptKey::OwnSpendKey)
+                    .with_metadata_signature(RecipientMetadataSignature::Unverified),
+            )?;
+            tx_builder.reserve_sender_offset_keys(&[])?;
+
+            // Finalize
+            let finalized = tx_builder.build()?;
+            let output =
+                finalized.spec_outputs.first().cloned().ok_or_else(|| {
+                    TransactionServiceError::ServiceError("The HTLC output was not built".to_string())
+                })?;
+
+            info!(target: LOG_TARGET, "Finalized one-side transaction TxId: {}", finalized.tx_id);
+
+            // This event being sent is important, but not critical to the protocol being successful. Send only fails if
+            // there are no subscribers.
+            let _size = self
+                .event_publisher
+                .send(Arc::new(TransactionEvent::TransactionCompletedImmediately(
+                    finalized.tx_id,
+                )));
+
+            // Broadcast one-sided transaction
+
+            let tx = finalized.transaction.clone();
+            let fee = finalized.fee;
+            self.resources
+                .output_manager_service
+                .add_output_with_tx_id(temp_tx_id, output.clone(), Some(SpendingPriority::HtlcSpendAsap))
+                .await?;
+            let change = finalized.change.clone().map(|change| vec![change]);
+            self.resources
+                .output_manager_service
+                .confirm_pending_transaction(temp_tx_id, Some(finalized.tx_id), change)
+                .await
+                .map_err(|e| TransactionServiceProtocolError::new(finalized.tx_id, e.into()))?;
+            final_tx_id = Some(finalized.tx_id);
+            let sent_hashes = finalized.sent_output_hashes.clone();
+            let change_hashes = finalized.change_output_hashes.clone();
+
+            self.submit_transaction(
+                transaction_broadcast_join_handles,
+                CompletedTransaction::new_with_output_hashes(
+                    finalized.tx_id,
+                    self.resources.one_sided_tari_address.clone(),
+                    destination,
+                    amount,
+                    fee,
+                    tx.clone(),
+                    LegacyTransactionStatus::Completed,
+                    Utc::now(),
+                    TransactionDirection::Outbound,
+                    None,
+                    None,
+                    finalized.payment_id.clone(),
+                    sent_hashes,
+                    vec![],
+                    change_hashes,
+                    0,
+                )?,
             )
             .await?;
-        let fee_estimate = tx_builder.get_fee_estimate_without_change()?;
 
-        let payment_id = payment_id
-            .add_sender_address(self.resources.one_sided_tari_address.clone(), false, fee_estimate, None)
-            .map_err(TransactionServiceError::InvalidPaymentId)?;
-
-        tx_builder.with_tx_type(TxType::ClaimAtomicSwap);
-
-        // The HTLC output is declared, not built: its sender offset key is only reserved once the builder knows how
-        // many outputs the transaction has, because one `get_script_offset` call for the whole transaction is what
-        // keeps both sides of that sum blinded. The claim script is explicit and the script key is this wallet's
-        // spend key, because this wallet is the one that can execute the refund branch.
-        tx_builder.with_recipient_spec(
-            RecipientSpec::stealth(destination.clone(), amount, output_features, payment_id.clone())
-                .with_keys(RecipientKeys::DiffieHellmanEncrypted)
-                .with_script(script)
-                .with_covenant(covenant)
-                .with_script_key(RecipientScriptKey::OwnSpendKey)
-                .with_metadata_signature(RecipientMetadataSignature::Unverified),
-        )?;
-        tx_builder.reserve_sender_offset_keys(&[])?;
-
-        // Finalize
-        let finalized = tx_builder.build()?;
-        let output = finalized
-            .spec_outputs
-            .first()
-            .cloned()
-            .ok_or_else(|| TransactionServiceError::ServiceError("The HTLC output was not built".to_string()))?;
-
-        info!(target: LOG_TARGET, "Finalized one-side transaction TxId: {}", finalized.tx_id);
-
-        // This event being sent is important, but not critical to the protocol being successful. Send only fails if
-        // there are no subscribers.
-        let _size = self
-            .event_publisher
-            .send(Arc::new(TransactionEvent::TransactionCompletedImmediately(
+            let tx_output = output.to_transaction_output()?;
+            info!(
+                target: LOG_TARGET,
+                "Submitted HTLC transaction (TxId: {}, tip_height: {}, tip_source: {}, refund_lock_height: {})",
                 finalized.tx_id,
-            )));
+                tip_height,
+                tip_source,
+                height,
+            );
 
-        // Broadcast one-sided transaction
-
-        let tx = finalized.transaction.clone();
-        let fee = finalized.fee;
-        self.resources
-            .output_manager_service
-            .add_output_with_tx_id(temp_tx_id, output.clone(), Some(SpendingPriority::HtlcSpendAsap))
-            .await?;
-        let change = finalized.change.clone().map(|change| vec![change]);
-        self.resources
-            .output_manager_service
-            .confirm_pending_transaction(temp_tx_id, Some(finalized.tx_id), change)
-            .await
-            .map_err(|e| TransactionServiceProtocolError::new(finalized.tx_id, e.into()))?;
-        let sent_hashes = finalized.sent_output_hashes.clone();
-        let change_hashes = finalized.change_output_hashes.clone();
-
-        self.submit_transaction(
-            transaction_broadcast_join_handles,
-            CompletedTransaction::new_with_output_hashes(
-                finalized.tx_id,
-                self.resources.one_sided_tari_address.clone(),
-                destination,
-                amount,
-                fee,
-                tx.clone(),
-                LegacyTransactionStatus::Completed,
-                Utc::now(),
-                TransactionDirection::Outbound,
-                None,
-                None,
-                finalized.payment_id.clone(),
-                sent_hashes,
-                vec![],
-                change_hashes,
-                0,
-            )?,
-        )
-        .await?;
-
-        let tx_output = output.to_transaction_output()?;
-        info!(
-            target: LOG_TARGET,
-            "Submitted HTLC transaction (TxId: {}, tip_height: {}, tip_source: {}, refund_lock_height: {})",
-            finalized.tx_id,
-            tip_height,
-            tip_source,
-            height,
-        );
-
-        Ok(Box::new((finalized.tx_id, pre_image, tx_output)))
+            Ok(Box::new((finalized.tx_id, pre_image, tx_output)))
+        }
+        .await;
+        self.release_failed_send(temp_tx_id, final_tx_id, result).await
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2587,6 +2598,8 @@ where
             });
         }
         let temp_tx_id = TxId::new_random();
+        let mut final_tx_id = None;
+        let result: Result<_, TransactionServiceError> = async {
         // let override the payment_id if the address says we should
         if let Some(address_payment_id) = address_payment_id(&dest_address) {
             debug!(target: LOG_TARGET, "Address contains memo, overriding memo {} with {:?}", payment_id, address_payment_id);
@@ -2720,6 +2733,7 @@ where
             .confirm_replacement_transaction(temp_tx_id, Some(finalized.tx_id), replacing, change)
             .await
             .map_err(|e| TransactionServiceProtocolError::new(finalized.tx_id, e.into()))?;
+        final_tx_id = Some(finalized.tx_id);
         if let Some(original) = replacing {
             // The original's broadcast protocol stops on its next loop once it is cancelled.
             // TODO: if the original is mined instead of the replacement it stays cancelled; reconcile it (un-cancel the
@@ -2758,6 +2772,9 @@ where
         .await?;
 
         Ok(finalized.tx_id)
+        }
+        .await;
+        self.release_failed_send(temp_tx_id, final_tx_id, result).await
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2780,6 +2797,8 @@ where
                     range_exhausted: false,
                 })?;
         let temp_tx_id = TxId::new_random();
+        let mut final_tx_id = None;
+        let result: Result<_, TransactionServiceError> = async {
 
         // Prepare sender part of the transaction
         let script = push_pubkey_script(&Default::default());
@@ -2902,6 +2921,7 @@ where
             .confirm_pending_transaction(temp_tx_id, Some(finalized.tx_id), change)
             .await
             .map_err(|e| TransactionServiceProtocolError::new(finalized.tx_id, e.into()))?;
+        final_tx_id = Some(finalized.tx_id);
         let sent_hashes = finalized.sent_output_hashes.clone();
         let change_hashes = finalized.change_output_hashes.clone();
         let mut final_payment_id = payment_id.clone();
@@ -2930,6 +2950,9 @@ where
         .await?;
 
         Ok(finalized.tx_id)
+        }
+        .await;
+        self.release_failed_send(temp_tx_id, final_tx_id, result).await
     }
 
     #[allow(clippy::too_many_lines)]
@@ -3241,6 +3264,8 @@ where
             });
         }
         let temp_tx_id = TxId::new_random();
+        let mut final_tx_id = None;
+        let result: Result<_, TransactionServiceError> = async {
         // let override the payment_id if the address says we should
         let mut total_send = MicroMinotari::zero();
         let covenant = Covenant::default();
@@ -3349,6 +3374,7 @@ where
             .confirm_pending_transaction(temp_tx_id, Some(finalized.tx_id), change)
             .await
             .map_err(|e| TransactionServiceProtocolError::new(finalized.tx_id, e.into()))?;
+        final_tx_id = Some(finalized.tx_id);
         let change_hashes = finalized.change_output_hashes.clone();
 
         check_transaction_size(&tx, finalized.tx_id)?;
@@ -3416,6 +3442,9 @@ where
         }
 
         Ok(tx_ids)
+        }
+        .await;
+        self.release_failed_send(temp_tx_id, final_tx_id, result).await
     }
 
     /// Creates a transaction to burn some Minotari. The optional _claim public key_ parameter is used in the challenge
@@ -3452,6 +3481,8 @@ where
             });
         }
         let temp_tx_id = TxId::new_random();
+        let mut final_tx_id = None;
+        let result: Result<_, TransactionServiceError> = async {
 
         if claim_public_key.is_none() && sidechain_deployment_key.is_some() {
             return Err(TransactionServiceError::InvalidBurnTransaction(
@@ -3639,6 +3670,7 @@ where
             .confirm_pending_transaction(temp_tx_id, Some(finalized.tx_id), change)
             .await
             .map_err(|e| TransactionServiceProtocolError::new(finalized.tx_id, e.into()))?;
+        final_tx_id = Some(finalized.tx_id);
 
         info!(target: LOG_TARGET, "Finalized burning transaction - TxId: {}", finalized.tx_id);
 
@@ -3739,6 +3771,9 @@ where
         }
 
         Ok((finalized.tx_id, burn_proof))
+        }
+        .await;
+        self.release_failed_send(temp_tx_id, final_tx_id, result).await
     }
 
     async fn register_validator_node(
@@ -4905,6 +4940,32 @@ where
                     info!(target: LOG_TARGET, "Released the inputs of TxId: {tx_id} (its record was not written)")
                 },
                 Err(e) => warn!(target: LOG_TARGET, "Failed to release the inputs of TxId: {tx_id}: {e}"),
+            }
+        }
+        result
+    }
+
+    /// Returns the `result` of a send, first releasing the inputs it still holds if it failed: those its
+    /// `prepare_*_to_send` locked under `temp_tx_id`, or once `confirm_pending_transaction` has moved them, those under
+    /// `final_tx_id`. Once the send's record is written, the transaction's own cancellation owns its outputs.
+    async fn release_failed_send<T>(
+        &mut self,
+        temp_tx_id: TxId,
+        final_tx_id: Option<TxId>,
+        result: Result<T, TransactionServiceError>,
+    ) -> Result<T, TransactionServiceError> {
+        let tx_id = final_tx_id.unwrap_or(temp_tx_id);
+        if result.is_err() && (final_tx_id.is_none() || matches!(self.db.get_any_transaction(tx_id), Ok(None))) {
+            match self
+                .resources
+                .output_manager_service
+                .cancel_pending_transaction(tx_id)
+                .await
+            {
+                Ok(()) => info!(target: LOG_TARGET, "Released the inputs of failed send TxId: {tx_id}"),
+                // It failed before locking anything
+                Err(OutputManagerError::OutputManagerStorageError(OutputManagerStorageError::ValueNotFound)) => {},
+                Err(e) => warn!(target: LOG_TARGET, "Failed to release the inputs of failed send TxId: {tx_id}: {e}"),
             }
         }
         result
