@@ -285,7 +285,7 @@ impl ProcessLauncher {
 
     /// Wait for process to become healthy
     async fn wait_for_health(&self) -> McpResult<()> {
-        if self.config.health_check_config.grpc_endpoint.ends_with(":0") {
+        if self.config.health_check_config.max_wait_time.is_zero() {
             return Ok(());
         }
         if let Some(ref health_monitor) = self.health_monitor {
@@ -567,11 +567,13 @@ impl TariProcessLauncher {
 
         args.extend(additional_args);
 
+        // No launcher health check: a bare h2 connect verifies nothing and cannot reach a TLS wallet. The caller
+        // gates readiness on an authenticated identify call against the address the wallet reports.
         let health_config = HealthCheckConfig {
             grpc_endpoint: format!("http://{grpc_address}"),
-            initial_delay: Duration::from_secs(10), // Wallet takes longer to start
-            check_interval: Duration::from_secs(3),
-            max_wait_time: Duration::from_secs(180), // Wallet can take up to 3 minutes
+            initial_delay: Duration::ZERO,
+            check_interval: Duration::ZERO,
+            max_wait_time: Duration::ZERO,
         };
 
         let mut builder = LaunchConfigBuilder::new()

@@ -4544,6 +4544,7 @@ dependencies = [
  "minotari_app_utilities",
  "minotari_mcp_common",
  "minotari_wallet_grpc_client",
+ "rand 0.10.3",
  "serde",
  "serde_json",
  "tari_common",

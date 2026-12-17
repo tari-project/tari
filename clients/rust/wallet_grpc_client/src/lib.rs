@@ -171,7 +171,8 @@ impl WalletGrpcClientBuilder {
     }
 }
 
-fn is_loopback_host(host: &str) -> bool {
+/// Whether `host` (as in a URI, IPv6 in brackets or not) is `localhost` or a loopback IP.
+pub fn is_loopback_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") ||
         host.trim_start_matches('[')
             .trim_end_matches(']')

@@ -249,16 +249,22 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   unconfirmed attempts can also use up the budget. The budget is held in memory and a server restart resets it. It
   only limits calls made through the MCP server: an agent or process that can reach the wallet's gRPC interface
   directly (with the wallet's gRPC credentials if Basic authentication is enabled; see A-GRPC-01), or that can restart
-  the MCP server, can bypass or reset it. The wallet MCP server authenticates to its wallet with Basic credentials when
-  auto-launching (using configured credentials or a per-run generated password) or when credentials are configured
-  (from the environment or a password file; with the defaults and no credentials configured, it still adopts an
-  existing unauthenticated wallet on the configured port), and the node MCP server can authenticate to its base node
-  (Basic credentials from the environment or a password file, and TLS); see A-GRPC-02.
+  the MCP server, can bypass or reset it. A wallet the wallet MCP server auto-launches gets a per-run generated Basic
+  credential and a per-run self-signed TLS certificate (written owner-only to a directory under the base path that is
+  removed when startup ends; the CA stays in memory), both passed only through the child's environment, and the
+  server talks to it only at the address it reports, pinned to that certificate. A wallet already listening on the
+  configured address is used instead of launching one, with the configured CA (`tls_ca_path`) and Basic credentials
+  (from the environment or a password file); with neither configured its identity is not verified and a warning is
+  logged, so with the defaults any local process on that port is trusted as the wallet. Plaintext to a non-loopback
+  wallet is refused unless `allow_insecure` is set. The node MCP server can authenticate to its base node (Basic
+  credentials from the environment or a password file, and TLS); see A-GRPC-02.
 - **Not covered:** Reaching a control tool when control operations are disabled, calling a gRPC method the server does
   not list as a tool, passing a discovered tool arguments its input schema does not accept, moving more than the
-  configured spend budget or paying more than the fee ceiling through the MCP server, and making the server use
-  unbounded memory through upstream data (stream results and peer text must stay bounded). A single request line from
-  the client itself is not yet bounded by the stdio transport.
+  configured spend budget or paying more than the fee ceiling through the MCP server, making the server use unbounded
+  memory through upstream data (stream results and peer text must stay bounded), sending the per-run credential to
+  anything but the wallet it launched, launching a second wallet while something listens on the configured address,
+  and falling back to plaintext when a configured CA or credential fails. A single request line from the client
+  itself is not yet bounded by the stdio transport.
 - **Where:** `applications/minotari_mcp_common`, `applications/minotari_mcp_node`, `applications/minotari_mcp_wallet`.
 - **Recorded:** 2026-11-23.
 
