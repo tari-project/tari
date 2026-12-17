@@ -307,7 +307,7 @@ pub fn output_features(output_type: u8, maturity: u64, sidechain_feature: Option
 }
 
 /// The borsh encoding of a `SideChainFeature` holding a `ValidatorNodeRegistration` for `validator_node_public_key`,
-/// with no sidechain id. The signature, claim key and epoch are arbitrary: the device only reads the shape and the
+/// with no sidechain id. The signature, claim key and epochs are arbitrary: the device only reads the shape and the
 /// validator node's key.
 pub fn validator_node_registration(validator_node_public_key: &[u8; 32]) -> Vec<u8> {
     let key = |bytes: &[u8; 32]| {
@@ -321,6 +321,7 @@ pub fn validator_node_registration(validator_node_public_key: &[u8; 32]) -> Vec<
     feature.extend(key(&[0x52; 32]));
     feature.extend(key(&[0x53; 32]));
     feature.extend_from_slice(&9u64.to_le_bytes());
+    feature.extend_from_slice(&1u64.to_le_bytes());
     feature.push(0);
     feature
 }

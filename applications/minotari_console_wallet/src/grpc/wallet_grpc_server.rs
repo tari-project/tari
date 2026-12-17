@@ -2685,6 +2685,7 @@ impl wallet_server::Wallet for WalletGrpcServer {
                 validator_node_signature,
                 validator_node_claim_public_key,
                 sidechain_key,
+                request.min_epoch.into(),
                 request.max_epoch.into(),
                 UtxoSelectionCriteria::default(),
                 request.fee_per_gram.into(),

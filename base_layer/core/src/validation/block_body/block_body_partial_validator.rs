@@ -302,6 +302,15 @@ fn check_outputs(constants: &ConsensusConstants, body: &AggregateBody, height: u
                     current_epoch,
                 });
             }
+            if let Some(vn_reg) = sidechain_features.validator_node_registration() &&
+                current_epoch < vn_reg.min_epoch()
+            {
+                return Err(ValidationError::ValidatorNodeRegistrationMinEpoch {
+                    public_key: vn_reg.public_key().to_string(),
+                    min_epoch: vn_reg.min_epoch(),
+                    current_epoch,
+                });
+            }
 
             if let Some(exit) = sidechain_features.validator_node_exit() &&
                 exit.max_epoch() < current_epoch

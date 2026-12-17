@@ -147,6 +147,7 @@ impl TryFrom<grpc::ValidatorNodeRegistration> for ValidatorNodeRegistration {
                     .ok_or("signature not provided")??,
             ),
             claim_public_key,
+            value.min_epoch.into(),
             value.max_epoch.into(),
         ))
     }
@@ -161,6 +162,7 @@ impl From<&ValidatorNodeRegistration> for crate::tari_rpc::ValidatorNodeRegistra
             }),
             claim_public_key: registration.claim_public_key().to_vec(),
             max_epoch: registration.max_epoch().as_u64(),
+            min_epoch: registration.min_epoch().as_u64(),
         }
     }
 }
@@ -330,5 +332,23 @@ impl From<&BuildInfo> for grpc::BuildInfo {
             repo_url: value.repo_url.as_str().to_string(),
             commit_hash: value.commit_hash.as_bytes().to_vec(),
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use tari_common_types::{epoch::VnEpoch, types::PrivateKey};
+    use tari_crypto::keys::SecretKey;
+
+    use super::*;
+
+    #[test]
+    fn a_validator_node_registration_round_trips() {
+        let sk = PrivateKey::random(&mut rand::rng());
+        let claim = CompressedPublicKey::from_secret_key(&sk);
+        let registration = ValidatorNodeRegistration::signed(&sk, 0x10, None, claim, VnEpoch(3), VnEpoch(9));
+        let encoded = grpc::ValidatorNodeRegistration::from(&registration);
+        assert_eq!(encoded.min_epoch, 3);
+        assert_eq!(ValidatorNodeRegistration::try_from(encoded).unwrap(), registration);
     }
 }

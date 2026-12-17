@@ -653,10 +653,23 @@ mod test {
     fn registration_output(vn_secret_key: &PrivateKey) -> TransactionOutput {
         let claim_public_key = CompressedPublicKey::from_secret_key(vn_secret_key);
         let max_epoch = VnEpoch(10);
-        let signature =
-            ValidatorNodeSignature::sign_for_registration(vn_secret_key, NETWORK, None, &claim_public_key, max_epoch);
+        let signature = ValidatorNodeSignature::sign_for_registration(
+            vn_secret_key,
+            NETWORK,
+            None,
+            &claim_public_key,
+            VnEpoch(0),
+            max_epoch,
+        );
         TransactionOutput {
-            features: OutputFeatures::for_validator_node_registration(signature, claim_public_key, None, max_epoch),
+            features: OutputFeatures::for_validator_node_registration(
+                signature,
+                claim_public_key,
+                None,
+                NETWORK,
+                VnEpoch(0),
+                max_epoch,
+            ),
             ..Default::default()
         }
     }
@@ -690,7 +703,7 @@ mod test {
     fn exit_output(vn_secret_key: &PrivateKey, max_epoch: VnEpoch) -> TransactionOutput {
         let signature = ValidatorNodeSignature::sign_for_exit(vn_secret_key, NETWORK, None, VnEpoch(0), max_epoch);
         TransactionOutput {
-            features: OutputFeatures::for_validator_node_exit(signature, None, VnEpoch(0), max_epoch),
+            features: OutputFeatures::for_validator_node_exit(signature, None, NETWORK, VnEpoch(0), max_epoch),
             ..Default::default()
         }
     }

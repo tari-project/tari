@@ -25,6 +25,7 @@ use crate::transaction_components::covenants::{
     error::CovenantError,
     filters::Filter,
     output_set::OutputSet,
+    work::byte_work,
 };
 
 /// Holding struct for the "output fields preserved" filter
@@ -36,7 +37,17 @@ impl Filter for FieldsPreservedFilter {
     // in the set.
     fn filter(&self, context: &mut CovenantContext<'_>, output_set: &mut OutputSet<'_>) -> Result<(), CovenantError> {
         let fields = context.next_arg()?.require_outputfields()?;
-        context.charge(output_set.len() as u64)?;
+        // Nothing to compare, and measuring the input fields would be work that is not charged
+        if output_set.is_empty() {
+            return Ok(());
+        }
+        // Equality stops at the first difference, so the output side compares at most as many bytes as the input side
+        let per_output = fields
+            .iter()
+            .map(|field| byte_work(field.input_field_value_len(context.input()).saturating_mul(2)))
+            .fold(0, u64::saturating_add)
+            .max(1);
+        context.charge((output_set.len() as u64).saturating_mul(per_output))?;
         let input = context.input();
         output_set.retain(|output| Ok(fields.iter().all(|field| field.is_eq_input(input, output))))?;
         Ok(())
@@ -52,7 +63,12 @@ mod test {
         key_manager::KeyManager,
         transaction_components::{
             OutputType,
-            covenants::{filters::test::setup_filter_test, test::create_input},
+            covenants::{
+                Covenant,
+                WorkMeter,
+                filters::test::setup_filter_test,
+                test::{create_input, create_outputs, script_encoded_512},
+            },
         },
     };
 
@@ -84,5 +100,52 @@ mod test {
 
         assert_eq!(output_set.get_selected_indexes(), vec![5, 7]);
         assert_eq!(output_set.len(), 2);
+    }
+
+    #[test]
+    fn it_charges_one_unit_per_64_bytes_compared() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let mut input = create_input(&key_manager);
+        input.set_script(script_encoded_512()).unwrap();
+        let outputs = create_outputs(10, Default::default(), &key_manager);
+        let work_charged = |covenant: Covenant| {
+            let mut context = CovenantContext::with_limits(
+                covenant.tokens().unwrap().into(),
+                &input,
+                0,
+                WorkMeter::unlimited(),
+                None,
+            );
+            context.next_filter().unwrap();
+            FieldsPreservedFilter
+                .filter(&mut context, &mut OutputSet::new(&outputs))
+                .unwrap();
+            u64::MAX.saturating_sub(context.into_meter().remaining())
+        };
+        assert_eq!(
+            work_charged(covenant!(fields_preserved(@fields(@field::features_maturity))).unwrap()),
+            10
+        );
+        // Both sides of each comparison count: 2 * 512 bytes
+        assert_eq!(
+            work_charged(covenant!(fields_preserved(@fields(@field::script))).unwrap()),
+            10 * 16
+        );
+    }
+
+    #[test]
+    fn it_charges_nothing_for_an_empty_set() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let mut input = create_input(&key_manager);
+        input.set_script(script_encoded_512()).unwrap();
+        let covenant = covenant!(fields_preserved(@fields(@field::script, @field::script))).unwrap();
+        let mut context =
+            CovenantContext::with_limits(covenant.tokens().unwrap().into(), &input, 0, WorkMeter::new(0), None);
+        context.next_filter().unwrap();
+        let outputs = create_outputs(1, Default::default(), &key_manager);
+        let mut output_set = OutputSet::new(&outputs);
+        output_set.clear();
+        FieldsPreservedFilter.filter(&mut context, &mut output_set).unwrap();
+        assert!(!context.has_more_tokens());
     }
 }

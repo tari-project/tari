@@ -468,6 +468,27 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   `infrastructure/libtor`.
 - **Recorded:** 2026-12-14, in the pull request that added SAFECOOKIE and pinned Tor control authentication.
 
+### A-SIDECHAIN-01: A sidechain id proof shows knowledge of the sidechain key, not consent to one output
+
+- **Assumption:** The knowledge proof in a sidechain feature's `SideChainId` shows that whoever made it knew the
+  sidechain private key, for that feature's message: the validator node public key for a registration or exit, the
+  claim public key for a burn, and the template's signature message for a template registration. For registrations,
+  exits and template registrations the proof is also bound to the feature type and the network. Base layer consensus
+  checks only that. Sidechains that need consent to a particular output are trusted to check it themselves.
+- **What that means:** A proof can be copied, unchanged, onto another output with the same feature type, network and
+  message: a new registration or exit by the same validator node key, or a new burn to the same claim key. In this
+  release a burn's proof is the legacy form, a Schnorr signature over the claim public key bytes that is bound to
+  neither the feature type nor the network. Any legacy-format proof over the same key bytes therefore verifies on a
+  burn, as it did before the bound proof was introduced: for example an old-format registration or exit proof for a
+  validator node key equal to the burn's claim key, or a burn proof from another network. Burns move to the bound
+  proof at a scheduled fork, because nodes of earlier releases reject it.
+- **Not covered:** For registrations, exits and template registrations: a proof made for one feature type verifying
+  for another, a proof verifying on a network it was not made for, or a legacy-format proof being accepted. For all
+  feature types: anyone without the sidechain private key producing a proof that verifies.
+- **Where:** `base_layer/transaction_components` (`side_chain/sidechain_feature.rs`, `output_features.rs`,
+  `validation/aggregate_body`).
+- **Recorded:** 2026-12-15.
+
 ## Withdrawn entries
 
 None.

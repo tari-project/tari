@@ -68,7 +68,8 @@ pub(crate) const MAX_COVENANT_TOKENS: usize = 128;
 pub(crate) const MAX_COVENANT_DEPTH: usize = 16;
 
 /// The most work units that evaluating the covenants of one aggregate body may cost. Each filter, token and output a
-/// filter visits costs work units; hashing an output or a set of fields is the most expensive unit.
+/// filter visits costs work units, and a field that a filter serialises, hashes or compares costs one unit per 64 bytes
+/// (at least one).
 ///
 /// The bound is consensus critical: a body whose covenants cost more is invalid, so changing it changes which blocks
 /// are valid and is a fork.
