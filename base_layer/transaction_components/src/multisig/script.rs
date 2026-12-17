@@ -57,14 +57,27 @@ pub fn is_multisig_utxo(tari_script: &TariScript) -> bool {
 /// This is the spend-side rule, so it accepts everything consensus accepts. New deposits use the stricter
 /// `validate_multisig_threshold`, which also caps the script size.
 pub fn get_multi_sig_script_components(script: &TariScript) -> Option<(Vec<CompressedPublicKey>, u8)> {
+    let mut found = None;
     for op in script.as_slice() {
-        if let Opcode::CheckMultiSigVerify(m, n, keys, _msg) = op {
-            let executable = *m >= 1 && m <= n && usize::from(*n) == keys.len() && *n <= MAX_MULTISIG_LIMIT;
-            return executable.then(|| (keys.clone(), *m));
+        match op {
+            Opcode::CheckMultiSigVerify(m, n, keys, _msg) => {
+                if found.is_some() {
+                    return None;
+                }
+                let executable = *m >= 1 && m <= n && usize::from(*n) == keys.len() && *n <= MAX_MULTISIG_LIMIT;
+                if !executable {
+                    return None;
+                }
+                found = Some((keys.clone(), *m));
+            },
+            Opcode::CheckMultiSig(..) | Opcode::CheckMultiSigVerifyAggregatePubKey(..) => {
+                return None;
+            },
+            _ => {},
         }
     }
 
-    None
+    found
 }
 
 pub fn derive_multisig_ephemeral_pubkey<KM: TransactionKeyManagerInterface>(
@@ -214,5 +227,26 @@ mod test {
             co_signer_script_public_key(&co_signer, None).unwrap(),
             co_signer.get_spend_key().pub_key
         );
+    }
+
+    #[test]
+    fn get_multi_sig_script_components_rejects_multiple_multisig_opcodes() {
+        let keys = sample_keys(2);
+        let double_verify = TariScript::new(vec![
+            Opcode::CheckMultiSigVerify(1, 2, keys.clone(), Box::new([0u8; 32])),
+            Opcode::CheckMultiSigVerify(1, 2, keys.clone(), Box::new([1u8; 32])),
+        ])
+        .unwrap();
+        assert!(!is_multisig_utxo(&double_verify));
+        assert_eq!(get_multi_sig_script_components(&double_verify), None);
+        assert!(validate_multisig_spend_signature_count(&double_verify, 1).is_err());
+
+        let mixed_multisig = TariScript::new(vec![
+            Opcode::CheckMultiSigVerify(1, 2, keys.clone(), Box::new([0u8; 32])),
+            Opcode::CheckMultiSig(1, 2, keys, Box::new([1u8; 32])),
+        ])
+        .unwrap();
+        assert!(!is_multisig_utxo(&mixed_multisig));
+        assert_eq!(get_multi_sig_script_components(&mixed_multisig), None);
     }
 }

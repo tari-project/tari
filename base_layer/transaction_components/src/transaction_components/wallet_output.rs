@@ -676,20 +676,20 @@ impl WalletOutput {
         value: MicroMinotari,
         key_manager: &KM,
     ) -> Result<(), TransactionError> {
-        self.input = OnceLock::new();
-        self.output = OnceLock::new();
-        self.value = value;
-        let commitment = key_manager.get_commitment(&self.commitment_mask_key_id, &self.value.into())?;
-        self.commitment = commitment;
+        let commitment = key_manager.get_commitment(&self.commitment_mask_key_id, &value.into())?;
         let range_proof = if self.features.range_proof_type == RangeProofType::BulletProofPlus {
             Some(key_manager.construct_range_proof(
                 &self.commitment_mask_key_id,
-                self.value.into(),
+                value.into(),
                 self.minimum_value_promise.into(),
             )?)
         } else {
             None
         };
+        self.input = OnceLock::new();
+        self.output = OnceLock::new();
+        self.value = value;
+        self.commitment = commitment;
         self.range_proof = range_proof;
         self.recalculate_hash();
         Ok(())
@@ -704,11 +704,17 @@ impl WalletOutput {
         key_id: TariKeyId,
         key_manager: &KM,
     ) -> Result<(), TransactionError> {
+        let commitment = key_manager.get_commitment(&key_id, &self.value.into())?;
+        let range_proof = if self.features.range_proof_type == RangeProofType::BulletProofPlus {
+            Some(key_manager.construct_range_proof(&key_id, self.value.into(), self.minimum_value_promise.into())?)
+        } else {
+            None
+        };
         self.input = OnceLock::new();
         self.output = OnceLock::new();
         self.commitment_mask_key_id = key_id;
-        let commitment = key_manager.get_commitment(&self.commitment_mask_key_id, &self.value.into())?;
         self.commitment = commitment;
+        self.range_proof = range_proof;
         self.recalculate_hash();
         Ok(())
     }
@@ -876,5 +882,55 @@ impl Debug for WalletOutput {
             .field("encrypted_data", &self.encrypted_data)
             .field("minimum_value_promise", &self.minimum_value_promise)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::{
+        crypto_factories::CryptoFactories,
+        key_manager::KeyManager,
+        transaction_components::WalletOutputBuilder,
+    };
+
+    #[test]
+    fn set_commitment_mask_key_id_regenerates_range_proof_and_preserves_atomicity_on_error() {
+        let factories = CryptoFactories::default();
+        let key_manager = KeyManager::new_random().unwrap();
+        let (mask_1, script_key) = key_manager.get_next_commitment_mask_and_script_key().unwrap();
+        let (mask_2, _) = key_manager.get_next_commitment_mask_and_script_key().unwrap();
+        let sender_offset = key_manager.get_random_key(None, None).unwrap();
+
+        let mut wo = WalletOutputBuilder::new(MicroMinotari(500), mask_1.key_id.clone())
+            .with_script(TariScript::default())
+            .with_input_data(ExecutionStack::default())
+            .with_script_key(script_key.key_id)
+            .with_features(OutputFeatures::default())
+            .encrypt_data_for_recovery(&key_manager, None, MemoField::new_empty())
+            .unwrap()
+            .sign_metadata_signature(&key_manager, &sender_offset.key_id)
+            .unwrap()
+            .try_build(&key_manager)
+            .unwrap();
+
+        // Failed update with invalid mask id must leave WalletOutput completely unchanged
+        let prev_value = wo.value();
+        let prev_mask = wo.commitment_mask_key_id().clone();
+        let prev_commitment = wo.commitment().clone();
+        let prev_hash = wo.output_hash();
+        assert!(wo.set_commitment_mask_key_id(TariKeyId::Zero, &key_manager).is_err());
+        assert_eq!(wo.commitment_mask_key_id(), &prev_mask);
+        assert_eq!(wo.commitment(), &prev_commitment);
+        assert_eq!(wo.output_hash(), prev_hash);
+
+        // Changing commitment_mask_key_id on a BulletProofPlus output must regenerate its range proof
+        wo.set_commitment_mask_key_id(mask_2.key_id.clone(), &key_manager)
+            .unwrap();
+        let tx_out = wo.to_transaction_output().unwrap();
+        tx_out
+            .verify_range_proof(&factories.range_proof)
+            .expect("range proof must verify against updated commitment mask");
+        assert_eq!(wo.value(), prev_value);
     }
 }

@@ -122,7 +122,7 @@ macro_rules! __covenant_inner {
 
     // @covenant_lit(...), ...
     (@ { $covenant:ident } @covenant_lit($($inner:tt)*), $($tail:tt)*) => {
-        $crate::covenant!($($inner)*)?;
+        let inner = $crate::covenant!($($inner)*)?;
         $covenant.push_token($crate::transaction_components::covenants::CovenantToken::covenant(inner))?;
         $crate::__covenant_inner!(@ { $covenant } $($tail)*)
     };
@@ -134,9 +134,17 @@ macro_rules! __covenant_inner {
 
     // @output_type(expr1), ...
     (@ { $covenant:ident } @output_type($arg:expr $(,)?), $($tail:tt)*) => {
-        use $crate::transaction_components::OutputType::*;
-        $covenant.push_token($crate::transaction_components::covenants::CovenantToken::output_type($arg))?;
+        let output_type = {
+            use $crate::transaction_components::OutputType::*;
+            $arg
+        };
+        $covenant.push_token($crate::transaction_components::covenants::CovenantToken::output_type(output_type))?;
         $crate::__covenant_inner!(@ { $covenant } $($tail)*)
+    };
+
+    // @output_type(expr1)
+    (@ { $covenant:ident } @output_type($arg:expr $(,)?) $(,)?) => {
+        $crate::__covenant_inner!(@ { $covenant } @output_type($arg),)
     };
 
     // @arg(expr1, expr2, ...), ...
@@ -221,5 +229,20 @@ mod test {
         let tokens = decoded.tokens().unwrap();
         unpack_enum!(CovenantArg::TariScript(decoded_script) = tokens[2].as_arg().unwrap());
         assert_eq!(script, *decoded_script);
+    }
+
+    #[test]
+    fn covenant_lit_and_multiple_output_types_compile_and_roundtrip() {
+        let cov_lit = covenant!(field_eq(@field::covenant, @covenant_lit(identity()))).unwrap();
+        let expected_lit = covenant!(field_eq(@field::covenant, @covenant(covenant!(identity()).unwrap()))).unwrap();
+        assert_eq!(cov_lit, expected_lit);
+
+        let multi_out_types = covenant!(or(
+            field_eq(@field::features_output_type, @output_type(Coinbase),),
+            field_eq(@field::features_output_type, @output_type(Burn))
+        ))
+        .unwrap();
+        let decoded = Covenant::from_bytes(&mut multi_out_types.to_bytes().as_bytes()).unwrap();
+        assert_eq!(multi_out_types, decoded);
     }
 }
