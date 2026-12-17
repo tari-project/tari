@@ -24,7 +24,7 @@
 
 use std::{
     collections::HashMap,
-    io::Write,
+    io::{Read, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -148,25 +148,39 @@ impl WalletEndpoint {
     }
 }
 
+/// Reads the operator's CA, checking the opened file itself so it cannot be swapped between the check and the read
 fn read_ca(path: &Path) -> McpResult<Certificate> {
+    let err =
+        |e: std::io::Error| McpError::config_error(format!("Could not read wallet TLS CA '{}': {e}", path.display()));
+    let mut file = std::fs::File::open(path).map_err(err)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(path)
-            .map_err(|e| McpError::config_error(format!("Could not read wallet TLS CA '{}': {e}", path.display())))?
-            .permissions()
-            .mode();
-        // Whoever can replace the CA can impersonate the wallet
-        if mode & 0o022 != 0 {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata().map_err(err)?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        if let Some(problem) = ca_file_problem(metadata.uid(), metadata.mode(), euid) {
             return Err(McpError::config_error(format!(
-                "The wallet TLS CA '{}' is writable by group or others; restrict it with chmod go-w",
+                "The wallet TLS CA '{}' {problem}",
                 path.display()
             )));
         }
     }
-    std::fs::read(path)
-        .map(Certificate::from_pem)
-        .map_err(|e| McpError::config_error(format!("Could not read wallet TLS CA '{}': {e}", path.display())))
+    let mut pem = Vec::new();
+    file.read_to_end(&mut pem).map_err(err)?;
+    Ok(Certificate::from_pem(pem))
+}
+
+/// Whoever can replace the CA can impersonate the wallet, so it must be owned by the user (or root) and not writable
+/// by group or others
+#[cfg(unix)]
+fn ca_file_problem(owner: u32, mode: u32, euid: u32) -> Option<String> {
+    if owner != euid && owner != 0 {
+        return Some(format!(
+            "is owned by uid {owner}, not by you (uid {euid}) or root; chown it to yourself"
+        ));
+    }
+    (mode & 0o022 != 0).then(|| "is writable by group or others; restrict it with chmod go-w".to_string())
 }
 
 /// Writes the launched wallet's TLS identity, owner-only, replacing any previous pair.
@@ -307,6 +321,22 @@ impl WalletMcpServer {
         }
     }
 
+    /// Whether the wallet at `endpoint` refuses a call without credentials, i.e. enforces the per-run credential
+    async fn enforces_authentication(endpoint: &WalletEndpoint, timeout_duration: Duration) -> bool {
+        let anonymous = WalletEndpoint {
+            url: endpoint.url.clone(),
+            tls_ca: endpoint.tls_ca.clone(),
+            domain: endpoint.domain.clone(),
+            auth: GrpcAuthentication::None,
+            allow_insecure: false,
+            launched: None,
+        };
+        matches!(
+            Self::verify_wallet_identify(&anonymous, timeout_duration).await,
+            Err(IdentifyProbeError::Unauthenticated)
+        )
+    }
+
     /// Probe whether an existing wallet is running and authenticated on the configured port.
     /// Returns `Ok(None)` when nothing accepts TCP connections there. Any listener must pass `identify` with the
     /// configured pin and credentials; otherwise an error is returned and no second wallet is launched.
@@ -424,6 +454,22 @@ impl WalletMcpServer {
         ))
     }
 
+    /// One readiness check of the launched wallet: `Ok(None)` when it is ready, `Ok(Some(failure))` to retry, or an
+    /// error that must stop it (it rejected the per-run credential, or accepted a call without credentials)
+    async fn check_launched_wallet(endpoint: &WalletEndpoint, timeout_duration: Duration) -> McpResult<Option<String>> {
+        let rejected =
+            |what: &str| McpError::service_unavailable(format!("Auto-launched wallet on {} {what}", endpoint.url));
+        match Self::verify_wallet_identify(endpoint, timeout_duration).await {
+            Ok(()) if !Self::enforces_authentication(endpoint, timeout_duration).await => {
+                Err(rejected("did not enforce gRPC authentication"))
+            },
+            Ok(()) => Ok(None),
+            Err(IdentifyProbeError::Unauthenticated) => Err(rejected("rejected gRPC authentication credentials")),
+            Err(IdentifyProbeError::Timeout) => Ok(Some(format!("identify timed out after {timeout_duration:?}"))),
+            Err(IdentifyProbeError::Failed(err)) => Ok(Some(err)),
+        }
+    }
+
     /// Logs the launched wallet's identify failure when it differs from the previous one, and keeps it for the final
     /// error
     fn note_launch_failure(last_failure: &mut Option<String>, url: &str, failure: String) {
@@ -514,24 +560,19 @@ impl WalletMcpServer {
                 }
                 let identify_timeout = configured_timeout.min(remaining);
 
-                let failure = match Self::verify_wallet_identify(&endpoint, identify_timeout).await {
-                    Ok(()) => {
+                match Self::check_launched_wallet(&endpoint, identify_timeout).await {
+                    Ok(None) => {
                         log::info!("Wallet is now running and authenticated on {}", endpoint.url);
                         endpoint.launched = Some(launcher);
                         return Ok(endpoint);
                     },
-                    Err(IdentifyProbeError::Unauthenticated) => {
+                    Ok(Some(failure)) => Self::note_launch_failure(&mut last_failure, &endpoint.url, failure),
+                    Err(e) => {
                         drop(launcher.stop().await);
                         launcher_handle.abort();
-                        return Err(McpError::service_unavailable(format!(
-                            "Auto-launched wallet on {} rejected gRPC authentication credentials",
-                            endpoint.url
-                        )));
+                        return Err(e);
                     },
-                    Err(IdentifyProbeError::Timeout) => format!("identify timed out after {identify_timeout:?}"),
-                    Err(IdentifyProbeError::Failed(err)) => err,
-                };
-                Self::note_launch_failure(&mut last_failure, &endpoint.url, failure);
+                }
             }
 
             if launcher.get_pid().await.is_some() && !launcher.is_running().await {
@@ -957,15 +998,15 @@ mod tests {
         );
     }
 
-    /// Accepts every wallet call and never answers it
+    /// Answers every wallet call with the given gRPC status, or never when `None`
     #[derive(Clone)]
-    struct SilentWallet;
+    struct FakeWallet(Option<tonic::Code>);
 
-    impl tonic::server::NamedService for SilentWallet {
+    impl tonic::server::NamedService for FakeWallet {
         const NAME: &'static str = "tari.rpc.Wallet";
     }
 
-    impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>> for SilentWallet {
+    impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>> for FakeWallet {
         type Error = std::convert::Infallible;
         type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
         type Response = tonic::codegen::http::Response<tonic::body::Body>;
@@ -975,11 +1016,17 @@ mod tests {
         }
 
         fn call(&mut self, _req: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
-            Box::pin(std::future::pending())
+            match self.0 {
+                Some(code) => {
+                    let response = tonic::Status::new(code, "fake").into_http();
+                    Box::pin(async move { Ok(response) })
+                },
+                None => Box::pin(std::future::pending()),
+            }
         }
     }
 
-    async fn spawn_silent_wallet(tls: Option<tonic::transport::Identity>) -> SocketAddr {
+    async fn spawn_fake_wallet(tls: Option<tonic::transport::Identity>, answer: Option<tonic::Code>) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mut server = tonic::transport::Server::builder();
@@ -990,7 +1037,7 @@ mod tests {
         }
         tokio::spawn(
             server
-                .add_routes(tonic::service::Routes::new(SilentWallet))
+                .add_routes(tonic::service::Routes::new(FakeWallet(answer)))
                 .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)),
         );
         addr
@@ -998,7 +1045,7 @@ mod tests {
 
     #[tokio::test]
     async fn timeout_secs_bounds_reads_but_not_streams_or_spends() {
-        let addr = spawn_silent_wallet(None).await;
+        let addr = spawn_fake_wallet(None, None).await;
         let (_cli, config) = config_for(&["--wallet-grpc-address", &addr.to_string(), "--wallet-grpc-timeout", "1"]);
         let endpoint = WalletEndpoint::configured(&config).unwrap();
         let timeout = Duration::from_secs(config.wallet_grpc.timeout_secs);
@@ -1026,9 +1073,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn launched_wallet_must_refuse_calls_without_credentials() {
+        for (answer, enforced) in [
+            (tonic::Code::Unauthenticated, true),
+            (tonic::Code::Ok, false),
+            (tonic::Code::Unimplemented, false),
+        ] {
+            let (ca, cert, key) = generate_self_signed_certs().unwrap();
+            let addr = spawn_fake_wallet(Some(tonic::transport::Identity::from_pem(cert, key)), Some(answer)).await;
+            let launched = WalletEndpoint::launched(addr, Certificate::from_pem(ca), GrpcAuthentication::None);
+            assert_eq!(
+                WalletMcpServer::enforces_authentication(&launched, Duration::from_secs(5)).await,
+                enforced,
+                "{answer:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ca_must_be_owned_by_the_user_or_root_and_not_group_or_world_writable() {
+        let me = 1000;
+        assert_eq!(ca_file_problem(me, 0o100644, me), None);
+        assert_eq!(ca_file_problem(0, 0o100600, me), None);
+        let other = ca_file_problem(1001, 0o100644, me).unwrap();
+        assert!(other.contains("owned by uid 1001"), "{other}");
+        for mode in [0o100664, 0o100646] {
+            let writable = ca_file_problem(me, mode, me).unwrap();
+            assert!(writable.contains("chmod go-w"), "{writable}");
+        }
+    }
+
+    #[tokio::test]
     async fn launched_endpoint_accepts_only_the_pinned_identity() {
         let (ca, cert, key) = generate_self_signed_certs().unwrap();
-        let addr = spawn_silent_wallet(Some(tonic::transport::Identity::from_pem(cert, key))).await;
+        let addr = spawn_fake_wallet(Some(tonic::transport::Identity::from_pem(cert, key)), None).await;
 
         let pinned = WalletEndpoint::launched(addr, Certificate::from_pem(ca), GrpcAuthentication::None);
         assert!(pinned.builder().connect().await.is_ok());
@@ -1060,7 +1139,7 @@ mod tests {
     #[tokio::test]
     async fn probe_existing_wallet_rejects_a_different_ca() {
         let (_, cert, key) = generate_self_signed_certs().unwrap();
-        let addr = spawn_silent_wallet(Some(tonic::transport::Identity::from_pem(cert, key))).await;
+        let addr = spawn_fake_wallet(Some(tonic::transport::Identity::from_pem(cert, key)), None).await;
         let Err(err) = probe_with_configured_ca(addr).await else {
             panic!("a wallet signed by another CA must be refused");
         };
@@ -1073,7 +1152,7 @@ mod tests {
 
     #[tokio::test]
     async fn probe_existing_wallet_with_ca_does_not_fall_back_to_plaintext() {
-        let addr = spawn_silent_wallet(None).await;
+        let addr = spawn_fake_wallet(None, None).await;
         let Err(err) = probe_with_configured_ca(addr).await else {
             panic!("a plaintext listener must be refused when a CA is configured");
         };

@@ -64,10 +64,11 @@ minotari_mcp_wallet --help
 - `MINOTARI_WALLET_GRPC_PASSWORD` / `--wallet-grpc-password-file`: Wallet gRPC Basic authentication password (from env
   or an owner-only file)
 - `MINOTARI_WALLET_GRPC_TLS_CA_PATH` / `--wallet-grpc-tls-ca-path`: PEM CA certificate pinned for the wallet's gRPC TLS
-  (connects over `https://`); the file must not be writable by group or others. An auto-launched wallet otherwise gets
-  a fresh TLS identity pinned for each run, written owner-only to `config/mcp_wallet` under the base path (the
-  wallet's own `config/wallet` is not touched). With auto-launch and this CA set, the wallet's `server.pem` must list
-  `127.0.0.1` as a subject alternative name (the wallet's `create-tls-certs` command does)
+  (connects over `https://`); the file must be owned by you (or root) and not writable by group or others. An
+  auto-launched wallet otherwise gets a fresh TLS identity pinned for each run, written owner-only to
+  `config/mcp_wallet` under the base path (the wallet's own `config/wallet` is not touched). With auto-launch and this
+  CA set, the wallet's `server.pem` must list `127.0.0.1` as a subject alternative name (the wallet's `create-tls-certs`
+  command does)
 - `MINOTARI_WALLET_GRPC_ALLOW_INSECURE` / `--wallet-grpc-allow-insecure`: Allow plaintext `http://` to a non-loopback
   wallet host
 - `MINOTARI_MCP_WALLET_PASSWORD` / `--wallet-password-file`: Console wallet password for auto-launch (from env or an

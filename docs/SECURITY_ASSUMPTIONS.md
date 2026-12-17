@@ -291,9 +291,10 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   `config/mcp_wallet` under the base path, a dir only the launched wallet uses; with an operator-configured CA nothing
   is generated and the wallet uses its own files), with Basic credentials generated for that run (never the configured
   ones, which other clients may know or an earlier run may have sent to an unverified listener), passed to the wallet
-  only through its environment. Its per-request timeout applies only to read-only calls; streams and calls that move
-  funds or change wallet state have none. For a wallet that is already listening or run separately, it uses the
-  configured CA (refused if the file is writable by group or others) and Basic credentials (a failed handshake or
+  only through its environment; the launched wallet must also refuse a call without credentials, or it is stopped. Its
+  per-request timeout applies only to read-only calls; streams and calls that move funds or change wallet state have
+  none. For a wallet that is already listening or run separately, it uses the configured CA (refused unless the file is
+  owned by the user or root and not writable by group or others) and Basic credentials (a failed handshake or
   authentication is an error, with no plaintext fallback) and refuses plaintext to a non-loopback host unless
   `allow_insecure` is set. Without a configured CA, the wallet's identity is not verified: with the defaults it adopts
   an existing unauthenticated wallet on the configured loopback port, and configured Basic credentials are sent
