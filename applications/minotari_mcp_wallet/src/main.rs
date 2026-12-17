@@ -118,6 +118,11 @@ async fn main() {
                 process::exit(1);
             }
         }
+        _ = server_for_signal.launched_wallet_exited() => {
+            log::error!("The auto-launched wallet exited; stopping so its port is not trusted again");
+            drop(tokio::time::timeout(std::time::Duration::from_secs(5), server_for_signal.stop()).await);
+            process::exit(1);
+        }
         _ = wait_for_shutdown_signal() => {
             log::info!("Received shutdown signal, stopping server...");
 

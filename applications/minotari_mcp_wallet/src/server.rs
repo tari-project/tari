@@ -195,7 +195,8 @@ fn ca_file_problem(owner: u32, mode: u32, euid: u32) -> Option<String> {
     (mode & 0o022 != 0).then(|| "is writable by group or others; restrict it with chmod go-w".to_string())
 }
 
-/// Writes the launched wallet's TLS identity, owner-only, replacing any previous pair.
+/// Writes the launched wallet's TLS identity, owner-only, replacing any previous pair with new files so a descriptor
+/// still open on an old one never sees the new key.
 fn write_tls_identity(dir: &Path, cert: &str, key: &str) -> std::io::Result<()> {
     let mut dir_builder = std::fs::DirBuilder::new();
     dir_builder.recursive(true);
@@ -206,17 +207,33 @@ fn write_tls_identity(dir: &Path, cert: &str, key: &str) -> std::io::Result<()> 
     #[cfg(unix)]
     std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     for (name, data) in [("server.pem", cert), ("server.key", key)] {
+        let temp_path = dir.join(format!(".{name}.{}.tmp", Uuid::new_v4()));
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(dir.join(name))?;
-        // `mode` only applies to a new file; tighten an existing one before the key is written into it
-        #[cfg(unix)]
-        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-        file.write_all(data.as_bytes())?;
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let written = options
+            .open(&temp_path)
+            .and_then(|mut file| file.write_all(data.as_bytes()))
+            .and_then(|()| std::fs::rename(&temp_path, dir.join(name)));
+        if written.is_err() {
+            drop(std::fs::remove_file(&temp_path));
+        }
+        written?;
     }
     Ok(())
+}
+
+async fn wait_for_exit(launcher: Option<&ProcessLauncher>) {
+    let Some(launcher) = launcher else {
+        return std::future::pending().await;
+    };
+    while launcher.is_running().await {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 /// Minotari Wallet MCP Server
@@ -263,6 +280,12 @@ impl WalletMcpServer {
             _grpc_client: grpc_client,
             launched_process,
         })
+    }
+
+    /// Resolves once the auto-launched wallet has exited, and never without one. The caller must then shut down:
+    /// the gRPC channel would otherwise reconnect to whatever binds the wallet's port next.
+    pub async fn launched_wallet_exited(&self) {
+        wait_for_exit(self.launched_process.as_deref()).await;
     }
 
     /// Start the MCP server
@@ -962,19 +985,63 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn launch_tls_tightens_an_existing_config_dir() {
-        use std::os::unix::fs::PermissionsExt;
+    fn launch_tls_tightens_an_existing_dir_and_replaces_loose_files() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let base = temp_dir();
         let (cli, config) = config_for(&["--base-path", base.to_str().unwrap()]);
         let dir = WalletMcpServer::launch_config_dir(&cli).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let key_path = dir.join("server.key");
+        std::fs::write(&key_path, "old").unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let old_inode = std::fs::metadata(&key_path).unwrap().ino();
 
         WalletMcpServer::prepare_launch_tls(&config, &cli, &mut HashMap::new()).unwrap();
-        let dir_mode = mode(&dir);
+        let (dir_mode, key_mode) = (mode(&dir), mode(&key_path));
+        let new_inode = std::fs::metadata(&key_path).unwrap().ino();
+        let mut files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        files.sort();
         drop(std::fs::remove_dir_all(&base));
         assert_eq!(dir_mode, 0o700);
+        assert_eq!(key_mode, 0o600);
+        // A descriptor opened on the old, loose file must not see the new key
+        assert_ne!(new_inode, old_inode);
+        assert_eq!(files, ["server.key", "server.pem"], "no temp files left behind");
         assert!(dir.ends_with("config/mcp_wallet"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wait_for_exit_resolves_only_once_the_launched_wallet_exits() {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), wait_for_exit(None))
+                .await
+                .is_err()
+        );
+
+        let launch_config = minotari_mcp_common::LaunchConfigBuilder::new()
+            .with_executable(PathBuf::from("sh"))
+            .with_args(vec!["-c".to_string(), "sleep 1".to_string()])
+            .with_health_check(minotari_mcp_common::HealthCheckConfig {
+                grpc_endpoint: "http://127.0.0.1:0".to_string(),
+                initial_delay: Duration::ZERO,
+                check_interval: Duration::from_secs(1),
+                max_wait_time: Duration::from_secs(1),
+            })
+            .build()
+            .unwrap();
+        let (launcher, _status) = ProcessLauncher::new(launch_config);
+        launcher.launch().await.unwrap();
+        assert!(launcher.is_running().await);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), wait_for_exit(Some(&launcher)))
+                .await
+                .is_ok()
+        );
     }
 
     #[test]
