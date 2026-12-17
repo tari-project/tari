@@ -135,8 +135,17 @@ impl MnemonicLanguage {
     }
 }
 
+/// Longest input word accepted, in bytes. The longest stored word is 33 bytes and its full-width or NFC forms stay
+/// well below this, so longer input cannot match and is rejected before the 11x NFKD buffer is reserved
+const MAX_MNEMONIC_WORD_BYTES: usize = 128;
+
 /// Finds and returns the index of a specific word in a mnemonic word list defined by the specified language
 fn find_mnemonic_index_from_word(word: &str, language: MnemonicLanguage) -> Option<usize> {
+    // NFKD turns no-break and other Unicode spaces into ASCII spaces, so surrounding whitespace is trimmed first
+    let word = word.trim();
+    if word.len() > MAX_MNEMONIC_WORD_BYTES {
+        return None;
+    }
     // The Korean and part of the Japanese word lists are stored decomposed, and BIP-39 specifies NFKD, so NFC and
     // compatibility forms (e.g. full-width Latin) must be normalised before the lookup
     // NFKD expands UTF-8 by at most 11x (Unicode normalization FAQ); sized up front so the buffer never reallocates
@@ -559,6 +568,45 @@ mod test {
             find_mnemonic_index_from_word("\u{FB01}le", MnemonicLanguage::English),
             Some(MNEMONIC_ENGLISH_WORDS.binary_search(&"file").unwrap())
         );
+    }
+
+    #[test]
+    fn surrounding_unicode_whitespace_is_ignored() {
+        assert_eq!(
+            find_mnemonic_index_from_word("abandon\u{00A0}", MnemonicLanguage::English),
+            Some(0)
+        );
+        assert_eq!(
+            find_mnemonic_index_from_word("\u{00A0}abandon", MnemonicLanguage::English),
+            Some(0)
+        );
+        for (language, list) in [
+            (MnemonicLanguage::Japanese, &MNEMONIC_JAPANESE_WORDS),
+            (MnemonicLanguage::Korean, &MNEMONIC_KOREAN_WORDS),
+        ] {
+            let padded = format!("{}\u{00A0}", list[0].nfc().collect::<String>());
+            assert_eq!(find_mnemonic_index_from_word(&padded, language), Some(0));
+        }
+    }
+
+    #[test]
+    fn over_long_words_are_rejected() {
+        // Full-width forms take 3 bytes per ASCII letter, and NFC is never longer than the stored NFD form
+        for list in [
+            &MNEMONIC_CHINESE_SIMPLIFIED_WORDS,
+            &MNEMONIC_ENGLISH_WORDS,
+            &MNEMONIC_FRENCH_WORDS,
+            &MNEMONIC_ITALIAN_WORDS,
+            &MNEMONIC_JAPANESE_WORDS,
+            &MNEMONIC_KOREAN_WORDS,
+            &MNEMONIC_SPANISH_WORDS,
+        ] {
+            assert!(list.iter().all(|w| w.len() * 3 <= MAX_MNEMONIC_WORD_BYTES));
+        }
+        let long_word = "abandon".repeat(MAX_MNEMONIC_WORD_BYTES);
+        for language in MnemonicLanguage::iterator() {
+            assert_eq!(find_mnemonic_index_from_word(&long_word, *language), None);
+        }
     }
 
     #[test]
