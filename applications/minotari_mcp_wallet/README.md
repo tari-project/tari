@@ -61,6 +61,10 @@ minotari_mcp_wallet --help
 - `MINOTARI_WALLET_GRPC_USERNAME` / `--wallet-grpc-username`: Wallet gRPC Basic authentication username
 - `MINOTARI_WALLET_GRPC_PASSWORD` / `--wallet-grpc-password-file`: Wallet gRPC Basic authentication password (from env
   or an owner-only file)
+- `MINOTARI_WALLET_GRPC_TLS_CA_PATH` / `--wallet-grpc-tls-ca-path`: PEM CA certificate pinned for the wallet's gRPC TLS
+  (connects over `https://`). An auto-launched wallet otherwise gets a fresh TLS identity pinned for each run
+- `MINOTARI_WALLET_GRPC_ALLOW_INSECURE` / `--wallet-grpc-allow-insecure`: Allow plaintext `http://` to a non-loopback
+  wallet host
 - `MINOTARI_MCP_WALLET_PASSWORD` / `--wallet-password-file`: Console wallet password for auto-launch (from env or an
   owner-only file)
 - `MINOTARI_WALLET_MCP_SPEND_BUDGET` / `--mcp-spend-budget`: Most µT the server may move out of the wallet in total

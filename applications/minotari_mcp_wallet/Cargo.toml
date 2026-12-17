@@ -42,3 +42,7 @@ tonic = { version = "0.13.1", default-features = false, features = ["codegen", "
 chrono = { version = "0.4", features = ["serde"] }
 hex = "0.4"
 uuid = { version = "1.0", features = ["v4"] }
+
+[dev-dependencies]
+# `router` lets tests run an in-process gRPC server
+tonic = { version = "0.13.1", default-features = false, features = ["router"] }
