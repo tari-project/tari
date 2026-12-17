@@ -7004,5 +7004,7 @@ async fn a_pay_for_fee_child_failing_after_its_confirm_does_not_release_the_pare
         .filter(|o| o.received_in_tx_id == Some(parent_tx_id))
         .collect::<Vec<_>>();
     assert_eq!(change.len(), 1);
-    assert_ne!(change[0].status, OutputStatus::Unspent);
+    // Stuck under the unrecorded child until an output manager release can restore it (see the sweep shortcut)
+    assert_eq!(change[0].status, OutputStatus::EncumberedToBeSpent);
+    assert!(change[0].spent_in_tx_id.is_some_and(|id| id != parent_tx_id));
 }

@@ -2597,12 +2597,14 @@ where
                 reason: "Range limit coin-join cannot be set for send_one_sided_or_stealth".to_string(),
             });
         }
-        // shortcut: a failed sweep keeps its inputs locked until a restart or the global clear, as cancelling would
-        // make the unmined parent change it spends `Unspent`; upgrade with an output manager release that restores
-        // `EncumberedToBeReceived` for inputs whose receiving transaction is unmined.
+        // shortcut: a failed sweep is not released, as cancelling would make the unmined parent change it spends
+        // `Unspent`. Before its confirm the inputs stay locked until a restart or the global clear; after it they stay
+        // `EncumberedToBeSpent` under the sweep's tx_id, which neither clears. Upgrade with an output manager release
+        // that restores `EncumberedToBeReceived` for inputs whose receiving transaction is unmined.
         let sweep = matches!(inputs, OneSidedInputs::Sweep { .. });
-        // shortcut: once confirmed, a failed replacement keeps the original's inputs locked to itself, as the original
-        // may still be mined; upgrade by undoing the swap with spec B's reconcile (see the TODO below).
+        // shortcut: once confirmed, a failed replacement keeps the original's inputs `EncumberedToBeSpent` under its
+        // own tx_id for good, as the original may still be mined; upgrade by undoing the swap with spec B's reconcile
+        // (see the TODO below).
         let replacement = matches!(inputs, OneSidedInputs::Select { replacing: Some(_), .. });
         let temp_tx_id = TxId::new_random();
         let mut final_tx_id = None;
@@ -4964,9 +4966,19 @@ where
         final_tx_id: Option<TxId>,
         result: Result<T, TransactionServiceError>,
     ) -> Result<T, TransactionServiceError> {
-        let tx_id = final_tx_id.unwrap_or(temp_tx_id);
-        if result.is_err() && (final_tx_id.is_none() || matches!(self.db.get_any_transaction(tx_id), Ok(None))) {
-            self.release_refused_payload(tx_id).await;
+        if result.is_err() {
+            let tx_id = final_tx_id.unwrap_or(temp_tx_id);
+            let recorded = match final_tx_id.map(|id| self.db.get_any_transaction(id)) {
+                None | Some(Ok(None)) => false,
+                Some(Ok(Some(_))) => true,
+                Some(Err(e)) => {
+                    warn!(target: LOG_TARGET, "Not releasing the inputs of failed send TxId: {tx_id}: {e}");
+                    true
+                },
+            };
+            if !recorded {
+                self.release_refused_payload(tx_id).await;
+            }
         }
         result
     }
