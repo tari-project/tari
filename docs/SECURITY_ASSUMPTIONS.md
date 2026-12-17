@@ -174,6 +174,21 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
 - **Where:** `base_layer/transaction_components` (consensus hashers), `common`, `hashing`.
 - **Recorded:** 2026-11-17.
 
+### A-NET-02: An honest peer does not keep sending RPC requests the server rejects before a handler runs
+
+- **Assumption:** A peer running a compatible version sends RPC requests that decode within the method's decode budget
+  and fit the request size limit. A version mismatch or a client bug may cause a few rejections, but the client gives
+  up or succeeds well before 10 within 10 minutes.
+- **What that means:** The RPC server bans a peer for 10 minutes once 10 of its requests, across all its sessions,
+  were rejected before a handler ran within 10 minutes (an oversized request, a request that does not decode, or a
+  payload over its decode budget); a request that succeeds clears the count. A peer on an incompatible version that
+  keeps calling can be banned for that time. The limits are set with
+  `RpcServerBuilder::with_pre_handler_rejection_ban`.
+- **Not covered:** A handler's own `BadRequest` (a semantically invalid request) and an admission refusal (`Busy`, see
+  A-P2PRPC-01) must not count, and one peer must not be able to get another banned.
+- **Where:** `comms/core` (`protocol/rpc/server`, `protocol/rpc/status.rs`, `protocol/rpc/message.rs`).
+- **Recorded:** 2026-12-17.
+
 ### A-GRPC-01: A gRPC client with valid credentials is trusted with the methods it can reach
 
 - **Assumption:** The base node and wallet gRPC interfaces are administrative interfaces. Whoever can connect with

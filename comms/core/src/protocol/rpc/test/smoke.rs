@@ -2168,3 +2168,159 @@ async fn a_session_finishing_an_abandoned_call_is_released_promptly_when_culled(
         );
     }
 }
+
+/// Starts a server for `GreetingService`, returning the connectivity mock that records its bans
+async fn setup_server_recording_bans(
+    builder: RpcServerBuilder,
+) -> (
+    mpsc::Sender<ProtocolNotification<Substream>>,
+    RpcCommsBackend,
+    crate::test_utils::mocks::ConnectivityManagerMockState,
+    Shutdown,
+) {
+    let (notif_tx, notif_rx) = mpsc::channel(10);
+    let shutdown = Shutdown::new();
+    let (context, connectivity) = create_mocked_rpc_context();
+    task::spawn({
+        let context = context.clone();
+        let shutdown_signal = shutdown.to_signal();
+        async move {
+            let fut = builder
+                .finish()
+                .add_service(GreetingServer::new(GreetingService::default()))
+                .serve(notif_rx, context);
+            tokio::select! {
+                biased;
+                _ = shutdown_signal => {},
+                r = fut => r.unwrap(),
+            }
+        }
+    });
+    (notif_tx, context, connectivity, shutdown)
+}
+
+/// A `say_hello` request (method 1) carrying `payload` as is
+fn say_hello_frame_with_payload(request_id: u32, payload: Vec<u8>) -> bytes::Bytes {
+    use prost::Message;
+
+    crate::proto::rpc::RpcRequest {
+        request_id,
+        method: 1,
+        flags: 0,
+        deadline: 30,
+        payload,
+    }
+    .encode_to_vec()
+    .into()
+}
+
+/// Sends `frame` on a raw session and returns the status of the response
+async fn raw_request_status(framed: &mut framing::CanonicalFraming<Substream>, frame: bytes::Bytes) -> RpcStatusCode {
+    use futures::SinkExt;
+
+    framed.send(frame).await.unwrap();
+    RpcStatusCode::from(read_raw_response(framed).await.status)
+}
+
+/// Requests rejected before the handler ran (an undecodable payload, an oversized request) are counted across all of
+/// a peer's sessions, and the peer is banned once they reach the limit
+#[tokio::test]
+async fn repeated_pre_handler_rejections_get_the_peer_banned() {
+    let builder = RpcServer::builder()
+        .with_minimum_client_deadline(Duration::from_secs(0))
+        .with_pre_handler_rejection_ban(3, Duration::from_secs(60), Duration::from_secs(300));
+    let (notif_tx, context, connectivity, _shutdown) = setup_server_recording_bans(builder).await;
+    let (node_identity, peer) = connect_peer(&notif_tx, &context).await;
+    let mut first = open_raw_session(&peer).await;
+    let mut second = open_raw_session(&peer).await;
+
+    // A truncated varint does not decode
+    let undecodable = || say_hello_frame_with_payload(1, vec![0xff]);
+    let oversized = say_hello_frame_with_payload(2, vec![0; rpc::RPC_MAX_REQUEST_SIZE]);
+    assert_eq!(
+        raw_request_status(&mut first, undecodable()).await,
+        RpcStatusCode::BadRequest
+    );
+    assert_eq!(
+        raw_request_status(&mut second, oversized).await,
+        RpcStatusCode::BadRequest
+    );
+    time::sleep(Duration::from_millis(100)).await;
+    assert!(connectivity.take_banned_peers().await.is_empty());
+
+    assert_eq!(
+        raw_request_status(&mut second, undecodable()).await,
+        RpcStatusCode::BadRequest
+    );
+    let banned = holds_within(Duration::from_secs(5), || {
+        let connectivity = connectivity.clone();
+        let node_id = node_identity.node_id().clone();
+        async move {
+            connectivity
+                .take_banned_peers()
+                .await
+                .iter()
+                .any(|(banned, duration, _)| *banned == node_id && *duration == Duration::from_secs(300))
+        }
+    })
+    .await;
+    assert!(banned, "the peer was not banned");
+}
+
+/// A handler's own `BadRequest` is not counted, and a successful request clears the count
+#[tokio::test]
+async fn handler_bad_requests_do_not_count_and_success_resets_the_count() {
+    use prost::Message;
+
+    let builder = RpcServer::builder()
+        .with_minimum_client_deadline(Duration::from_secs(0))
+        .with_pre_handler_rejection_ban(2, Duration::from_secs(60), Duration::from_secs(300));
+    let (notif_tx, context, connectivity, _shutdown) = setup_server_recording_bans(builder).await;
+    let (_, peer) = connect_peer(&notif_tx, &context).await;
+    let mut framed = open_raw_session(&peer).await;
+
+    let undecodable = || say_hello_frame_with_payload(1, vec![0xff]);
+    // The handler rejects an unknown language with `BadRequest`
+    let unknown_language = || {
+        say_hello_frame_with_payload(
+            2,
+            SayHelloRequest {
+                name: "Yathvan".to_string(),
+                language: 99,
+            }
+            .encode_to_vec(),
+        )
+    };
+    for _ in 0..3 {
+        assert_eq!(
+            raw_request_status(&mut framed, unknown_language()).await,
+            RpcStatusCode::BadRequest
+        );
+    }
+    assert_eq!(
+        raw_request_status(&mut framed, undecodable()).await,
+        RpcStatusCode::BadRequest
+    );
+    assert_eq!(
+        raw_request_status(&mut framed, say_hello_frame(3, 0)).await,
+        RpcStatusCode::Ok
+    );
+    assert_eq!(
+        raw_request_status(&mut framed, undecodable()).await,
+        RpcStatusCode::BadRequest
+    );
+    // Two rejections, but the successful request between them cleared the first
+    time::sleep(Duration::from_millis(100)).await;
+    assert!(connectivity.take_banned_peers().await.is_empty());
+
+    assert_eq!(
+        raw_request_status(&mut framed, undecodable()).await,
+        RpcStatusCode::BadRequest
+    );
+    let banned = holds_within(Duration::from_secs(5), || {
+        let connectivity = connectivity.clone();
+        async move { !connectivity.take_banned_peers().await.is_empty() }
+    })
+    .await;
+    assert!(banned, "the peer was not banned");
+}
