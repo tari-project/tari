@@ -7008,3 +7008,34 @@ async fn a_pay_for_fee_child_failing_after_its_confirm_does_not_release_the_pare
     assert_eq!(change[0].status, OutputStatus::EncumberedToBeSpent);
     assert!(change[0].spent_in_tx_id.is_some_and(|id| id != parent_tx_id));
 }
+
+/// A burn that fails after adding its burned output keeps its inputs locked, as releasing them would leave that output
+/// counted in the balance.
+#[tokio::test]
+async fn a_burn_failing_after_adding_its_output_keeps_its_inputs_locked() {
+    let factories = CryptoFactories::default();
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(factories, connection.clone(), None).await;
+    let input = add_unspent_input(&mut alice, MicroMinotari(1_000_000)).await;
+    fail_completed_transaction_inserts(&connection, false);
+
+    let result = alice
+        .transaction_service_handle
+        .burn_tari(
+            MicroMinotari(100_000),
+            UtxoSelectionCriteria::default(),
+            MicroMinotari(5),
+            MemoField::new_empty(),
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(TransactionServiceError::TransactionStorageError(_))),
+        "{result:?}"
+    );
+    assert_eq!(
+        output_status(&mut alice, &input).await.0,
+        OutputStatus::EncumberedToBeSpent
+    );
+}

@@ -2437,6 +2437,10 @@ where
         self.validate_sha_atomic_swap_send(&destination, &selection_criteria)?;
         let temp_tx_id = TxId::new_random();
         let mut final_tx_id = None;
+        // shortcut: an HTLC send that fails after adding its output keeps its inputs locked, as
+        // `cancel_pending_transaction` does not cancel that row and the balance would count it twice; upgrade with an
+        // output manager release that also cancels the rows received under the unrecorded tx_id.
+        let mut output_added = false;
         let result: Result<_, TransactionServiceError> = async {
             // this can be anything, so lets generate a random private key
             let pre_image = CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng()));
@@ -2528,6 +2532,7 @@ where
                 .output_manager_service
                 .add_output_with_tx_id(temp_tx_id, output.clone(), Some(SpendingPriority::HtlcSpendAsap))
                 .await?;
+            output_added = true;
             let change = finalized.change.clone().map(|change| vec![change]);
             self.resources
                 .output_manager_service
@@ -2574,6 +2579,9 @@ where
             Ok(Box::new((finalized.tx_id, pre_image, tx_output)))
         }
         .await;
+        if output_added {
+            return result;
+        }
         self.release_failed_send(temp_tx_id, final_tx_id, result).await
     }
 
@@ -3494,6 +3502,10 @@ where
         }
         let temp_tx_id = TxId::new_random();
         let mut final_tx_id = None;
+        // shortcut: a burn that fails after adding its output keeps its inputs locked, as `cancel_pending_transaction`
+        // does not cancel that row and the balance would count it twice; upgrade with an output manager release that
+        // also cancels the rows received under the unrecorded tx_id.
+        let mut output_added = false;
         let result: Result<_, TransactionServiceError> = async {
 
             if claim_public_key.is_none() && sidechain_deployment_key.is_some() {
@@ -3675,6 +3687,7 @@ where
                 .output_manager_service
                 .add_output_with_tx_id(temp_tx_id, burned_output, None)
                 .await?;
+            output_added = true;
 
             let change = finalized.change.map(|change| vec![change]);
             self.resources
@@ -3785,6 +3798,9 @@ where
             Ok((finalized.tx_id, burn_proof))
         }
         .await;
+        if output_added {
+            return result;
+        }
         self.release_failed_send(temp_tx_id, final_tx_id, result).await
     }
 
