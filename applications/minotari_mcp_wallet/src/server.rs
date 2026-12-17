@@ -188,12 +188,7 @@ pub struct WalletMcpServer {
 impl WalletMcpServer {
     /// Create a new Wallet MCP server
     pub async fn new(mut config: WalletMcpConfig, cli: &Cli) -> McpResult<Self> {
-        // Auto-launch wallet if configured and not running
-        let mut endpoint = if config.should_auto_launch_wallet() {
-            Self::ensure_wallet_running(&mut config, cli).await?
-        } else {
-            WalletEndpoint::configured(&config)?
-        };
+        let mut endpoint = Self::resolve_endpoint(&mut config, cli).await?;
         let launched_process = endpoint.launched.take();
 
         // Create gRPC client connections to wallet
@@ -330,7 +325,16 @@ impl WalletMcpServer {
         }
     }
 
-    /// The endpoint for a wallet found already listening on the configured address
+    /// Auto-launch wallet if configured and not running; otherwise use the configured wallet
+    async fn resolve_endpoint(config: &mut WalletMcpConfig, cli: &Cli) -> McpResult<WalletEndpoint> {
+        if config.should_auto_launch_wallet() {
+            Self::ensure_wallet_running(config, cli).await
+        } else {
+            Self::existing_endpoint(config)
+        }
+    }
+
+    /// The endpoint for a wallet already listening or run separately at the configured address
     fn existing_endpoint(config: &WalletMcpConfig) -> McpResult<WalletEndpoint> {
         let endpoint = WalletEndpoint::configured(config)?;
         if endpoint.tls_ca.is_none() {
@@ -339,9 +343,8 @@ impl WalletMcpServer {
                 GrpcAuthentication::None => "",
             };
             log::warn!(
-                "Using the wallet already listening on {} without verifying its identity: anything bound to that port \
-                 is trusted{credentials}. Set --wallet-grpc-tls-ca-path (MINOTARI_WALLET_GRPC_TLS_CA_PATH) to verify \
-                 it.",
+                "Using the wallet at {} without verifying its identity: anything bound to that port is \
+                 trusted{credentials}. Set --wallet-grpc-tls-ca-path (MINOTARI_WALLET_GRPC_TLS_CA_PATH) to verify it.",
                 endpoint.url
             );
         }
@@ -778,8 +781,16 @@ mod tests {
         ])
         .unwrap();
         let env_fn = |key: &str| (key == GRPC_PASSWORD_ENV).then(|| "secret".to_string());
-        let config = WalletMcpConfig::load_with_env(&cli, env_fn).unwrap();
-        let (endpoint, logs) = with_captured_logs(|| WalletMcpServer::existing_endpoint(&config).unwrap());
+        let mut config = WalletMcpConfig::load_with_env(&cli, env_fn).unwrap();
+        // An externally run wallet (auto-launch off) gets the same warning
+        config.wallet_grpc.auto_launch = false;
+        let (endpoint, logs) = with_captured_logs(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let Ok(endpoint) = runtime.block_on(WalletMcpServer::resolve_endpoint(&mut config, &cli)) else {
+                panic!("an externally run wallet must resolve to the configured endpoint");
+            };
+            endpoint
+        });
         assert!(matches!(endpoint.auth, GrpcAuthentication::Basic { .. }));
         let warning = logs
             .iter()
