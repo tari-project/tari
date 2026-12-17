@@ -74,7 +74,8 @@ async fn large_join_messages_with_many_addresses() {
     let node_identity = (*node_a.node_identity()).clone();
     let message = JoinMessage::from_node_identity(&node_identity, addresses);
 
-    node_a
+    // Sent once the frame is written to A's one messaging substream to B, so B reads it before anything A sends next
+    let sent = node_a
         .dht
         .outbound_requester()
         .send_message_no_header(
@@ -88,9 +89,15 @@ async fn large_join_messages_with_many_addresses() {
             message,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .resolve()
+        .await
+        .unwrap()
+        .wait_single()
+        .await;
+    assert!(sent);
 
-    // Then an honest Join on the same ordered stream: once C has learnt A from it, B has handled the oversized one
+    // Once C has learnt A from this honest Join, B has read the oversized one too
     node_a.dht.dht_requester().send_join().await.unwrap();
 
     let node_b_peer_manager = node_b.comms.peer_manager();
@@ -105,14 +112,18 @@ async fn large_join_messages_with_many_addresses() {
         interval = Duration::from_secs(1)
     );
 
-    // Node B dropped the oversized Join without a ban (older relays still forward them) and did not propagate it: C
-    // knows only A's honest addresses
-    assert!(
-        !node_b_peer_manager
-            .is_peer_banned(node_a.node_identity().node_id())
-            .await
-            .unwrap()
-    );
+    // B's inbound pipeline runs messages concurrently, so give the oversized Join the pipeline's 10 s to be handled: B
+    // drops it without a ban (older relays still forward them) and does not propagate it, so C knows only A's honest
+    // addresses
+    for _ in 0..10 {
+        assert!(
+            !node_b_peer_manager
+                .is_peer_banned(node_a.node_identity().node_id())
+                .await
+                .unwrap()
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
     let peer_a = node_c_peer_manager
         .find_by_public_key(node_a.node_identity().public_key())
         .await
