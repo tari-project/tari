@@ -23,9 +23,14 @@
 use std::sync::Arc;
 
 use futures::{SinkExt, StreamExt, lock::Mutex, stream};
+use hmac::Mac;
+use tari_utilities::hex::{from_hex, to_hex};
 use tokio_util::codec::{Framed, LinesCodec};
 
+use super::client::{SAFECOOKIE_SERVER_KEY, safecookie_hmac};
 use crate::{memsocket::MemorySocket, multiaddr::Multiaddr, test_utils::transport::build_connected_sockets};
+
+pub const SERVER_NONCE: [u8; 32] = [0x5a; 32];
 
 pub async fn spawn() -> (Multiaddr, State, MemorySocket) {
     let (addr, socket_out, socket_in) = build_connected_sockets().await;
@@ -41,6 +46,7 @@ pub async fn spawn() -> (Multiaddr, State, MemorySocket) {
 pub struct State {
     request_lines: Arc<Mutex<Vec<String>>>,
     canned_response: Arc<Mutex<Vec<String>>>,
+    safecookie: Arc<Mutex<Option<[u8; 32]>>>,
 }
 
 impl State {
@@ -48,7 +54,13 @@ impl State {
         Self {
             request_lines: Arc::new(Mutex::new(Vec::new())),
             canned_response: Arc::new(Mutex::new(all_to_owned(canned_responses::OK))),
+            safecookie: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Answer `AUTHCHALLENGE SAFECOOKIE` with a SERVERHASH computed from this cookie and [SERVER_NONCE].
+    pub async fn set_safecookie(&self, cookie: [u8; 32]) {
+        *self.safecookie.lock().await = Some(cookie);
     }
 
     pub async fn set_canned_response<'a, T: AsRef<[&'a str]>>(&self, lines: T) {
@@ -81,9 +93,30 @@ impl TorControlPortTestServer {
         let mut framed = Framed::new(self.socket, LinesCodec::new());
         let state = self.state;
         while let Some(msg) = framed.next().await {
-            state.request_lines.lock().await.push(msg.unwrap());
-            let mut responses = stream::iter(state.canned_response.lock().await.clone()).map(Ok);
-            framed.send_all(&mut responses).await.unwrap();
+            let msg = msg.unwrap();
+            let challenge = match (
+                msg.strip_prefix("AUTHCHALLENGE SAFECOOKIE "),
+                *state.safecookie.lock().await,
+            ) {
+                (Some(client_nonce), Some(cookie)) => {
+                    let client_nonce = from_hex(client_nonce).unwrap().try_into().unwrap();
+                    let server_hash = safecookie_hmac(SAFECOOKIE_SERVER_KEY, &cookie, &client_nonce, &SERVER_NONCE)
+                        .finalize()
+                        .into_bytes();
+                    Some(vec![format!(
+                        "250 AUTHCHALLENGE SERVERHASH={} SERVERNONCE={}",
+                        to_hex(&server_hash),
+                        to_hex(&SERVER_NONCE)
+                    )])
+                },
+                _ => None,
+            };
+            state.request_lines.lock().await.push(msg);
+            let lines = match challenge {
+                Some(lines) => lines,
+                None => state.canned_response.lock().await.clone(),
+            };
+            framed.send_all(&mut stream::iter(lines).map(Ok)).await.unwrap();
         }
     }
 }

@@ -24,7 +24,6 @@ use std::{
     convert::TryFrom,
     fmt,
     fmt::Formatter,
-    fs,
     io::{Error, ErrorKind},
     path::PathBuf,
     str::FromStr,
@@ -33,6 +32,9 @@ use std::{
 use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
 use tari_comms::tor;
+use tari_utilities::{SafePassword, hex::from_hex};
+
+use crate::socks_authentication::{reveal_password, serialize_safe_password};
 
 const DEFAULT_TOR_COOKIE_PATH: &str = "/run/tor/control.authcookie";
 
@@ -42,12 +44,12 @@ pub enum TorCookie {
     FilePath(String),
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub enum TorControlAuthentication {
     Auto,
     None,
-    Password(String),
+    Password(#[serde(serialize_with = "serialize_safe_password")] SafePassword),
     /// Cookie authentication using either hex-encoded cookie bytes or a cookie file path
     Cookie(TorCookie),
 }
@@ -61,23 +63,34 @@ impl TorControlAuthentication {
         match self {
             TorControlAuthentication::Auto => Ok(tor::Authentication::Auto),
             TorControlAuthentication::None => Ok(tor::Authentication::None),
-            TorControlAuthentication::Password(passwd) => Ok(tor::Authentication::HashedPassword(passwd)),
+            TorControlAuthentication::Password(passwd) => Ok(tor::Authentication::HashedPassword(
+                reveal_password(&passwd).into_owned(),
+            )),
             TorControlAuthentication::Cookie(cookie) => match cookie {
-                TorCookie::Hex(hex) => Ok(tor::Authentication::Cookie(hex)),
-                TorCookie::FilePath(path) => {
-                    let data = fs::read(&path)?;
-                    if data.is_empty() {
-                        return Err(Error::new(
-                            ErrorKind::UnexpectedEof,
-                            "tor control auth cookie file is empty",
-                        ));
-                    }
-                    Ok(tor::Authentication::CookieFile(PathBuf::from(path)))
-                },
+                TorCookie::Hex(hex) => from_hex(&hex)
+                    .ok()
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .map(tor::Authentication::CookieBytes)
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "tor control cookie must be 32 bytes of hex")),
+                // The file is read (and its length checked) by comms on every authentication.
+                TorCookie::FilePath(path) => Ok(tor::Authentication::CookieFile(PathBuf::from(path))),
             },
         }
     }
 }
+
+impl PartialEq for TorControlAuthentication {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Auto, Self::Auto) | (Self::None, Self::None) => true,
+            (Self::Password(a), Self::Password(b)) => a.reveal() == b.reveal(),
+            (Self::Cookie(a), Self::Cookie(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for TorControlAuthentication {}
 
 fn parse_key_value(s: &str, split_chr: char) -> (String, Option<&str>) {
     let mut parts = s.splitn(2, split_chr);
@@ -129,7 +142,10 @@ impl FromStr for TorControlAuthentication {
                          'password=xxxxxx'."
                     )
                 })?;
-                Ok(TorControlAuthentication::Password(password.to_string()))
+                if password.contains(['\r', '\n']) {
+                    return Err(anyhow!("tor control password must not contain CR or LF"));
+                }
+                Ok(TorControlAuthentication::Password(password.into()))
             },
             "cookie" => {
                 if let Some(value) = maybe_value {
@@ -138,8 +154,13 @@ impl FromStr for TorControlAuthentication {
                             path = DEFAULT_TOR_COOKIE_PATH;
                         }
                         Ok(TorControlAuthentication::Cookie(TorCookie::FilePath(path.to_string())))
-                    } else {
+                    } else if value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit()) {
                         Ok(TorControlAuthentication::Cookie(TorCookie::Hex(value.to_string())))
+                    } else {
+                        Err(anyhow!(
+                            "'cookie=<hex>' must be exactly 64 hex characters (32 bytes); use 'cookie=@<path>' to \
+                             read the cookie file"
+                        ))
                     }
                 } else {
                     Err(anyhow!(
@@ -169,6 +190,9 @@ impl fmt::Debug for TorControlAuthentication {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SocksAuthentication;
+
+    const COOKIE_HEX: &str = "8b6f8b6f8b6f8b6f8b6f8b6f8b6f8b6f8b6f8b6f8b6f8b6f8b6f8b6f8b6f8b6f";
 
     #[test]
     fn tor_parser_valid_case() {
@@ -187,11 +211,8 @@ mod tests {
         let auth = TorControlAuthentication::from_str("password=123").unwrap();
         assert_eq!(auth, TorControlAuthentication::Password("123".into()));
 
-        let auth = TorControlAuthentication::from_str("cookie=").unwrap();
-        assert_eq!(auth, TorControlAuthentication::hex("".into()));
-
-        let auth = TorControlAuthentication::from_str("cookie=8b6f").unwrap();
-        assert_eq!(auth, TorControlAuthentication::hex("8b6f".into()));
+        let auth = TorControlAuthentication::from_str(&format!("cookie={COOKIE_HEX}")).unwrap();
+        assert_eq!(auth, TorControlAuthentication::hex(COOKIE_HEX.into()));
 
         let auth = TorControlAuthentication::from_str("cookie=@").unwrap();
         assert_eq!(
@@ -218,38 +239,46 @@ mod tests {
     }
 
     #[test]
-    fn make_tor_auth_cookie_file_preserves_path_and_validates_readability() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let cookie_path = temp_dir.path().join("control_auth_cookie");
-        fs::write(&cookie_path, [0xaa; 32]).unwrap();
+    fn cookie_hex_must_be_64_hex_chars() {
+        TorControlAuthentication::from_str("cookie=8b6f").unwrap_err();
+        TorControlAuthentication::from_str("cookie=").unwrap_err();
+        TorControlAuthentication::from_str(&format!("cookie={COOKIE_HEX}00")).unwrap_err();
+        TorControlAuthentication::from_str(&format!("cookie={}zz", &COOKIE_HEX[..62])).unwrap_err();
 
-        let parsed = TorControlAuthentication::from_str(&format!("cookie=@{}", cookie_path.display())).unwrap();
-        let tor_auth = parsed.make_tor_auth().unwrap();
-        assert_eq!(tor_auth, tor::Authentication::CookieFile(cookie_path.clone()));
+        let upper = COOKIE_HEX.to_uppercase();
+        let auth = TorControlAuthentication::from_str(&format!("cookie={upper}")).unwrap();
+        assert_eq!(auth, TorControlAuthentication::hex(upper));
+        assert_eq!(
+            auth.make_tor_auth().unwrap(),
+            tor::Authentication::CookieBytes([0x8b, 0x6f].repeat(16).try_into().unwrap())
+        );
+    }
 
-        let hex_auth = TorControlAuthentication::from_str("cookie=8b6f")
-            .unwrap()
-            .make_tor_auth()
-            .unwrap();
-        assert_eq!(hex_auth, tor::Authentication::Cookie("8b6f".to_string()));
+    #[test]
+    fn cookie_file_path_is_passed_not_read() {
+        let auth = TorControlAuthentication::from_str("cookie=@/nonexistent/path").unwrap();
+        assert_eq!(
+            auth.make_tor_auth().unwrap(),
+            tor::Authentication::CookieFile(PathBuf::from("/nonexistent/path"))
+        );
+    }
 
-        // Empty cookie file fails fast at initialization.
-        fs::write(&cookie_path, []).unwrap();
-        let empty_err = TorControlAuthentication::Cookie(TorCookie::FilePath(cookie_path.to_string_lossy().into()))
-            .make_tor_auth()
-            .unwrap_err();
-        assert_eq!(empty_err.kind(), ErrorKind::UnexpectedEof);
+    #[test]
+    fn password_rejects_cr_lf() {
+        TorControlAuthentication::from_str("password=abc\rdef").unwrap_err();
+        TorControlAuthentication::from_str("password=abc\ndef").unwrap_err();
+    }
 
-        // Missing cookie file fails fast and maps to ExitCode::TorAuthUnreadableCookie via TorTransportConfig.
-        let missing_path = temp_dir.path().join("missing_cookie");
-        let cfg = crate::transport::TorTransportConfig {
-            control_auth: TorControlAuthentication::Cookie(TorCookie::FilePath(missing_path.to_string_lossy().into())),
-            ..Default::default()
-        };
-        let init_err = cfg.to_control_auth().unwrap_err();
-        assert!(matches!(
-            init_err.to_exit_error().exit_code,
-            tari_common::exit_codes::ExitCode::TorAuthUnreadableCookie
-        ));
+    #[test]
+    fn password_debug_output_is_redacted() {
+        let tor_auth = TorControlAuthentication::from_str("password=hunter2").unwrap();
+        assert_eq!(format!("{tor_auth:?}"), "Password(...)");
+        assert_eq!(
+            tor_auth.make_tor_auth().unwrap(),
+            tor::Authentication::HashedPassword("hunter2".to_string())
+        );
+
+        let socks_auth = SocksAuthentication::from_str("username_password=alice:hunter2").unwrap();
+        assert!(!format!("{socks_auth:?}").contains("hunter2"));
     }
 }

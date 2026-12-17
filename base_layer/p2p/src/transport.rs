@@ -24,7 +24,7 @@ use std::{num::NonZeroU16, sync::Arc};
 use serde::{Deserialize, Serialize};
 use tari_common::configuration::MultiaddrList;
 use tari_comms::{
-    multiaddr::Multiaddr,
+    multiaddr::{Multiaddr, Protocol},
     socks,
     tor::{self, TorIdentity},
     transports::{SocksConfig, predicate::FalsePredicate},
@@ -219,6 +219,11 @@ pub struct TorTransportConfig {
     /// The tor identity to use to create the hidden service. If None, a new one will be generated.
     #[serde(skip)]
     pub identity: Option<TorIdentity>,
+    /// Allow a `control_address` that is not loopback or a unix socket (logged as a warning at startup). The control
+    /// protocol is plaintext and `ADD_ONION` carries the onion private key; set to false to refuse such addresses.
+    /// Defaults to true so setups with Tor in a separate container keep working.
+    #[serde(default = "default_allow_non_loopback_control_address")]
+    pub allow_non_loopback_control_address: bool,
 }
 
 impl TorTransportConfig {
@@ -243,7 +248,7 @@ impl TorTransportConfig {
         self.control_auth
             .clone()
             .make_tor_auth()
-            .map_err(|err| tor::HiddenServiceControllerError::FailedToLoadCookieFile(err).into())
+            .map_err(CommsInitializationError::InvalidTorControlAuth)
     }
 
     pub fn to_socks_auth(&self) -> socks::Authentication {
@@ -264,7 +269,61 @@ impl Default for TorTransportConfig {
             forward_address: None,
             listener_address_override: None,
             identity: None,
+            allow_non_loopback_control_address: default_allow_non_loopback_control_address(),
         }
+    }
+}
+
+fn default_allow_non_loopback_control_address() -> bool {
+    true
+}
+
+/// True for `/ip4/127.0.0.0/8/tcp/*`, `/ip6/::1/tcp/*` and `/unix/*`. DNS names, `localhost` included, are not
+/// loopback: their resolution is not under the node's control, and operators can write the literal IP.
+pub(crate) fn is_loopback_control_address(addr: &Multiaddr) -> bool {
+    let mut iter = addr.iter();
+    match (iter.next(), iter.next(), iter.next()) {
+        (Some(Protocol::Ip4(ip)), Some(Protocol::Tcp(_)), None) => ip.is_loopback(),
+        (Some(Protocol::Ip6(ip)), Some(Protocol::Tcp(_)), None) => ip.is_loopback(),
+        (Some(Protocol::Unix(_)), None, None) => true,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod control_address_test {
+    use super::*;
+
+    fn is_loopback(addr: &str) -> bool {
+        is_loopback_control_address(&addr.parse().unwrap())
+    }
+
+    #[test]
+    fn loopback_control_address_forms() {
+        assert!(is_loopback("/ip4/127.0.0.1/tcp/9051"));
+        assert!(is_loopback("/ip4/127.10.0.1/tcp/9051"));
+        assert!(is_loopback("/ip6/::1/tcp/9051"));
+        assert!(!is_loopback("/ip4/10.0.0.5/tcp/9051"));
+        assert!(!is_loopback("/ip6/fe80::1/tcp/9051"));
+        assert!(!is_loopback("/dns4/localhost/tcp/9051"));
+        assert!(!is_loopback("/ip4/127.0.0.1/udp/9051"));
+    }
+
+    #[test]
+    fn non_loopback_control_address_is_allowed_when_the_key_is_absent() {
+        let toml = toml::to_string(&TorTransportConfig::default()).unwrap();
+        let toml: String = toml
+            .lines()
+            .filter(|line| !line.starts_with("allow_non_loopback_control_address"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let config: TorTransportConfig = toml::from_str(&toml).unwrap();
+        assert!(config.allow_non_loopback_control_address);
+    }
+
+    #[test]
+    fn unix_socket_control_address_is_loopback() {
+        assert!(is_loopback("/unix/run%2Ftor%2Fcontrol"));
     }
 }
 

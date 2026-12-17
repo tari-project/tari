@@ -394,6 +394,52 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   `applications/minotari_peer_sync`.
 - **Recorded:** 2026-12-14.
 
+### A-TOR-01: The Tor control port the node is configured with is the operator's Tor
+
+- **Assumption:** The Tor control server at `tor.control_address` is the operator's own Tor, normally reached over
+  loopback TCP. (`/unix` addresses pass the loopback check, but the control client cannot dial them yet.) The node
+  sends it `ADD_ONION` with the onion service private key in plaintext and, at startup, takes the SOCKS address from
+  it. Whenever the control address is not loopback (for example Tor in a separate container), the operator also
+  vouches for the network path to it: such addresses are allowed by default and log a warning at startup, and
+  `tor.allow_non_loopback_control_address = false` refuses them. The node only authenticates the server with
+  SAFECOOKIE against a cookie the server cannot choose: `cookie=@<path>` or `cookie=<hex>`.
+- **What that means:** In every other mode, whoever answers on the control port is trusted: password authentication
+  (including the libtor default on unix, a password on a loopback TCP port that is probed and then bound, so another
+  process can take the port in between), `none`, and the first contact under `auto`. That party learns the onion
+  private key, can supply the SOCKS address at startup, and on a first run (no persisted Tor identity) the key it
+  generates through `ADD_ONION` is the one the node persists. `auto` is trust on first use at every process start,
+  because the pinned method is held in memory only. A pinned `none` (configured, or `auto` detecting `NULL`) also
+  trusts whoever answers on every reconnect: the node sends a bare `AUTHENTICATE` and then `ADD_ONION` with the
+  persisted key. Even with the cookie path checks below, a process holding the port can name the legitimate cookie of
+  another Tor instance that the node user can read and relay the SAFECOOKIE exchange to that Tor, since SAFECOOKIE has
+  no channel binding. The same relay works against an explicit `cookie=@<path>` if the real Tor is reachable on
+  another control endpoint at the same time. Operators who need the server authenticated should set `cookie=@<path>`
+  and make sure the configured control port is the only one the matching Tor exposes. On Windows only the cookie path
+  as given is checked: there are no directory checks and intermediate directory symlinks are followed, so Windows
+  operators who need this should also set `cookie=@<path>`. Moving libtor to a unix-socket control port with cookie
+  authentication is a known follow-up; it also needs the control client to support unix sockets.
+- **Not covered:** Cookie bytes are never sent over the control connection: cookie authentication is SAFECOOKIE only,
+  and a server whose `SERVERHASH` does not prove it knows the cookie is refused before `AUTHENTICATE`. `auto` does
+  not fall back to plain `COOKIE` or `HASHEDPASSWORD`, and reads a server-named cookie file only if the path is
+  absolute (not a Windows UNC or device path), is not a symlink, is named `control_auth_cookie` or
+  `control.authcookie`, and is a regular file of exactly 32 bytes. On unix the path is canonicalised and the canonical
+  path is what is read and pinned, so a later change to an intermediate symlink cannot redirect it. The cookie's
+  directory must not be writable by group or others, and every ancestor directory must be owned by root or by the
+  cookie file's owner and may be writable by group or others only if it is sticky (like `/tmp`). After the first
+  successful authentication the detected method is pinned; when it is SAFECOOKIE, a process that takes over the port
+  after a Tor restart cannot make the node re-detect, read a new path or send `ADD_ONION` to it. Startup gives up if
+  the control port does not complete authentication within 60 seconds. Control-port replies are bounded: 64 KiB per
+  line and 1 MiB per reply, whether a `250+` body or a run of `250-` lines, with every line (empty ones included)
+  charged a fixed overhead. A reply over the limit drops the connection. At most 4 replies are queued for the client
+  (reading pauses when the queue is full), and events keep only a short name, so one connection holds a few MiB of
+  reply data at most (the queued replies, one being assembled and the one the client is reading) and the server
+  cannot exhaust memory before it is authenticated. Malformed lines are logged truncated. Credentials and onion keys
+  are redacted from trace logs. A control password containing CR or LF is rejected, so it cannot inject control
+  commands.
+- **Where:** `comms/core/src/tor`, `base_layer/p2p` (`tor_authentication.rs`, `transport.rs`, `initialization.rs`),
+  `infrastructure/libtor`.
+- **Recorded:** 2026-12-14, in the pull request that added SAFECOOKIE and pinned Tor control authentication.
+
 ## Withdrawn entries
 
 None.
