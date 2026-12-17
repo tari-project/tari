@@ -65,7 +65,6 @@ impl<T, const MAX_SIZE: usize> PeerLiveness<T, MAX_SIZE> {
 }
 
 struct Stats {
-    connected: bool,
     responsive: bool,
     loop_count: u64,
 }
@@ -140,31 +139,14 @@ impl MonitorPeersService {
                         .filter(|p|p.peer_features().is_node() && p.direction() == ConnectionDirection::Outbound)
                         .cloned()
                         .collect::<Vec<_>>();
-                    if active_peer_connections.is_empty() {
-                        trace!(target: LOG_TARGET, "No active connections found");
-                        continue;
-                    }
                     let active_peer_node_ids = active_peer_connections
                         .iter()
                         .map(|p|p.peer_node_id().clone())
                         .collect::<Vec<_>>();
-
-                    let known_peer_connections = peer_liveness_stats.keys().cloned().collect::<Vec<_>>();
-                    for peer_id in &known_peer_connections {
-                        if !active_peer_node_ids.contains(peer_id) {
-                            // Prior connections not connected now are considered inactive and unresponsive
-                            peer_liveness_stats
-                                .entry(peer_id.clone())
-                                .and_modify(|item| item.push_pop(
-                                    Stats {connected: false, responsive: false, loop_count}
-                                ));
-                        }
-                    }
-                    for peer_id in &active_peer_node_ids {
-                        if !known_peer_connections.contains(peer_id) {
-                            // New connections are considered active and responsive
-                            peer_liveness_stats.insert( peer_id.clone(), PeerLiveness::new());
-                        }
+                    track_active_peer_stats(&mut peer_liveness_stats, &active_peer_node_ids);
+                    if active_peer_connections.is_empty() {
+                        trace!(target: LOG_TARGET, "No active connections found");
+                        continue;
                     }
 
                     // Subscribe per round so that events from the idle gap between rounds are not replayed
@@ -245,6 +227,21 @@ impl MonitorPeersService {
     }
 }
 
+/// Starts stats for newly connected peers and drops stats for peers that are no longer connected. A peer must be
+/// unresponsive over consecutive connected rounds to be culled, so a reconnected peer starting over loses nothing, and
+/// this does not depend on receiving a disconnect event for every peer.
+fn track_active_peer_stats(
+    peer_liveness_stats: &mut HashMap<NodeId, PeerLiveness<Stats, 7>>,
+    active_peer_node_ids: &[NodeId],
+) {
+    peer_liveness_stats.retain(|node_id, _| active_peer_node_ids.contains(node_id));
+    for node_id in active_peer_node_ids {
+        peer_liveness_stats
+            .entry(node_id.clone())
+            .or_insert_with(PeerLiveness::new);
+    }
+}
+
 fn remove_disconnected_peer_stats(
     peer_liveness_stats: &mut HashMap<NodeId, PeerLiveness<Stats, 7>>,
     event: &ConnectivityEvent,
@@ -277,7 +274,6 @@ async fn update_stats_and_cull_unresponsive_connections(
                     .entry(peer.peer_node_id().clone())
                     .and_modify(|item| {
                         item.push_pop(Stats {
-                            connected: true,
                             responsive: true,
                             loop_count,
                         })
@@ -287,28 +283,20 @@ async fn update_stats_and_cull_unresponsive_connections(
                     .entry(peer.peer_node_id().clone())
                     .and_modify(|item| {
                         item.push_pop(Stats {
-                            connected: true,
                             responsive: false,
                             loop_count,
                         })
                     });
                 if let Some(stats) = peer_liveness_stats.get(peer.peer_node_id()) {
                     // Evaluate the last 3 entries in the stats
-                    if stats
-                        .iter()
-                        .rev()
-                        .take(3)
-                        .filter(|s| s.connected && !s.responsive)
-                        .count() >=
-                        3
-                    {
+                    if stats.iter().rev().take(3).filter(|s| !s.responsive).count() >= 3 {
                         disconnect_peers.push(peer.clone());
                     } else {
                         trace!(
                             target: LOG_TARGET,
-                            "Peer {} stats - (iter, conn, resp) {:?}",
+                            "Peer {} stats - (iter, resp) {:?}",
                             peer.peer_node_id(),
-                            stats.iter().map(|s|(s.loop_count, s.connected, s.responsive)).collect::<Vec<_>>(),
+                            stats.iter().map(|s|(s.loop_count, s.responsive)).collect::<Vec<_>>(),
                         );
                     }
                 }
@@ -320,9 +308,9 @@ async fn update_stats_and_cull_unresponsive_connections(
         if let Some(stats) = peer_liveness_stats.get(peer.peer_node_id()) {
             debug!(
                 target: LOG_TARGET,
-                "Disconnecting {} as the peer is no longer responsive - (iter, conn, resp) {:?}",
+                "Disconnecting {} as the peer is no longer responsive - (iter, resp) {:?}",
                 peer.peer_node_id(),
-                stats.iter().map(|s|(s.loop_count, s.connected, s.responsive)).collect::<Vec<_>>(),
+                stats.iter().map(|s|(s.loop_count, s.responsive)).collect::<Vec<_>>(),
             );
             if let Err(e) = peer
                 .clone()
@@ -418,6 +406,19 @@ mod test {
         assert_eq!(disconnects_after_rounds_with_pong_from(None).await, 0);
         let other = NodeId::from_key(&tari_comms::types::CommsPublicKey::default());
         assert!(disconnects_after_rounds_with_pong_from(Some(other)).await > 0);
+    }
+
+    #[test]
+    fn inactive_peer_stats_are_pruned_without_a_disconnect_event() {
+        let gone = NodeId::from_key(&tari_comms::types::CommsPublicKey::default());
+        let active = NodeId::default();
+        let mut stats = HashMap::new();
+        stats.insert(gone, PeerLiveness::new());
+
+        track_active_peer_stats(&mut stats, std::slice::from_ref(&active));
+        assert_eq!(stats.keys().collect::<Vec<_>>(), vec![&active]);
+        track_active_peer_stats(&mut stats, &[]);
+        assert!(stats.is_empty());
     }
 
     #[test]

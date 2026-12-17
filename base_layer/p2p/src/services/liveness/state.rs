@@ -234,8 +234,10 @@ impl LivenessState {
         self.failed_pings.iter()
     }
 
-    /// Forgets the latency and failed ping count of a peer that is no longer connected.
+    /// Forgets the latency, failed ping count and in-flight pings of a peer that is no longer connected. In-flight
+    /// pings go too, otherwise their expiry would recreate the failed ping count; a late pong is then ignored.
     pub fn remove_peer(&mut self, node_id: &NodeId) {
+        self.inflight_pings.retain(|_, (id, _)| id != node_id);
         self.peer_latency.remove(node_id);
         self.failed_pings.remove(node_id);
     }
@@ -382,6 +384,26 @@ mod test {
         assert_eq!(state.pongs_received(), 0);
         assert_eq!(state.failed_pings.get(&peer2), Some(&1));
         assert!(state.is_inflight(42));
+    }
+
+    #[test]
+    fn remove_peer_drops_inflight_pings_so_expiry_does_not_recreate_failed_pings() {
+        let mut state = LivenessState::new();
+        let removed = NodeId::default();
+        let (_, pk) = CommsPublicKey::random_keypair(&mut rand::rng());
+        let other = NodeId::from_key(&pk);
+
+        state.add_inflight_ping(1, removed.clone(), MAX_INFLIGHT_TTL);
+        state.remove_peer(&removed);
+        assert!(!state.is_inflight(1));
+        // A zero TTL expires every in-flight ping on the next add
+        state.add_inflight_ping(2, other.clone(), Duration::ZERO);
+        std::thread::sleep(Duration::from_millis(1));
+        state.add_inflight_ping(3, other.clone(), Duration::ZERO);
+
+        // Expiry ran (it counted `other`), but did not bring back the removed peer
+        assert!(state.failed_pings.contains_key(&other));
+        assert!(state.failed_pings_iter().all(|(node_id, _)| *node_id != removed));
     }
 
     #[test]
