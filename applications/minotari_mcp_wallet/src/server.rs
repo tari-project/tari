@@ -130,7 +130,7 @@ impl WalletMcpServer {
         };
 
         // Create gRPC client connection to wallet
-        let grpc_client = Self::create_grpc_client(&endpoint).await?;
+        let (grpc_client, spend_client) = Self::create_grpc_clients(&endpoint, &config).await?;
         let grpc_client = Arc::new(grpc_client);
         let launched_process = endpoint.launched.clone();
         drop(endpoint);
@@ -140,7 +140,12 @@ impl WalletMcpServer {
             config.security.spend_budget,
             config.security.max_fee_per_gram,
         ));
-        let tool_registry = WalletToolRegistry::new(grpc_client.clone(), config.mcp.control_enabled, limits);
+        let tool_registry = WalletToolRegistry::new(
+            grpc_client.clone(),
+            Arc::new(spend_client),
+            config.mcp.control_enabled,
+            limits,
+        );
 
         // Create resource registry with wallet-specific resources
         let resource_registry = WalletResourceRegistry::new(grpc_client.clone());
@@ -185,18 +190,26 @@ impl WalletMcpServer {
         self.inner.stop().await
     }
 
-    /// Create gRPC client connection to wallet
-    async fn create_grpc_client(endpoint: &WalletEndpoint) -> McpResult<WalletGrpcClient<Channel>> {
+    /// Create the wallet gRPC clients: one for reads, bounded by `timeout_secs` per request, and one for calls that
+    /// create, broadcast or cancel a transaction, with no per-request timeout so a slow spend is not abandoned after
+    /// the wallet may already have sent it.
+    async fn create_grpc_clients(
+        endpoint: &WalletEndpoint,
+        config: &WalletMcpConfig,
+    ) -> McpResult<(WalletGrpcClient<Channel>, WalletGrpcClient<Channel>)> {
         log::info!("Connecting to wallet at: {}", endpoint.url);
 
-        let client = endpoint
+        let connect_err = |e| McpError::config_error(format!("Failed to connect to wallet: {e}"));
+        let read_client = endpoint
             .client_builder()
+            .timeout(Duration::from_secs(config.wallet_grpc.timeout_secs))
             .connect()
             .await
-            .map_err(|e| McpError::config_error(format!("Failed to connect to wallet: {e}")))?;
+            .map_err(connect_err)?;
+        let spend_client = endpoint.client_builder().connect().await.map_err(connect_err)?;
 
         log::info!("Successfully connected to wallet");
-        Ok(client)
+        Ok((read_client, spend_client))
     }
 
     /// The configured wallet address with the operator's CA and credentials. Plaintext http:// to a non-loopback
@@ -784,6 +797,41 @@ mod tests {
                 .any(|(level, msg)| *level == log::Level::Warn && msg.contains("identity cannot be verified")),
             "{logs:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn only_the_read_client_has_the_request_timeout() {
+        // Accepts connections but never answers, so only a per-request timeout ends a call
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let cli = Cli::try_parse_from([
+            "minotari_mcp_wallet",
+            "--wallet-grpc-address",
+            &addr.to_string(),
+            "--wallet-grpc-timeout",
+            "1",
+        ])
+        .unwrap();
+        let config = WalletMcpConfig::load_with_env(&cli, |_| None).unwrap();
+        let endpoint = WalletMcpServer::configured_endpoint(&config).unwrap();
+        let (mut read_client, mut spend_client) =
+            WalletMcpServer::create_grpc_clients(&endpoint, &config).await.unwrap();
+
+        let request = || minotari_wallet_grpc_client::grpc::GetIdentityRequest {};
+        let read = tokio::time::timeout(Duration::from_secs(5), read_client.identify(request())).await;
+        assert!(
+            matches!(read, Ok(Err(_))),
+            "read client should hit its 1s timeout: {read:?}"
+        );
+        let spend = tokio::time::timeout(Duration::from_secs(3), spend_client.identify(request())).await;
+        assert!(spend.is_err(), "spend client must not time out per request: {spend:?}");
+        accept_task.abort();
     }
 
     #[test]

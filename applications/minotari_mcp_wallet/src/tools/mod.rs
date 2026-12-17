@@ -64,8 +64,11 @@ pub struct WalletToolRegistry;
 impl WalletToolRegistry {
     /// Create a new wallet tool registry with all available tools
     #[allow(clippy::new_ret_no_self)] // Factory method for registry
+    /// `spend_client` has no per-request timeout and serves the control tools, which create, broadcast or cancel
+    /// transactions; `grpc_client` serves the read-only tools.
     pub fn new(
         grpc_client: Arc<WalletGrpcClient<Channel>>,
+        spend_client: Arc<WalletGrpcClient<Channel>>,
         control_enabled: bool,
         limits: Arc<SpendLimits>,
     ) -> ToolRegistry {
@@ -100,21 +103,21 @@ impl WalletToolRegistry {
         // Control tools (only if control operations are enabled)
         if control_enabled {
             // Transaction control tools
-            registry.register(Box::new(SimpleTransferTool::new(grpc_client.clone())));
-            registry.register(Box::new(TransferTool::new(grpc_client.clone(), limits.clone())));
-            registry.register(Box::new(CoinSplitTool::new(grpc_client.clone(), limits.clone())));
-            registry.register(Box::new(CancelTransactionTool::new(grpc_client.clone())));
+            registry.register(Box::new(SimpleTransferTool::new(spend_client.clone())));
+            registry.register(Box::new(TransferTool::new(spend_client.clone(), limits.clone())));
+            registry.register(Box::new(CoinSplitTool::new(spend_client.clone(), limits.clone())));
+            registry.register(Box::new(CancelTransactionTool::new(spend_client.clone())));
 
             // Atomic swap control tools
             registry.register(Box::new(SendShaAtomicSwapTool::new(
-                grpc_client.clone(),
+                spend_client.clone(),
                 limits.clone(),
             )));
             registry.register(Box::new(ClaimShaAtomicSwapTool::new(
-                grpc_client.clone(),
+                spend_client.clone(),
                 limits.clone(),
             )));
-            registry.register(Box::new(ClaimHtlcRefundTool::new(grpc_client.clone(), limits.clone())));
+            registry.register(Box::new(ClaimHtlcRefundTool::new(spend_client.clone(), limits.clone())));
         }
 
         registry
