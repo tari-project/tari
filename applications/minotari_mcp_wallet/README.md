@@ -64,10 +64,10 @@ minotari_mcp_wallet --help
 - `MINOTARI_WALLET_GRPC_PASSWORD` / `--wallet-grpc-password-file`: Wallet gRPC Basic authentication password (from env
   or an owner-only file)
 - `MINOTARI_WALLET_GRPC_TLS_CA_PATH` / `--wallet-grpc-tls-ca-path`: PEM CA certificate pinned for the wallet's gRPC TLS
-  (connects over `https://`). An auto-launched wallet otherwise gets a fresh TLS identity pinned for each run, written
-  owner-only to `config/mcp_wallet` under the base path (the wallet's own `config/wallet` is not touched). With
-  auto-launch and this CA set, the wallet's `server.pem` must list `127.0.0.1` as a subject alternative name (the
-  wallet's `create-tls-certs` command does)
+  (connects over `https://`); the file must not be writable by group or others. An auto-launched wallet otherwise gets
+  a fresh TLS identity pinned for each run, written owner-only to `config/mcp_wallet` under the base path (the
+  wallet's own `config/wallet` is not touched). With auto-launch and this CA set, the wallet's `server.pem` must list
+  `127.0.0.1` as a subject alternative name (the wallet's `create-tls-certs` command does)
 - `MINOTARI_WALLET_GRPC_ALLOW_INSECURE` / `--wallet-grpc-allow-insecure`: Allow plaintext `http://` to a non-loopback
   wallet host
 - `MINOTARI_MCP_WALLET_PASSWORD` / `--wallet-password-file`: Console wallet password for auto-launch (from env or an
@@ -134,7 +134,7 @@ Example MCP client configuration:
    the wallet's gRPC interface directly (with the wallet's gRPC credentials if Basic authentication is enabled), or
    that can restart the MCP server, can bypass or reset it.
 
-4. **gRPC Authentication & Auto-Launched Wallets**: Provide credentials via `MINOTARI_WALLET_GRPC_USERNAME` and `MINOTARI_WALLET_GRPC_PASSWORD` (or `--wallet-grpc-password-file`), and `MINOTARI_MCP_WALLET_PASSWORD` (or `--wallet-password-file`) for the console wallet password, so secrets are never exposed in process argument lists (`--wallet-password` is deprecated). When auto-launching a wallet without configured gRPC credentials, the MCP server generates a per-run random gRPC password. Graceful termination (`SIGINT` / `SIGTERM`) stops the auto-launched wallet process; if the MCP server is killed with an untrappable signal (`SIGKILL`), the orphaned wallet keeps running with that per-run password and holds the wallet SQLite database lock, so subsequent MCP server restarts will fail (`exited before passing identify check` or authentication mismatch on the configured port) until the orphaned wallet process is stopped manually.
+4. **gRPC Authentication & Auto-Launched Wallets**: Provide credentials via `MINOTARI_WALLET_GRPC_USERNAME` and `MINOTARI_WALLET_GRPC_PASSWORD` (or `--wallet-grpc-password-file`), and `MINOTARI_MCP_WALLET_PASSWORD` (or `--wallet-password-file`) for the console wallet password, so secrets are never exposed in process argument lists (`--wallet-password` is deprecated). An auto-launched wallet always gets a per-run random gRPC password from the MCP server; configured credentials are only used for a wallet that is already running or run separately. Graceful termination (`SIGINT` / `SIGTERM`) stops the auto-launched wallet process; if the MCP server is killed with an untrappable signal (`SIGKILL`), the orphaned wallet keeps running with that per-run password and holds the wallet SQLite database lock, so subsequent MCP server restarts will fail (`exited before passing identify check` or authentication mismatch on the configured port) until the orphaned wallet process is stopped manually.
 
 5. **Audit Logging**: Enable audit logging in production environments to track all operations.
 

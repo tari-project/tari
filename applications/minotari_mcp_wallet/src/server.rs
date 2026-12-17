@@ -149,6 +149,21 @@ impl WalletEndpoint {
 }
 
 fn read_ca(path: &Path) -> McpResult<Certificate> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .map_err(|e| McpError::config_error(format!("Could not read wallet TLS CA '{}': {e}", path.display())))?
+            .permissions()
+            .mode();
+        // Whoever can replace the CA can impersonate the wallet
+        if mode & 0o022 != 0 {
+            return Err(McpError::config_error(format!(
+                "The wallet TLS CA '{}' is writable by group or others; restrict it with chmod go-w",
+                path.display()
+            )));
+        }
+    }
     std::fs::read(path)
         .map(Certificate::from_pem)
         .map_err(|e| McpError::config_error(format!("Could not read wallet TLS CA '{}': {e}", path.display())))
@@ -560,36 +575,22 @@ impl WalletMcpServer {
             );
         }
 
-        // Setup gRPC authentication for auto-launched wallet via environment variables
-        // to avoid leaking credentials in argv / ps or failing string deserialization of untagged enums.
-        match &config.wallet_grpc.authentication {
-            GrpcAuthentication::Basic { username, password } => {
-                env_vars.insert(
-                    "TARI_WALLET__GRPC_AUTHENTICATION__USERNAME".to_string(),
-                    username.clone(),
-                );
-                env_vars.insert(
-                    "TARI_WALLET__GRPC_AUTHENTICATION__PASSWORD".to_string(),
-                    String::from_utf8_lossy(password.reveal()).to_string(),
-                );
-            },
-            GrpcAuthentication::None => {
-                let random_user = "mcp_wallet";
-                let random_password = Uuid::new_v4().to_string();
-                env_vars.insert(
-                    "TARI_WALLET__GRPC_AUTHENTICATION__USERNAME".to_string(),
-                    random_user.to_string(),
-                );
-                env_vars.insert(
-                    "TARI_WALLET__GRPC_AUTHENTICATION__PASSWORD".to_string(),
-                    random_password.clone(),
-                );
-                config.wallet_grpc.authentication = GrpcAuthentication::Basic {
-                    username: random_user.to_string(),
-                    password: SafePassword::from(random_password),
-                };
-            },
-        }
+        // The launched wallet always gets a per-run credential, via environment variables to avoid leaking it in
+        // argv / ps. Configured credentials may already have gone to whatever held the configured port while probing.
+        let random_user = "mcp_wallet";
+        let random_password = Uuid::new_v4().to_string();
+        env_vars.insert(
+            "TARI_WALLET__GRPC_AUTHENTICATION__USERNAME".to_string(),
+            random_user.to_string(),
+        );
+        env_vars.insert(
+            "TARI_WALLET__GRPC_AUTHENTICATION__PASSWORD".to_string(),
+            random_password.clone(),
+        );
+        config.wallet_grpc.authentication = GrpcAuthentication::Basic {
+            username: random_user.to_string(),
+            password: SafePassword::from(random_password),
+        };
 
         (wallet_args, env_vars)
     }
@@ -682,7 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn test_auto_launch_configured_grpc_auth_in_env() {
+    fn test_auto_launch_ignores_configured_grpc_auth() {
         let cli = Cli::try_parse_from(["minotari_mcp_wallet", "--wallet-grpc-username", "custom_admin"]).unwrap();
         let env_fn = |key: &str| (key == GRPC_PASSWORD_ENV).then(|| "test_grpc_auth".to_string());
         let mut config = WalletMcpConfig::load_with_env(&cli, env_fn).unwrap();
@@ -694,14 +695,48 @@ mod tests {
             assert_ne!(arg, "-p");
         }
 
+        // The launched wallet and the endpoint pinned to it use a per-run credential, not the configured one
+        let password = env_vars.get("TARI_WALLET__GRPC_AUTHENTICATION__PASSWORD").unwrap();
+        assert_ne!(password, "test_grpc_auth");
         assert_eq!(
-            env_vars.get("TARI_WALLET__GRPC_AUTHENTICATION__USERNAME"),
-            Some(&"custom_admin".to_string())
+            env_vars
+                .get("TARI_WALLET__GRPC_AUTHENTICATION__USERNAME")
+                .map(String::as_str),
+            Some("mcp_wallet")
         );
-        assert_eq!(
-            env_vars.get("TARI_WALLET__GRPC_AUTHENTICATION__PASSWORD"),
-            Some(&"test_grpc_auth".to_string())
-        );
+        let output = vec!["STDOUT: Minotari Console Wallet gRPC listening on 127.0.0.1:49215".to_string()];
+        let tls_ca = Certificate::from_pem(generate_self_signed_certs().unwrap().0);
+        let endpoint = WalletMcpServer::reported_endpoint(&output, true, &tls_ca, &config).unwrap();
+        match endpoint.auth {
+            GrpcAuthentication::Basic {
+                username,
+                password: endpoint_password,
+            } => {
+                assert_eq!(username, "mcp_wallet");
+                assert_eq!(endpoint_password.reveal().as_slice(), password.as_bytes());
+            },
+            GrpcAuthentication::None => panic!("the launched endpoint must authenticate"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_or_world_writable_ca_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca_path = dir.join("wallet_ca.pem");
+        std::fs::write(&ca_path, generate_self_signed_certs().unwrap().0).unwrap();
+
+        std::fs::set_permissions(&ca_path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let group_writable = read_ca(&ca_path).err().map(|e| e.to_string());
+        std::fs::set_permissions(&ca_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let read_only = read_ca(&ca_path).is_ok();
+        drop(std::fs::remove_dir_all(&dir));
+
+        let err = group_writable.expect("a group-writable CA must be refused");
+        assert!(err.contains("chmod go-w"), "{err}");
+        assert!(read_only);
     }
 
     #[test]
