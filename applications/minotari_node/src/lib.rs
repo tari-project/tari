@@ -41,7 +41,7 @@ mod utils;
 
 mod http;
 mod xmrig_proxy;
-use std::{process, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use commands::{cli_loop::CliLoop, command::CommandContext};
 use futures::FutureExt;
@@ -334,9 +334,7 @@ pub async fn run_base_node_with_cli(
     }
 
     let main_loop = CliLoop::new(context, cli.watch, cli.non_interactive_mode);
-    if cli.non_interactive_mode {
-        println!("Node started in non-interactive mode (pid = {})", process::id());
-    } else {
+    if !cli.non_interactive_mode {
         info!(
             target: LOG_TARGET,
             "Node has been successfully configured and initialized. Starting CLI loop."

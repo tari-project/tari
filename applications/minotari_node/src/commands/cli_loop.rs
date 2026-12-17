@@ -1,7 +1,7 @@
 // Copyright 2022 The Tari Project
 // SPDX-License-Identifier: BSD-3-Clause
 
-use std::{io, time::Duration};
+use std::{io, process, time::Duration};
 
 use crossterm::{
     cursor,
@@ -181,40 +181,76 @@ impl CliLoop {
     async fn watch_loop_non_interactive(&mut self) {
         if let Some(command) = self.watch_task.take() {
             let mut interrupt = signal::ctrl_c().fuse().boxed();
+            let mut listening = true;
+            // The SIGINT handler is only installed on first poll; until then Ctrl-C kills the process outright.
+            if let Some(res) = (&mut interrupt).now_or_never() {
+                listening = false;
+                self.on_interrupt(res);
+            }
+            println!("Node started in non-interactive mode (pid = {})", process::id());
             let config = &self.context.config;
             let line = command.line();
             let interval = command
                 .interval
                 .map(Duration::from_secs)
                 .unwrap_or(config.base_node.status_line_interval);
-            if let Err(err) = self.context.handle_command_str(line).await {
-                println!("Wrong command to watch `{line}`. Failed with: {err}");
-            } else {
-                while !self.done {
-                    let interval = time::sleep(interval);
-                    tokio::select! {
-                        _ = interval => {
-                            if let Err(err) = self.context.handle_command_str(line).await {
-                                println!("Watched command `{line}` failed: {err}");
-                            } else {
+            let mut watching = true;
+            let mut first_run = true;
+            while !self.done {
+                // The watched command is raced against Ctrl-C and shutdown so a busy or wedged node can still be
+                // stopped.
+                let context = &mut self.context;
+                tokio::select! {
+                    res = async {
+                        if !first_run {
+                            time::sleep(interval).await;
+                        }
+                        context.handle_command_str(line).await
+                    }, if watching => {
+                        match res {
+                            // A bad watch command only disables the status output; the node keeps running.
+                            Err(err) if first_run => {
+                                println!("Wrong command to watch `{line}`. Failed with: {err}");
+                                watching = false;
+                            },
+                            Err(err) => println!("Watched command `{line}` failed: {err}"),
+                            Ok(_) => {
                                 let args: Result<Args, _> = line.parse();
                                 if let Ok(command) = args
                                     && command.is_quit()
                                 {
                                     self.done = true;
                                 }
-                            }
-                            continue;
-                        },
-                        _ = &mut interrupt => {
-                            break;
-                        },
-                        _ = self.shutdown_signal.wait() => {
-                            self.done = true;
+                            },
                         }
+                        first_run = false;
+                    },
+                    res = &mut interrupt, if listening => {
+                        listening = false;
+                        self.on_interrupt(res);
+                    },
+                    _ = self.shutdown_signal.wait() => {
+                        self.done = true;
                     }
                 }
             }
+            if !self.shutdown_signal.is_triggered() {
+                self.context.shutdown.trigger();
+            }
+        }
+    }
+
+    /// Handles the result of the non-interactive Ctrl-C listener. Only `Ok` is an actual interrupt.
+    fn on_interrupt(&mut self, res: io::Result<()>) {
+        match res {
+            Ok(()) => {
+                println!("Interrupt received. Shutting down... (press Ctrl-C again to force exit)");
+                self.done = true;
+            },
+            Err(err) => {
+                log::warn!(target: LOG_TARGET, "Could not listen for Ctrl-C: {err}");
+                println!("Could not listen for Ctrl-C: {err}");
+            },
         }
     }
 
