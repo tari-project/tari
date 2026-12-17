@@ -258,11 +258,13 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   reached over that network path, still with pinned TLS and the per-run credential, so it relies on that path being
   trusted. A wallet already listening on the configured address is used instead of launching one, as is the configured
   wallet when auto-launch is off, with the configured CA (`tls_ca_path`) and Basic credentials (from the environment
-  or a password file), and must pass an identify call at startup. Only a configured CA verifies that wallet's
-  identity: without one a warning is logged, whatever holds that address is trusted as the wallet, and configured
-  credentials are sent to it unencrypted. Plaintext to a non-loopback wallet is refused unless `allow_insecure` is
-  set. The node MCP server can authenticate to its base node (Basic credentials from the environment or a password
-  file, and TLS); see A-GRPC-02.
+  or a password file), and must pass an identify call at startup. Auto-launch only falls back to launching a wallet
+  when the configured address is loopback, no CA is configured and nothing listens there; an external wallet (a CA or
+  a non-loopback address configured) that is unreachable or fails the check fails startup instead of being replaced.
+  Only a configured CA verifies that wallet's identity: without one a warning is logged, whatever holds that address
+  is trusted as the wallet, and configured credentials are sent to it unencrypted. Plaintext to a non-loopback wallet
+  is refused unless `allow_insecure` is set. The node MCP server can authenticate to its base node (Basic credentials
+  from the environment or a password file, and TLS); see A-GRPC-02.
 - **Not covered:** Reaching a control tool when control operations are disabled, calling a gRPC method the server does
   not list as a tool, passing a discovered tool arguments its input schema does not accept, moving more than the
   configured spend budget or paying more than the fee ceiling through the MCP server, making the server use unbounded

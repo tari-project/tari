@@ -290,16 +290,36 @@ impl WalletMcpServer {
     }
 
     /// Probe whether something is listening on the configured port, and if so whether it is a wallet that passes
-    /// `identify` with the configured pin and credentials. Returns `Ok(None)` only when nothing accepts a TCP
-    /// connection there; a listener that fails the check (including a TLS wallet with no CA configured) is an error,
-    /// so a second wallet is never launched beside it.
+    /// `identify` with the configured pin and credentials. Returns `Ok(None)` only when the configured wallet is local
+    /// (loopback, no CA) and nothing accepts a TCP connection there; a listener that fails the check (including a TLS
+    /// wallet with no CA configured) is an error, so a second wallet is never launched beside it. An external wallet
+    /// (a CA or a non-loopback host configured) must pass the check, so one that is down is never silently replaced.
     async fn probe_existing_wallet(config: &WalletMcpConfig) -> McpResult<Option<WalletEndpoint>> {
+        if Self::configured_wallet_is_external(config) {
+            return Self::verify_configured_wallet(config).await.map(Some).map_err(|e| {
+                McpError::service_unavailable(format!(
+                    "Auto-launch skipped because an external wallet is configured at '{}': {e}",
+                    config.wallet_grpc.address
+                ))
+            });
+        }
+
         let health_monitor = ServiceHealthMonitors::wallet(&config.wallet_grpc.address);
         if health_monitor.check_connectivity().await.status != HealthStatus::Healthy {
             return Ok(None);
         }
 
         Self::verify_configured_wallet(config).await.map(Some)
+    }
+
+    /// Whether the configured wallet is meant to be run by the operator: a CA is configured or the host is not
+    /// loopback (an unparseable address counts, so it fails in `configured_endpoint` rather than launching).
+    fn configured_wallet_is_external(config: &WalletMcpConfig) -> bool {
+        config.wallet_grpc.tls_ca_path.is_some() ||
+            config
+                .wallet_grpc_url()
+                .parse::<Uri>()
+                .map_or(true, |uri| !is_loopback_host(uri.host().unwrap_or_default()))
     }
 
     /// Connect to the configured wallet with the operator's CA and credentials and require `identify` to pass, so a
@@ -934,19 +954,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nothing_listening_skips_the_remote_plaintext_refusal() {
-        // 0.0.0.0 is not loopback, so adopting it would be refused, but nothing listens on the port
+    async fn an_unreachable_external_wallet_is_never_replaced_by_a_launch() {
         let port = TcpListener::bind("127.0.0.1:0")
             .await
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
-        let address = format!("0.0.0.0:{port}");
-        let cli = Cli::try_parse_from(["minotari_mcp_wallet", "--wallet-grpc-address", &address]).unwrap();
+        let base = temp_base_path();
+        let ca_path = base.join("operator_ca.pem");
+        std::fs::write(&ca_path, generate_self_signed_certs().unwrap().0).unwrap();
+        let non_loopback = format!("0.0.0.0:{port}");
+        let loopback = format!("127.0.0.1:{port}");
+        let ca = ca_path.to_str().unwrap();
+
+        for (address, extra) in [
+            (non_loopback.as_str(), vec!["--wallet-grpc-allow-insecure"]),
+            (loopback.as_str(), vec!["--wallet-grpc-tls-ca-path", ca]),
+        ] {
+            let cli = cli_with_base(&base, &[&["--wallet-grpc-address", address], extra.as_slice()].concat());
+            let config = WalletMcpConfig::load_with_env(&cli, |_| None).unwrap();
+            let err = WalletMcpServer::ensure_wallet_running(&config, &cli)
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains("Auto-launch skipped"), "{err}");
+            assert!(err.contains(address), "{err}");
+            // No launch was prepared: no per-run TLS directory was ever created
+            let launched = std::fs::read_dir(cli.get_base_path()).map_or(0, |entries| {
+                entries
+                    .filter(|e| {
+                        e.as_ref()
+                            .unwrap()
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(PER_RUN_TLS_DIR_PREFIX)
+                    })
+                    .count()
+            });
+            assert_eq!(launched, 0);
+        }
+
+        // A local wallet (loopback, no CA) that is not running is the one case that falls back to launching
+        let cli = Cli::try_parse_from(["minotari_mcp_wallet", "--wallet-grpc-address", &loopback]).unwrap();
         let config = WalletMcpConfig::load_with_env(&cli, |_| None).unwrap();
-        assert!(WalletMcpServer::configured_endpoint(&config).is_err());
         assert!(WalletMcpServer::probe_existing_wallet(&config).await.unwrap().is_none());
+        drop(std::fs::remove_dir_all(&base));
     }
 
     #[tokio::test]
