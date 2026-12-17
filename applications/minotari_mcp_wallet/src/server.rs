@@ -68,10 +68,9 @@ use crate::{
 };
 
 const AUTO_LAUNCH_USERNAME: &str = "mcp";
-const PER_RUN_TLS_DIR: &str = "mcp_wallet_tls";
-const VERIFY_IDENTITY_HINT: &str = "set --wallet-grpc-tls-ca-path (MINOTARI_WALLET_GRPC_TLS_CA_PATH) to pin a TLS \
-                                    wallet, and/or --wallet-grpc-username with MINOTARI_WALLET_GRPC_PASSWORD or \
-                                    --wallet-grpc-password-file";
+const PER_RUN_TLS_DIR_PREFIX: &str = "mcp_wallet_tls_";
+const VERIFY_IDENTITY_HINT: &str = "only a pinned CA verifies the wallet's identity: run it with TLS and set \
+                                    --wallet-grpc-tls-ca-path (MINOTARI_WALLET_GRPC_TLS_CA_PATH)";
 
 #[derive(Debug)]
 enum IdentifyProbeError {
@@ -108,8 +107,8 @@ pub(crate) struct AutoLaunchParams {
     env_vars: HashMap<String, String>,
     auth: GrpcAuthentication,
     tls: ClientTlsConfig,
-    /// Per-run directory holding the launched wallet's certificate and key, if this run wrote one
-    tls_dir: Option<PathBuf>,
+    /// Per-run directory holding the launched wallet's certificate and key
+    tls_dir: PathBuf,
 }
 
 /// Minotari Wallet MCP Server
@@ -275,27 +274,32 @@ impl WalletMcpServer {
     }
 
     /// Probe whether something is listening on the configured port, and if so whether it is a wallet that passes
-    /// `identify` with the configured pin and credentials. Returns `Ok(false)` only when nothing accepts a TCP
+    /// `identify` with the configured pin and credentials. Returns `Ok(None)` only when nothing accepts a TCP
     /// connection there; a listener that fails the check (including a TLS wallet with no CA configured) is an error,
     /// so a second wallet is never launched beside it.
-    async fn probe_existing_wallet(config: &WalletMcpConfig, endpoint: &WalletEndpoint, port: u16) -> McpResult<bool> {
+    async fn probe_existing_wallet(config: &WalletMcpConfig, port: u16) -> McpResult<Option<WalletEndpoint>> {
         let health_monitor = ServiceHealthMonitors::wallet(&config.wallet_grpc.address);
         if health_monitor.check_connectivity().await.status != HealthStatus::Healthy {
-            return Ok(false);
+            return Ok(None);
         }
 
-        if endpoint.tls.is_none() && matches!(endpoint.auth, GrpcAuthentication::None) {
+        let endpoint = Self::configured_endpoint(config)?;
+        if endpoint.tls.is_none() {
+            let exposure = match endpoint.auth {
+                GrpcAuthentication::None => "",
+                GrpcAuthentication::Basic { .. } => ", and the configured gRPC credential is sent to it unencrypted",
+            };
             log::warn!(
-                "Using the wallet already listening on port {port}, but its identity cannot be verified; \
+                "Using the wallet already listening on port {port}, but its identity cannot be verified{exposure}; \
                  {VERIFY_IDENTITY_HINT}"
             );
         }
 
         let timeout_duration = Duration::from_secs(config.wallet_grpc.timeout_secs.max(1));
-        match Self::verify_wallet_identify(endpoint, timeout_duration).await {
+        match Self::verify_wallet_identify(&endpoint, timeout_duration).await {
             Ok(()) => {
                 log::info!("Wallet already running and authenticated on port {port}");
-                Ok(true)
+                Ok(Some(endpoint))
             },
             Err(IdentifyProbeError::Unauthenticated) => Err(McpError::service_unavailable(format!(
                 "An orphaned or existing wallet is listening on port {port} with different authentication \
@@ -329,23 +333,20 @@ impl WalletMcpServer {
         // Extract port from gRPC address
         let port = CliIntegrationUtils::extract_port_from_address(&config.wallet_grpc.address).unwrap_or(18143);
 
-        let configured = Self::configured_endpoint(config)?;
-        if Self::probe_existing_wallet(config, &configured, port).await? {
-            return Ok(configured);
+        if let Some(existing) = Self::probe_existing_wallet(config, port).await? {
+            return Ok(existing);
         }
 
         log::info!("Wallet not detected, auto-launching...");
 
-        let params = Self::prepare_auto_launch_params(config, cli, configured.tls)?;
+        let params = Self::prepare_auto_launch_params(config, cli)?;
         let result = Self::launch_and_verify(config, cli, &params).await;
         // The wallet has loaded its certificate and key by the time it answers identify, so they need not outlive
         // startup.
-        if let Some(dir) = &params.tls_dir &&
-            let Err(e) = std::fs::remove_dir_all(dir)
-        {
+        if let Err(e) = std::fs::remove_dir_all(&params.tls_dir) {
             log::warn!(
                 "Could not remove the per-run wallet TLS directory '{}': {e}",
-                dir.display()
+                params.tls_dir.display()
             );
         }
         result
@@ -405,6 +406,8 @@ impl WalletMcpServer {
         let start = tokio::time::Instant::now();
         let configured_timeout = Duration::from_secs(config.wallet_grpc.timeout_secs.max(1));
         let require_loopback = cli.wallet_alt_grpc_address.is_none();
+        let mut failed_attempts = 0u32;
+        let mut last_error = None;
 
         while start.elapsed() < STARTUP_TIMEOUT {
             // Check launcher status
@@ -423,13 +426,7 @@ impl WalletMcpServer {
                     break;
                 }
                 let identify_timeout = configured_timeout.min(remaining);
-                let endpoint = WalletEndpoint {
-                    url: format!("https://{bound_addr}"),
-                    tls: Some(params.tls.clone()),
-                    auth: params.auth.clone(),
-                    allow_insecure: false,
-                    launched: Some(launcher.clone()),
-                };
+                let endpoint = Self::launched_endpoint(bound_addr, params, launcher.clone());
 
                 match Self::verify_wallet_identify(&endpoint, identify_timeout).await {
                     Ok(()) => {
@@ -443,7 +440,17 @@ impl WalletMcpServer {
                             "Auto-launched wallet on {bound_addr} rejected gRPC authentication credentials"
                         )));
                     },
-                    Err(IdentifyProbeError::Timeout | IdentifyProbeError::Failed(_)) => {},
+                    Err(e) => {
+                        failed_attempts = failed_attempts.saturating_add(1);
+                        // A wallet still starting fails a few times; persistent failures (e.g. a pin mismatch) should
+                        // be visible before the startup timeout.
+                        if failed_attempts > 5 {
+                            log::warn!("Auto-launched wallet on {bound_addr} failed identify: {e:?}");
+                        } else {
+                            log::debug!("Auto-launched wallet on {bound_addr} failed identify: {e:?}");
+                        }
+                        last_error = Some(e);
+                    },
                 }
             }
 
@@ -464,19 +471,32 @@ impl WalletMcpServer {
 
         drop(launcher.stop().await);
         launcher_handle.abort();
-        Err(McpError::server_error(
-            "Wallet failed to report a bound gRPC port and pass identify within timeout",
-        ))
+        Err(McpError::server_error(format!(
+            "Wallet failed to report a bound gRPC port and pass identify within timeout (last identify error: \
+             {last_error:?})"
+        )))
     }
 
-    /// Prepare launch args, environment variables, credential and TLS pin for the auto-launched wallet.
-    /// Secrets go only into environment variables, never argv, so they do not show in /proc/<pid>/cmdline.
-    /// `configured_tls` is the operator's pin from `tls_ca_path`; without it a fresh certificate is generated.
-    pub(crate) fn prepare_auto_launch_params(
-        config: &WalletMcpConfig,
-        cli: &Cli,
-        configured_tls: Option<ClientTlsConfig>,
-    ) -> McpResult<AutoLaunchParams> {
+    /// The launched wallet at the address it reported, pinned to the per-run certificate with the per-run credential.
+    fn launched_endpoint(
+        bound_addr: SocketAddr,
+        params: &AutoLaunchParams,
+        launcher: Arc<ProcessLauncher>,
+    ) -> WalletEndpoint {
+        WalletEndpoint {
+            url: format!("https://{bound_addr}"),
+            tls: Some(params.tls.clone()),
+            auth: params.auth.clone(),
+            allow_insecure: false,
+            launched: Some(launcher),
+        }
+    }
+
+    /// Prepare launch args, environment variables, credential and TLS pin for the auto-launched wallet. The
+    /// credential and certificate are generated every run; the operator's credentials and CA are only for a wallet
+    /// already listening on the configured address. Secrets go only into environment variables, never argv, so they
+    /// do not show in /proc/<pid>/cmdline.
+    pub(crate) fn prepare_auto_launch_params(config: &WalletMcpConfig, cli: &Cli) -> McpResult<AutoLaunchParams> {
         let args = cli.extract_wallet_args();
         let mut env_vars = HashMap::new();
 
@@ -488,12 +508,7 @@ impl WalletMcpServer {
             );
         }
 
-        // A fresh credential every run; operator-configured credentials are for a wallet the operator runs.
-        let mut password_bytes = [0u8; 32];
-        SysRng
-            .try_fill_bytes(&mut password_bytes)
-            .map_err(|e| McpError::server_error(format!("Could not generate the wallet gRPC credential: {e}")))?;
-        let password = hex::encode(password_bytes);
+        let password = random_hex::<32>()?;
         env_vars.insert(
             "TARI_WALLET__GRPC_AUTHENTICATION__USERNAME".to_string(),
             AUTO_LAUNCH_USERNAME.to_string(),
@@ -508,19 +523,12 @@ impl WalletMcpServer {
         };
 
         env_vars.insert("TARI_WALLET__GRPC_TLS_ENABLED".to_string(), "true".to_string());
-        let (tls, tls_dir) = match configured_tls {
-            // The operator's CA pins the certificate in the wallet's own config dir.
-            Some(tls) => (tls, None),
-            None => {
-                let (ca, dir) = Self::write_per_run_tls_identity(&cli.get_base_path().join(PER_RUN_TLS_DIR))?;
-                // Only the child reads its identity from here; the operator's config dir is never written.
-                env_vars.insert("TARI_WALLET__CONFIG_DIR".to_string(), dir.display().to_string());
-                let tls = ClientTlsConfig::new()
-                    .ca_certificate(Certificate::from_pem(ca))
-                    .domain_name("127.0.0.1");
-                (tls, Some(dir))
-            },
-        };
+        let (ca, tls_dir) = Self::write_per_run_tls_identity(&cli.get_base_path())?;
+        // Only the child reads its identity from here; the operator's config dir is never written.
+        env_vars.insert("TARI_WALLET__CONFIG_DIR".to_string(), tls_dir.display().to_string());
+        let tls = ClientTlsConfig::new()
+            .ca_certificate(Certificate::from_pem(ca))
+            .domain_name("127.0.0.1");
 
         Ok(AutoLaunchParams {
             args,
@@ -531,9 +539,10 @@ impl WalletMcpServer {
         })
     }
 
-    /// Write a freshly generated server certificate and key (0600) into `dir`, recreated (0700) on every run, and
-    /// return the CA PEM, which is kept in memory only, with the directory's absolute path.
-    fn write_per_run_tls_identity(dir: &Path) -> McpResult<(String, PathBuf)> {
+    /// Write a freshly generated server certificate and key (0600) into a new, uniquely named 0700 directory under
+    /// `base_path`, and return the CA PEM, which is kept in memory only, with the directory's absolute path.
+    fn write_per_run_tls_identity(base_path: &Path) -> McpResult<(String, PathBuf)> {
+        let dir = &base_path.join(format!("{PER_RUN_TLS_DIR_PREFIX}{}", random_hex::<8>()?));
         let io_err = |e: std::io::Error| {
             McpError::server_error(format!(
                 "Could not write the wallet TLS identity to '{}': {e}",
@@ -543,14 +552,7 @@ impl WalletMcpServer {
         let (ca, cert, key) = generate_self_signed_certs()
             .map_err(|e| McpError::server_error(format!("Could not generate the wallet TLS certificate: {e}")))?;
 
-        if let Err(e) = std::fs::remove_dir_all(dir) &&
-            e.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(io_err(e));
-        }
-        if let Some(parent) = dir.parent() {
-            std::fs::create_dir_all(parent).map_err(io_err)?;
-        }
+        std::fs::create_dir_all(base_path).map_err(io_err)?;
         let mut dir_builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut dir_builder, 0o700);
@@ -585,6 +587,15 @@ impl WalletMcpServer {
     }
 }
 
+/// `N` bytes from the operating system's RNG, hex encoded.
+fn random_hex<const N: usize>() -> McpResult<String> {
+    let mut bytes = [0u8; N];
+    SysRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|e| McpError::server_error(format!("Could not read the system RNG: {e}")))?;
+    Ok(hex::encode(bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser;
@@ -597,6 +608,34 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tari_mcp_wallet_srv_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn idle_launcher() -> Arc<ProcessLauncher> {
+        let config = minotari_mcp_common::LaunchConfigBuilder::new()
+            .with_health_check(minotari_mcp_common::HealthCheckConfig {
+                grpc_endpoint: String::new(),
+                initial_delay: Duration::ZERO,
+                check_interval: Duration::ZERO,
+                max_wait_time: Duration::ZERO,
+            })
+            .build()
+            .unwrap();
+        Arc::new(ProcessLauncher::new(config).0)
+    }
+
+    /// Serve an empty gRPC router over TLS with the identity in `dir`.
+    async fn serve_tls(dir: PathBuf) -> SocketAddr {
+        use tonic::transport::{Server, ServerTlsConfig, server::TcpIncoming};
+
+        let identity = minotari_app_grpc::tls::identity::read_identity(dir).await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = Server::builder()
+            .tls_config(ServerTlsConfig::new().identity(identity))
+            .unwrap()
+            .add_routes(tonic::service::Routes::default());
+        tokio::spawn(server.serve_with_incoming(TcpIncoming::from(listener)));
+        addr
     }
 
     fn cli_with_base(base: &Path, args: &[&str]) -> Cli {
@@ -617,7 +656,7 @@ mod tests {
         let cli = cli_with_base(&base, &[]);
         let env_fn = |key: &str| (key == WALLET_PASSWORD_ENV).then(|| "test_wallet_auth".to_string());
         let config = WalletMcpConfig::load_with_env(&cli, env_fn).unwrap();
-        let params = WalletMcpServer::prepare_auto_launch_params(&config, &cli, None).unwrap();
+        let params = WalletMcpServer::prepare_auto_launch_params(&config, &cli).unwrap();
         let env_vars = &params.env_vars;
 
         let grpc_password = env_vars
@@ -644,7 +683,7 @@ mod tests {
             Some(&"mcp".to_string())
         );
         assert_eq!(env_vars.get("TARI_WALLET__GRPC_TLS_ENABLED"), Some(&"true".to_string()));
-        let tls_dir = params.tls_dir.clone().unwrap();
+        let tls_dir = params.tls_dir.clone();
         assert_eq!(
             env_vars.get("TARI_WALLET__CONFIG_DIR"),
             Some(&tls_dir.display().to_string())
@@ -667,8 +706,8 @@ mod tests {
         let cli = cli_with_base(&base, &["--wallet-grpc-username", "custom_admin"]);
         let env_fn = |key: &str| (key == GRPC_PASSWORD_ENV).then(|| "test_grpc_auth".to_string());
         let config = WalletMcpConfig::load_with_env(&cli, env_fn).unwrap();
-        let first = WalletMcpServer::prepare_auto_launch_params(&config, &cli, None).unwrap();
-        let second = WalletMcpServer::prepare_auto_launch_params(&config, &cli, None).unwrap();
+        let first = WalletMcpServer::prepare_auto_launch_params(&config, &cli).unwrap();
+        let second = WalletMcpServer::prepare_auto_launch_params(&config, &cli).unwrap();
 
         assert_eq!(
             first.env_vars.get("TARI_WALLET__GRPC_AUTHENTICATION__USERNAME"),
@@ -680,6 +719,8 @@ mod tests {
             password,
             second.env_vars.get("TARI_WALLET__GRPC_AUTHENTICATION__PASSWORD")
         );
+        // Each run has its own TLS directory, so concurrent servers on one base path do not clobber each other
+        assert_ne!(first.tls_dir, second.tls_dir);
         drop(std::fs::remove_dir_all(&base));
     }
 
@@ -689,13 +730,10 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let base = temp_base_path();
-        let dir = base.join(PER_RUN_TLS_DIR);
-        // A leftover from an earlier run is replaced
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("stale"), "x").unwrap();
-
-        let (ca, written_dir) = WalletMcpServer::write_per_run_tls_identity(&dir).unwrap();
+        let (ca, written_dir) = WalletMcpServer::write_per_run_tls_identity(&base).unwrap();
         assert!(ca.contains("BEGIN CERTIFICATE"));
+        let dir_name = written_dir.file_name().unwrap().to_str().unwrap().to_string();
+        assert!(dir_name.starts_with(PER_RUN_TLS_DIR_PREFIX), "{dir_name}");
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&written_dir), 0o700);
         let mut names: Vec<_> = std::fs::read_dir(&written_dir)
@@ -711,19 +749,62 @@ mod tests {
     }
 
     #[test]
-    fn no_tls_identity_is_written_when_a_ca_is_configured() {
+    fn auto_launch_generates_an_identity_even_with_a_configured_ca() {
         let base = temp_base_path();
-        let cli = cli_with_base(&base, &[]);
+        let ca_path = base.join("operator_ca.pem");
+        let (operator_ca, _, _) = generate_self_signed_certs().unwrap();
+        std::fs::write(&ca_path, operator_ca).unwrap();
+        let cli = cli_with_base(&base, &["--wallet-grpc-tls-ca-path", ca_path.to_str().unwrap()]);
         let config = WalletMcpConfig::load_with_env(&cli, |_| None).unwrap();
-        let params = WalletMcpServer::prepare_auto_launch_params(&config, &cli, Some(ClientTlsConfig::new())).unwrap();
+        let params = WalletMcpServer::prepare_auto_launch_params(&config, &cli).unwrap();
 
-        assert!(params.tls_dir.is_none());
-        assert!(!params.env_vars.contains_key("TARI_WALLET__CONFIG_DIR"));
+        assert!(params.tls_dir.join("server.pem").exists());
+        assert!(params.tls_dir.join("server.key").exists());
+        assert_eq!(
+            params.env_vars.get("TARI_WALLET__CONFIG_DIR"),
+            Some(&params.tls_dir.display().to_string())
+        );
         assert_eq!(
             params.env_vars.get("TARI_WALLET__GRPC_TLS_ENABLED"),
             Some(&"true".to_string())
         );
-        assert!(!cli.get_base_path().join(PER_RUN_TLS_DIR).exists());
+        drop(std::fs::remove_dir_all(&base));
+    }
+
+    #[test]
+    fn launched_endpoint_uses_the_reported_address_pin_and_per_run_credential() {
+        let base = temp_base_path();
+        let cli = cli_with_base(&base, &[]);
+        let config = WalletMcpConfig::load_with_env(&cli, |_| None).unwrap();
+        let params = WalletMcpServer::prepare_auto_launch_params(&config, &cli).unwrap();
+        let reported: SocketAddr = "127.0.0.1:49215".parse().unwrap();
+
+        let endpoint = WalletMcpServer::launched_endpoint(reported, &params, idle_launcher());
+        assert_eq!(endpoint.url, "https://127.0.0.1:49215");
+        assert_ne!(config.wallet_grpc_url(), endpoint.url);
+        assert!(endpoint.tls.is_some());
+        assert!(!endpoint.allow_insecure);
+        assert!(endpoint.launched.is_some());
+        assert!(matches!(&endpoint.auth, GrpcAuthentication::Basic { username, .. } if username == "mcp"));
+        drop(std::fs::remove_dir_all(&base));
+    }
+
+    #[tokio::test]
+    async fn launched_endpoint_pin_accepts_only_the_per_run_certificate() {
+        let base = temp_base_path();
+        let cli = cli_with_base(&base, &[]);
+        let config = WalletMcpConfig::load_with_env(&cli, |_| None).unwrap();
+        let params = WalletMcpServer::prepare_auto_launch_params(&config, &cli).unwrap();
+        let launcher = idle_launcher();
+
+        let own_addr = serve_tls(params.tls_dir.clone()).await;
+        let own = WalletMcpServer::launched_endpoint(own_addr, &params, launcher.clone());
+        own.client_builder().connect().await.unwrap();
+
+        let (_, other_dir) = WalletMcpServer::write_per_run_tls_identity(&base).unwrap();
+        let other_addr = serve_tls(other_dir).await;
+        let other = WalletMcpServer::launched_endpoint(other_addr, &params, launcher);
+        assert!(other.client_builder().connect().await.is_err());
         drop(std::fs::remove_dir_all(&base));
     }
 
@@ -766,36 +847,74 @@ mod tests {
         drop(std::fs::remove_dir_all(&base));
     }
 
-    /// A listener that drops every connection fails a plaintext h2 connect, as a TLS wallet does when no CA is set.
-    #[test]
-    fn unverifiable_listener_is_warned_about_and_never_replaced() {
+    /// Probe a listener that drops every connection (as a TLS wallet does to a plaintext client), capturing logs.
+    fn probe_dropping_listener(extra_args: &[&str]) -> (McpResult<Option<WalletEndpoint>>, Vec<(log::Level, String)>) {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let ((endpoint, result), logs) = crate::cli::tests::with_captured_logs(|| {
+        crate::cli::tests::with_captured_logs(|| {
             rt.block_on(async {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr = listener.local_addr().unwrap();
                 tokio::spawn(async move { while listener.accept().await.is_ok() {} });
 
-                let cli =
-                    Cli::try_parse_from(["minotari_mcp_wallet", "--wallet-grpc-address", &addr.to_string()]).unwrap();
-                let config = WalletMcpConfig::load_with_env(&cli, |_| None).unwrap();
-                let endpoint = WalletMcpServer::configured_endpoint(&config).unwrap();
-                let result = WalletMcpServer::probe_existing_wallet(&config, &endpoint, addr.port()).await;
-                (endpoint, result)
+                let address = addr.to_string();
+                let cli = Cli::try_parse_from(
+                    [
+                        &["minotari_mcp_wallet", "--wallet-grpc-address", address.as_str()],
+                        extra_args,
+                    ]
+                    .concat(),
+                )
+                .unwrap();
+                let env_fn = |key: &str| (key == GRPC_PASSWORD_ENV && !extra_args.is_empty()).then(|| "pw".to_string());
+                let config = WalletMcpConfig::load_with_env(&cli, env_fn).unwrap();
+                WalletMcpServer::probe_existing_wallet(&config, addr.port()).await
             })
-        });
+        })
+    }
 
-        assert!(endpoint.url.starts_with("http://127.0.0.1:"), "{}", endpoint.url);
-        assert!(endpoint.tls.is_none());
-        let err = result.unwrap_err().to_string();
+    #[test]
+    fn unverifiable_listener_is_warned_about_and_never_replaced() {
+        let (result, logs) = probe_dropping_listener(&[]);
+        let err = result.err().unwrap().to_string();
         assert!(err.contains("a second wallet is not launched"), "{err}");
+        let warning = logs
+            .iter()
+            .find(|(level, msg)| *level == log::Level::Warn && msg.contains("identity cannot be verified"))
+            .unwrap_or_else(|| panic!("{logs:?}"));
+        assert!(!warning.1.contains("unencrypted"), "{}", warning.1);
+
+        // Credentials do not verify the listener; they are only exposed to it
+        let (result, logs) = probe_dropping_listener(&["--wallet-grpc-username", "admin"]);
+        assert!(result.is_err());
         assert!(
-            logs.iter()
-                .any(|(level, msg)| *level == log::Level::Warn && msg.contains("identity cannot be verified")),
+            logs.iter().any(|(level, msg)| *level == log::Level::Warn &&
+                msg.contains("identity cannot be verified") &&
+                msg.contains("sent to it unencrypted")),
             "{logs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nothing_listening_skips_the_remote_plaintext_refusal() {
+        // 0.0.0.0 is not loopback, so adopting it would be refused, but nothing listens on the port
+        let port = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let address = format!("0.0.0.0:{port}");
+        let cli = Cli::try_parse_from(["minotari_mcp_wallet", "--wallet-grpc-address", &address]).unwrap();
+        let config = WalletMcpConfig::load_with_env(&cli, |_| None).unwrap();
+        assert!(WalletMcpServer::configured_endpoint(&config).is_err());
+        assert!(
+            WalletMcpServer::probe_existing_wallet(&config, port)
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 
@@ -892,11 +1011,10 @@ mod tests {
         ])
         .unwrap();
         let config = WalletMcpConfig::load_with_env(&cli, |_| None).unwrap();
-        let endpoint = WalletMcpServer::configured_endpoint(&config).unwrap();
-
-        let err = WalletMcpServer::probe_existing_wallet(&config, &endpoint, addr.port())
+        let err = WalletMcpServer::probe_existing_wallet(&config, addr.port())
             .await
-            .unwrap_err()
+            .err()
+            .unwrap()
             .to_string();
         assert!(
             err.contains(&format!("listening on port {}", addr.port())),
