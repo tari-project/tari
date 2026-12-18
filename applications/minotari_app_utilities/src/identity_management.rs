@@ -23,6 +23,7 @@
 use std::{
     fs,
     io::{self, Read},
+    iter,
     path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -194,7 +195,7 @@ fn apply_configured_addresses(
     let persisted_addresses = id.public_addresses();
     if transport_type != TransportType::Tcp {
         for addr in &persisted_addresses {
-            if addr.iter().any(|p| matches!(p, Protocol::Onion3(_))) && !filtered_addresses.contains(addr) {
+            if is_onion(addr) && !filtered_addresses.contains(addr) {
                 filtered_addresses.push(addr.clone());
             }
         }
@@ -369,19 +370,16 @@ fn load_node_identity<P: AsRef<Path>>(
     }
     if persist && changed {
         // Never let a save failure reach the caller as a load error, which would back up and replace a good identity.
-        save_as_json(&path, &id).map_err(|e| {
-            let path = path.as_ref().to_path_buf();
-            let source = match e {
-                IdentityError::Io(err) => err,
-                e => io::Error::other(e),
-            };
-            if source.kind() == io::ErrorKind::ReadOnlyFilesystem ||
-                path.metadata().is_ok_and(|m| m.permissions().readonly())
-            {
-                IdentityError::ReadOnly(path)
-            } else {
-                IdentityError::PersistFailed { path, source }
-            }
+        save_as_json(&path, &id).map_err(|e| match e {
+            e @ IdentityError::ReadOnly(_) => e,
+            IdentityError::Io(source) => IdentityError::PersistFailed {
+                path: path.as_ref().to_path_buf(),
+                source,
+            },
+            e => IdentityError::PersistFailed {
+                path: path.as_ref().to_path_buf(),
+                source: io::Error::other(e),
+            },
         })?;
     }
 
@@ -393,10 +391,7 @@ fn load_node_identity<P: AsRef<Path>>(
             current_addresses
         );
         // For TCP transport remove all onion addresses in memory only
-        let filtered_addresses: Vec<Multiaddr> = current_addresses
-            .into_iter()
-            .filter(|addr| !addr.iter().any(|p| matches!(p, Protocol::Onion3(_))))
-            .collect();
+        let filtered_addresses: Vec<Multiaddr> = current_addresses.into_iter().filter(|addr| !is_onion(addr)).collect();
         debug!(
             target: LOG_TARGET,
             "After filtering for TCP transport, {} addresses remain: {:?}",
@@ -418,17 +413,28 @@ fn load_node_identity<P: AsRef<Path>>(
     Ok(id)
 }
 
-/// Filter addresses based on transport type
+fn is_onion(addr: &Multiaddr) -> bool {
+    addr.iter().any(|p| matches!(p, Protocol::Onion3(_)))
+}
+
+/// Replaces any onion address in `addresses` with `onion`, so a rotated Tor identity stops advertising the old one.
+pub fn with_onion_address(addresses: Vec<Multiaddr>, onion: Multiaddr) -> Vec<Multiaddr> {
+    addresses
+        .into_iter()
+        .filter(|addr| !is_onion(addr))
+        .chain(iter::once(onion))
+        .collect()
+}
+
+/// Filter configured addresses based on transport type
 fn filter_addresses_for_transport(addresses: Vec<Multiaddr>, transport_type: TransportType) -> Vec<Multiaddr> {
-    if transport_type == TransportType::Tcp {
-        // Filter out onion addresses for TCP transport
-        let filtered: Vec<Multiaddr> = addresses
-            .into_iter()
-            .filter(|addr| !addr.iter().any(|p| matches!(p, Protocol::Onion3(_))))
-            .collect();
+    // TCP has no onion address, and with a hidden service Tor supplies the only one.
+    if transport_type == TransportType::Tcp || transport_type.uses_tor_hidden_service() {
+        let filtered: Vec<Multiaddr> = addresses.into_iter().filter(|addr| !is_onion(addr)).collect();
         debug!(
             target: LOG_TARGET,
-            "Filtered addresses for TCP transport: {:?}",
+            "Filtered onion addresses for {:?} transport: {:?}",
+            transport_type,
             filtered
         );
         filtered
@@ -601,7 +607,7 @@ pub fn serialize_to_json<T: Serialize>(object: &T) -> Result<Zeroizing<String>, 
 /// already exist. The directory is created 0700 if missing, and an existing one is checked as on load.
 /// An existing file must pass the same owner and hard link checks as on load. A symlinked identity is updated at its
 /// target, so the link stays in place (UNIX-only). A file that already holds
-/// exactly these contents is left untouched, and a read-only file is never replaced (`PermissionDenied`).
+/// exactly these contents is left untouched, and a read-only file is never replaced (`IdentityError::ReadOnly`).
 ///
 /// ## Parameters
 /// `path` - Path to save the file
@@ -610,7 +616,13 @@ pub fn serialize_to_json<T: Serialize>(object: &T) -> Result<Zeroizing<String>, 
 /// ## Returns
 /// Result to check if successful or not, string will indicate reason on error
 pub fn save_as_json<P: AsRef<Path>, T: Serialize>(path: P, object: &T) -> Result<(), IdentityError> {
+    // Writers in this process (e.g. the node's Tor callback and bootstrap) share the fixed temp name, so take turns.
+    // Serializing inside the lock means a stale snapshot can never overwrite a newer one.
+    // No cross-process lock: other processes (minotari_peer_sync) load without persisting.
+    static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let json = serialize_to_json(object)?;
+    let read_only = || IdentityError::ReadOnly(path.as_ref().to_path_buf());
     let real_path = resolve_symlinks(path.as_ref())?;
     let path = real_path.as_path();
     create_private_dir_all(identity_dir(path))?;
@@ -627,16 +639,29 @@ pub fn save_as_json<P: AsRef<Path>, T: Serialize>(path: P, object: &T) -> Result
                 return Ok(());
             }
             if metadata.permissions().readonly() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("{} is read-only", path.display()),
-                )
-                .into());
+                return Err(read_only());
             }
         },
     }
-    write_identity_file(path, COMMENT_HEADER, json.as_bytes())?;
+    write_identity_file(path, COMMENT_HEADER, json.as_bytes()).map_err(|e| {
+        if is_read_only_mount_error(&e) {
+            read_only()
+        } else {
+            e.into()
+        }
+    })?;
     Ok(())
+}
+
+/// A read-only filesystem, or a target that is itself a mount point (a single-file bind mount, read-only or read-write)
+/// and so cannot be replaced atomically, counts as a read-only identity; an unwritable directory is a real persist
+/// failure.
+fn is_read_only_mount_error(err: &io::Error) -> bool {
+    // EBUSY: the target is a mount point (a single-file bind mount), which a rename cannot replace.
+    matches!(
+        err.kind(),
+        io::ErrorKind::ReadOnlyFilesystem | io::ErrorKind::ResourceBusy
+    )
 }
 
 /// The file a symlink at `path` finally points to, even if that file does not exist yet (e.g. a secrets directory
@@ -687,10 +712,6 @@ fn identity_dir(path: &Path) -> &Path {
 /// fail.
 #[cfg(target_family = "unix")]
 fn write_identity_file(path: &Path, header: &[u8], contents: &[u8]) -> io::Result<()> {
-    // Writers in this process (e.g. the node's Tor callback and bootstrap) share the fixed temp name, so take turns.
-    // No cross-process lock: other processes (minotari_peer_sync) load without persisting.
-    static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = WRITE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let tmp = write_identity_temp_file(path, header, contents)?;
     if let Err(err) = fs::rename(&tmp, path) {
         let _unused = fs::remove_file(&tmp);
@@ -1035,7 +1056,8 @@ pub enum IdentityError {
     #[error("Node id does not match public key")]
     NodeIdMismatch,
     #[error(
-        "Identity file '{}' is read-only; a signature or address change could not be persisted",
+        "Identity file '{}' is read-only or mounted as a single file and cannot be replaced; a change could not be \
+         persisted",
         .0.display()
     )]
     ReadOnly(PathBuf),
@@ -1728,6 +1750,7 @@ mod test {
 
         assert!(matches!(&err, IdentityError::ReadOnly(p) if p == &path), "got {err:?}");
         assert!(err.to_string().contains(&path.display().to_string()));
+        assert!(matches!(save_as_json(&path, &"changed"), Err(IdentityError::ReadOnly(p)) if p == path));
         assert_eq!(fs::read(&path).unwrap(), original);
         assert_eq!(mtime_and_inode(&path), before);
         assert!(!tmp_path(&path).exists());
@@ -1800,6 +1823,47 @@ mod test {
         assert!(
             bak_files.is_empty(),
             "a good identity must not be backed up: {bak_files:?}"
+        );
+    }
+
+    #[test]
+    fn only_read_only_mount_write_errors_are_read_only() {
+        for kind in [io::ErrorKind::ReadOnlyFilesystem, io::ErrorKind::ResourceBusy] {
+            assert!(is_read_only_mount_error(&kind.into()));
+        }
+        assert!(!is_read_only_mount_error(&io::ErrorKind::PermissionDenied.into()));
+    }
+
+    fn addr(s: &str) -> Multiaddr {
+        s.parse().unwrap()
+    }
+
+    const ONION_A: &str = "/onion3/pd6sf3mqkkkfrn4rk5odgcr2j5sn7m523a4tt7pzy5hrdvhafdgn7ydt:18141";
+    const ONION_B: &str = "/onion3/vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd:18141";
+    const TCP: &str = "/ip4/127.0.0.1/tcp/18189";
+
+    #[test]
+    fn with_onion_address_replaces_old_onion_and_keeps_other_addresses() {
+        assert_eq!(with_onion_address(vec![addr(ONION_A), addr(TCP)], addr(ONION_B)), vec![
+            addr(TCP),
+            addr(ONION_B)
+        ]);
+        assert_eq!(with_onion_address(vec![addr(ONION_B)], addr(ONION_B)), vec![addr(
+            ONION_B
+        )]);
+    }
+
+    #[test]
+    fn filter_addresses_for_transport_drops_configured_onions_unless_socks() {
+        let configured = vec![addr(TCP), addr(ONION_A)];
+        for transport in [TransportType::Tcp, TransportType::Tor, TransportType::TcpTor] {
+            assert_eq!(filter_addresses_for_transport(configured.clone(), transport), vec![
+                addr(TCP)
+            ]);
+        }
+        assert_eq!(
+            filter_addresses_for_transport(configured.clone(), TransportType::Socks5),
+            configured
         );
     }
 
@@ -2378,7 +2442,8 @@ mod test {
             vec![addr_a.clone(), onion.clone()],
             true,
             PeerFeatures::COMMUNICATION_NODE,
-            TransportType::Tor,
+            // SOCKS5 keeps a configured onion; hidden-service transports drop it for the hosted one.
+            TransportType::Socks5,
             true,
         )
         .unwrap();

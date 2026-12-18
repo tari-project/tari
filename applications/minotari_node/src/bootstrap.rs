@@ -20,10 +20,14 @@
 //  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 //  USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use std::{cmp, str::FromStr, sync::Arc};
+use std::{cmp, path::Path, str::FromStr, sync::Arc};
 
 use log::*;
-use minotari_app_utilities::{consts, identity_management, identity_management::load_tor_identity};
+use minotari_app_utilities::{
+    consts,
+    identity_management,
+    identity_management::{IdentityError, load_tor_identity, with_onion_address},
+};
 use tari_common::{
     configuration::bootstrap::ApplicationType,
     exit_codes::{ExitCode, ExitError},
@@ -252,11 +256,12 @@ where B: BlockchainBackend + 'static
                     return;
                 }
                 let address = result.unwrap();
-                if !node_id.public_addresses().contains(&address) {
-                    node_id.add_public_address(address);
-                }
-                if let Err(e) = identity_management::save_as_json(&node_id_path, &*node_id) {
-                    error!(target: LOG_TARGET, "Failed to save node identity identity{e:?}");
+                node_id.set_public_addresses(with_onion_address(node_id.public_addresses(), address));
+                // The onion address only changes here, once the hidden service is up, so this is the save that matters.
+                match identity_management::save_as_json(&node_id_path, &*node_id) {
+                    Ok(()) => {},
+                    Err(IdentityError::ReadOnly(path)) => warn_read_only_node_identity(&path),
+                    Err(e) => error!(target: LOG_TARGET, "Failed to save node identity identity{e:?}"),
                 }
             };
             initialization::spawn_comms_using_transport(comms, p2p_config.transport.clone(), after_comms).await
@@ -270,9 +275,10 @@ where B: BlockchainBackend + 'static
         // changed by comms during initialization when using tor.
         match p2p_config.transport.transport_type {
             TransportType::Tcp => {}, // Do not overwrite TCP public_address in the base_node_id!
-            _ => {
-                identity_management::save_as_json(&base_node_config.identity_file, &*comms.node_identity())
-                    .map_err(|e| ExitError::new(ExitCode::IdentityError, e))?;
+            _ => match identity_management::save_as_json(&base_node_config.identity_file, &*comms.node_identity()) {
+                Ok(()) => {},
+                Err(IdentityError::ReadOnly(path)) => warn_read_only_node_identity(&path),
+                Err(e) => return Err(ExitError::new(ExitCode::IdentityError, e)),
             },
         };
         for peer in force_sync_peers.into_iter().chain(monitored_peers) {
@@ -362,4 +368,14 @@ where B: BlockchainBackend + 'static
 
         comms.add_protocol_extension(rpc_server)
     }
+}
+
+fn warn_read_only_node_identity(path: &Path) {
+    warn!(
+        target: LOG_TARGET,
+        "Node identity file '{path}' is read-only or mounted as a single file, so its updated public addresses (such as \
+         a new onion address) are advertised from memory only and not persisted. To persist them, make it writable \
+         ('chmod 600 {path}') and, if it is mounted, mount its directory read-write instead of the file.",
+        path = path.display()
+    );
 }
