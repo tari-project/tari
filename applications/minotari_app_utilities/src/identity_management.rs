@@ -106,7 +106,10 @@ where
             apply_configured_addresses(&id, identity_file.as_ref(), public_addresses, transport_type, persist);
             Ok(Arc::new(id))
         },
-        Err(IdentityError::InvalidPermissions) => Err(invalid_permissions_error(identity_file.as_ref())),
+        Err(IdentityError::InvalidPermissions) => Err(invalid_permissions_error(
+            identity_file.as_ref(),
+            "a new one will be created on next start",
+        )),
         Err(e @ (IdentityError::HardLinked(_) | IdentityError::WrongOwner { .. })) => {
             let msg = format!(
                 "Node identity file '{}' cannot be trusted: {e}",
@@ -502,7 +505,10 @@ pub fn load_tor_identity<P: AsRef<Path>>(path: P, persist: bool) -> Result<Optio
             }
             Ok(identity)
         },
-        Err(IdentityError::InvalidPermissions) => Err(invalid_permissions_error(path.as_ref())),
+        Err(IdentityError::InvalidPermissions) => Err(invalid_permissions_error(
+            path.as_ref(),
+            "a new one, with a new onion address, will be created on next start",
+        )),
         Err(e) => Err(ExitError::new(
             ExitCode::ConfigError,
             format!(
@@ -571,12 +577,15 @@ fn move_file_no_overwrite(src: &Path, dst: &Path) -> io::Result<()> {
     fs::rename(src, dst)
 }
 
-/// The error returned when an identity file is readable by users other than its owner, telling the user how to fix it.
-fn invalid_permissions_error(path: &Path) -> ExitError {
+/// The error returned when an identity file is readable by users other than its owner. Its key may already have been
+/// read, so moving the file aside comes first; `recreated` describes what happens after the user does.
+fn invalid_permissions_error(path: &Path, recreated: &str) -> ExitError {
     ExitError::new(
         ExitCode::ConfigError,
         format!(
-            "{path} must be readable only by its owner; run `chmod 600 {path}` or `chmod 400 {path}`",
+            "{path} is readable by users other than its owner, so its secret key may have been read by them. Move the \
+             identity file aside and {recreated}. Only if you are sure the file was never exposed, restrict it \
+             instead with `chmod 600 {path}` or `chmod 400 {path}`.",
             path = path.to_string_lossy()
         ),
     )
@@ -1162,10 +1171,14 @@ mod test {
         let details = err.details.unwrap();
         assert!(
             details.contains(&format!(
-                "must be readable only by its owner; run `chmod 600 {path}` or `chmod 400 {path}`",
+                "restrict it instead with `chmod 600 {path}` or `chmod 400 {path}`",
                 path = path.to_string_lossy()
             )),
             "expected path and chmod hint, got: {details}"
+        );
+        assert!(
+            details.contains("Move the identity file aside and a new one, with a new onion address"),
+            "permission error message must lead with moving the identity file aside: {details}"
         );
         assert!(
             !details.to_lowercase().contains("delete"),
