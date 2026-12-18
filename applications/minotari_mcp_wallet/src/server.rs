@@ -426,7 +426,8 @@ impl WalletMcpServer {
         if let Some(path) = &config.wallet_grpc.tls_ca_path {
             return read_ca(path);
         }
-        let (ca, cert, key) = generate_self_signed_certs()
+        // The client always pins the domain 127.0.0.1; the CA key is zeroized when dropped here, unused
+        let (ca, _ca_key, cert, key) = generate_self_signed_certs(vec!["127.0.0.1".to_string()])
             .map_err(|e| McpError::server_error(format!("Failed to generate wallet TLS certificate: {e}")))?;
         let dir = Self::launch_config_dir(cli)?;
         write_tls_identity(&dir, &cert, &key).map_err(|e| {
@@ -689,6 +690,12 @@ mod tests {
         config::{GRPC_PASSWORD_ENV, WALLET_PASSWORD_ENV},
     };
 
+    /// A per-run style identity for tests: `(ca, server cert, server key)`.
+    fn test_certs() -> (String, String, String) {
+        let (ca, _, cert, key) = generate_self_signed_certs(vec!["127.0.0.1".to_string()]).unwrap();
+        (ca, cert, key.to_string())
+    }
+
     fn temp_dir() -> PathBuf {
         std::env::temp_dir().join(format!("tari_mcp_wallet_srv_{}", Uuid::new_v4()))
     }
@@ -701,7 +708,7 @@ mod tests {
 
     /// Writes a fresh CA PEM that `read_ca` accepts whatever the umask
     fn write_ca(path: &Path) {
-        std::fs::write(path, generate_self_signed_certs().unwrap().0).unwrap();
+        std::fs::write(path, test_certs().0).unwrap();
         #[cfg(unix)]
         std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
     }
@@ -779,7 +786,7 @@ mod tests {
             Some("mcp_wallet")
         );
         let output = vec!["STDOUT: Minotari Console Wallet gRPC listening on 127.0.0.1:49215".to_string()];
-        let tls_ca = Certificate::from_pem(generate_self_signed_certs().unwrap().0);
+        let tls_ca = Certificate::from_pem(test_certs().0);
         let endpoint = WalletMcpServer::reported_endpoint(&output, true, &tls_ca, &config).unwrap();
         match endpoint.auth {
             GrpcAuthentication::Basic {
@@ -852,7 +859,7 @@ mod tests {
     #[test]
     fn launched_endpoint_uses_reported_port_not_configured_address() {
         let (_cli, config) = config_for(&["--wallet-grpc-address", "127.0.0.1:18143"]);
-        let (ca, _, _) = generate_self_signed_certs().unwrap();
+        let (ca, _, _) = test_certs();
         let tls_ca = Certificate::from_pem(ca);
         assert!(WalletMcpServer::reported_endpoint(&[], true, &tls_ca, &config).is_none());
 
@@ -1198,7 +1205,7 @@ mod tests {
             ),
             (Reply::Identity, Reply::Never, Ok(())),
         ] {
-            let (ca, cert, key) = generate_self_signed_certs().unwrap();
+            let (ca, cert, key) = test_certs();
             let addr =
                 spawn_fake_wallet(Some(tonic::transport::Identity::from_pem(cert, key)), authed, anonymous).await;
             let endpoint = WalletEndpoint::launched(addr, Certificate::from_pem(ca), auth.clone());
@@ -1231,7 +1238,7 @@ mod tests {
 
     #[tokio::test]
     async fn launched_endpoint_accepts_only_the_pinned_identity() {
-        let (ca, cert, key) = generate_self_signed_certs().unwrap();
+        let (ca, cert, key) = test_certs();
         let addr = spawn_fake_wallet(
             Some(tonic::transport::Identity::from_pem(cert, key)),
             Reply::Never,
@@ -1242,7 +1249,7 @@ mod tests {
         let pinned = WalletEndpoint::launched(addr, Certificate::from_pem(ca), GrpcAuthentication::None);
         assert!(pinned.builder().connect().await.is_ok());
 
-        let (other_ca, _, _) = generate_self_signed_certs().unwrap();
+        let (other_ca, _, _) = test_certs();
         let wrong = WalletEndpoint::launched(addr, Certificate::from_pem(other_ca), GrpcAuthentication::None);
         assert!(wrong.builder().connect().await.is_err());
     }
@@ -1268,7 +1275,7 @@ mod tests {
 
     #[tokio::test]
     async fn probe_existing_wallet_rejects_a_different_ca() {
-        let (_, cert, key) = generate_self_signed_certs().unwrap();
+        let (_, cert, key) = test_certs();
         let addr = spawn_fake_wallet(
             Some(tonic::transport::Identity::from_pem(cert, key)),
             Reply::Never,

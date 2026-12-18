@@ -68,8 +68,9 @@ minotari_mcp_wallet --help
   auto-launched wallet otherwise gets a fresh TLS identity pinned for each run, written owner-only to
   `config/mcp_wallet` under the base path (the wallet's own `config/wallet` is not touched). With auto-launch and this
   CA set, the wallet's `server.pem` must list `127.0.0.1` as a subject alternative name (the wallet's `create-tls-certs`
-  command does). The pin is only as strong as the wallet's `server.key` is private: `create-tls-certs` writes it
-  world-readable on current releases (GHSA-69jv-q76h-hw8f), so `chmod 600` it and keep `config/wallet` at `0700`
+  command does unless `--san` replaces the defaults). The pin is only as strong as the wallet's `server.key` is
+  private: `create-tls-certs` now writes it `0600`, but releases before that wrote it world-readable
+  (GHSA-69jv-q76h-hw8f), so `chmod 600` an older key and keep `config/wallet` at `0700`
 - `MINOTARI_WALLET_GRPC_ALLOW_INSECURE` / `--wallet-grpc-allow-insecure`: Allow plaintext `http://` to a non-loopback
   wallet host
 - `MINOTARI_MCP_WALLET_PASSWORD` / `--wallet-password-file`: Console wallet password for auto-launch (from env or an
