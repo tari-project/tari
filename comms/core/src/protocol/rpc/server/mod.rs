@@ -35,6 +35,7 @@ mod metrics;
 pub mod mock;
 
 mod early_close;
+mod rejections;
 mod request_codec;
 mod router;
 
@@ -55,6 +56,7 @@ use std::{
 use futures::{SinkExt, StreamExt, future, future::BoxFuture, stream::FuturesUnordered};
 use log::*;
 use prost::Message;
+use rejections::RejectionCounter;
 use request_codec::{RequestCodec, RequestFrame};
 use router::Router;
 use tokio::{sync::mpsc, task::JoinSet, time};
@@ -220,6 +222,9 @@ pub struct RpcServerBuilder {
     idle_session_timeout: Option<Duration>,
     cull_oldest_peer_rpc_connection_on_full: bool,
     admission: Option<Arc<dyn RpcAdmission>>,
+    max_pre_handler_rejections: usize,
+    pre_handler_rejection_window: Duration,
+    pre_handler_rejection_ban_duration: Duration,
 }
 
 impl RpcServerBuilder {
@@ -329,6 +334,21 @@ impl RpcServerBuilder {
         self
     }
 
+    /// Ban a peer for `ban_duration` once `max_rejections` of its requests, across all its sessions, were rejected
+    /// before a handler ran within `window` (see [RejectionCounter] for what counts). A request that succeeds clears
+    /// the peer's count. A `max_rejections` of 0 disables the ban.
+    pub fn with_pre_handler_rejection_ban(
+        mut self,
+        max_rejections: usize,
+        window: Duration,
+        ban_duration: Duration,
+    ) -> Self {
+        self.max_pre_handler_rejections = max_rejections;
+        self.pre_handler_rejection_window = window;
+        self.pre_handler_rejection_ban_duration = ban_duration;
+        self
+    }
+
     pub fn finish(self) -> RpcServer {
         let (request_tx, request_rx) = mpsc::channel(10);
         RpcServer {
@@ -361,6 +381,16 @@ const DEFAULT_MAXIMUM_PENDING_HANDSHAKES: usize = 32;
 /// pools), so a peer with more than this many unfinished handshakes is not an ordinary client.
 const DEFAULT_MAXIMUM_PENDING_HANDSHAKES_PER_CLIENT: usize = 4;
 
+/// The default number of a peer's requests rejected before a handler ran, within
+/// [DEFAULT_PRE_HANDLER_REJECTION_WINDOW], that gets it banned. Well above what a version mismatch or a client bug
+/// produces before the client gives up or succeeds.
+const DEFAULT_MAX_PRE_HANDLER_REJECTIONS: usize = 10;
+
+const DEFAULT_PRE_HANDLER_REJECTION_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+/// Short, because an honest peer on an incompatible version can trip the limit
+const DEFAULT_PRE_HANDLER_REJECTION_BAN_DURATION: Duration = Duration::from_secs(10 * 60);
+
 /// The shortest interval between two warnings about the same kind of handshake problem
 const HANDSHAKE_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -377,6 +407,9 @@ impl Default for RpcServerBuilder {
             idle_session_timeout: Some(DEFAULT_IDLE_SESSION_TIMEOUT),
             cull_oldest_peer_rpc_connection_on_full: false,
             admission: None,
+            max_pre_handler_rejections: DEFAULT_MAX_PRE_HANDLER_REJECTIONS,
+            pre_handler_rejection_window: DEFAULT_PRE_HANDLER_REJECTION_WINDOW,
+            pre_handler_rejection_ban_duration: DEFAULT_PRE_HANDLER_REJECTION_BAN_DURATION,
         }
     }
 }
@@ -391,6 +424,8 @@ where TSvc: MakeService<ProtocolId, Request<Bytes>>
     comms_provider: TCommsProvider,
     request_rx: mpsc::Receiver<RpcServerRequest>,
     sessions: HashMap<NodeId, Vec<SessionInfo>>,
+    /// Shared with every session, so a peer cannot clear its count by opening a new one
+    rejections: Arc<RejectionCounter>,
     /// The id given to the next session. Unique for the life of the server, unlike yamux stream ids, which every
     /// connection reuses.
     next_session_id: u64,
@@ -493,6 +528,10 @@ where
                 Some(num) => BoundedExecutor::new(num),
                 None => BoundedExecutor::allow_maximum(),
             },
+            rejections: Arc::new(RejectionCounter::new(
+                config.max_pre_handler_rejections,
+                config.pre_handler_rejection_window,
+            )),
             config,
             service,
             protocol_notifications: Some(protocol_notifications),
@@ -948,6 +987,7 @@ where
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(());
         let config = self.config.clone();
         let comms_provider = self.comms_provider.clone();
+        let rejections = self.rejections.clone();
         let session_node_id = node_id.clone();
 
         let node_id_clone = node_id.clone();
@@ -986,6 +1026,7 @@ where
                     service,
                     framed,
                     comms_provider,
+                    rejections,
                     stop_rx,
                 );
                 // Counted until the session ends, however it ends (a panic included)
@@ -1047,6 +1088,7 @@ struct ActivePeerRpcService<TSvc, TCommsProvider> {
     /// A request that arrived while the previous one was being served, to be handled next
     buffered_request: Option<RequestFrame>,
     comms_provider: TCommsProvider,
+    rejections: Arc<RejectionCounter>,
     logging_context_string: Arc<String>,
     /// Changes (or closes) when the session must stop: it was culled, closed for its peer, or the server is gone
     stop_rx: tokio::sync::watch::Receiver<()>,
@@ -1067,6 +1109,7 @@ where
         service: TSvc,
         framed: CanonicalFraming<Substream>,
         comms_provider: TCommsProvider,
+        rejections: Arc<RejectionCounter>,
         stop_rx: tokio::sync::watch::Receiver<()>,
     ) -> Self {
         Self {
@@ -1087,6 +1130,7 @@ where
             framed: EarlyClose::new(into_session_framing(framed)),
             buffered_request: None,
             comms_provider,
+            rejections,
             stop_rx,
         }
     }
@@ -1341,8 +1385,9 @@ where
         Ok(())
     }
 
-    /// Replies `BadRequest` to a request over [rpc::RPC_MAX_REQUEST_SIZE], which was not read. No ban: a peer running a
-    /// version with a larger request cap may send such a request honestly.
+    /// Replies `BadRequest` to a request over [rpc::RPC_MAX_REQUEST_SIZE], which was not read. One rejection never
+    /// bans: a peer running a version with a larger request cap may send such a request honestly. Repeated ones count
+    /// toward the pre-handler rejection ban (see [RpcServerBuilder::with_pre_handler_rejection_ban]).
     async fn reject_oversized_request(&mut self, request_id: u32, len: usize) -> Result<(), RpcServerError> {
         debug!(
             target: LOG_TARGET,
@@ -1353,6 +1398,7 @@ where
         );
         #[cfg(feature = "metrics")]
         metrics::status_error_counter(&self.protocol, super::RpcStatusCode::BadRequest).inc();
+        self.count_pre_handler_rejection();
         let rejection = oversized_request_response(request_id, len);
         self.send_with_deadline(rejection.to_encoded_bytes().into(), SESSION_CLOSE_TIMEOUT)
             .await
@@ -1363,7 +1409,13 @@ where
     #[allow(clippy::too_many_lines)]
     #[instrument(name = "rpc::server::handle_req", level="trace", skip(self, request), err, fields(request_size = request.len ()))]
     async fn handle_request(&mut self, mut request: Bytes) -> Result<bool, RpcServerError> {
-        let decoded_msg = proto::rpc::RpcRequest::decode(&mut request)?;
+        let decoded_msg = match proto::rpc::RpcRequest::decode(&mut request) {
+            Ok(msg) => msg,
+            Err(err) => {
+                self.count_pre_handler_rejection();
+                return Err(err.into());
+            },
+        };
         // The payload was copied out, so release the frame now rather than hold it through the service call
         drop(request);
 
@@ -1490,10 +1542,15 @@ where
                     reason
                 );
                 // The substream is not read meanwhile
-                tokio::select! {
+                let abandoned = tokio::select! {
                     biased;
                     _ = stop_rx.changed() => return Err(RpcServerError::SessionStopped),
-                    _ = &mut call => {},
+                    result = &mut call => result,
+                };
+                // Still counted, or a FIN (or hang-up) right behind each bad request would hide it. An abandoned
+                // success does not reset the count: the client never received it.
+                if matches!(&abandoned, Ok(Err(status)) if status.is_rejected_before_handler()) {
+                    self.count_pre_handler_rejection();
                 }
                 return match reason {
                     // The session carries on with the next request. An abandoned call is not activity.
@@ -1537,6 +1594,7 @@ where
 
         match service_result {
             Ok(body) => {
+                self.rejections.reset(&self.node_id);
                 self.process_body(request_id, deadline, body).await?;
             },
             Err(err) => {
@@ -1544,6 +1602,9 @@ where
                     target: LOG_TARGET,
                     "{} Service returned an error: {}", self.logging_context_string, err
                 );
+                if err.is_rejected_before_handler() {
+                    self.count_pre_handler_rejection();
+                }
                 let resp = proto::rpc::RpcResponse {
                     request_id,
                     status: err.as_code(),
@@ -1559,6 +1620,32 @@ where
         }
 
         Ok(true)
+    }
+
+    /// Counts a request rejected before a handler ran, and bans the peer if that takes it to the limit
+    fn count_pre_handler_rejection(&self) {
+        if !self.rejections.record(&self.node_id) {
+            return;
+        }
+        let reason = format!(
+            "Sent {} RPC requests that were rejected before a handler ran within {:.0?}",
+            self.config.max_pre_handler_rejections, self.config.pre_handler_rejection_window
+        );
+        let ban_duration = self.config.pre_handler_rejection_ban_duration;
+        warn!(
+            target: LOG_TARGET,
+            "({}) Banning peer for {:.0?}: {}", self.logging_context_string, ban_duration, reason
+        );
+        // Off the session task: the request can wait on a full connectivity queue, and must not hold a session that
+        // is being stopped
+        let mut comms_provider = self.comms_provider.clone();
+        let node_id = self.node_id.clone();
+        let logging_context = self.logging_context_string.clone();
+        tokio::spawn(async move {
+            if let Err(err) = comms_provider.ban_peer(&node_id, ban_duration, reason).await {
+                warn!(target: LOG_TARGET, "({}) Failed to ban peer: {}", logging_context, err);
+            }
+        });
     }
 
     fn protocol_name(&self) -> Cow<'_, str> {

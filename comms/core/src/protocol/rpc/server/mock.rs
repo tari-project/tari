@@ -25,6 +25,7 @@ use std::{
     future,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -199,6 +200,10 @@ impl RpcCommsProvider for MockCommsProvider {
 
     async fn select_connections(&mut self, _: ConnectivitySelection) -> Result<Vec<PeerConnection>, RpcError> {
         unimplemented!()
+    }
+
+    async fn ban_peer(&mut self, _: &NodeId, _: Duration, _: String) -> Result<(), RpcError> {
+        Ok(())
     }
 }
 
