@@ -645,16 +645,16 @@ impl WalletMcpServer {
 
         // The launched wallet always gets a per-run credential, via environment variables to avoid leaking it in
         // argv / ps. Configured ones may be known to other clients or sent to an unverified listener in an earlier run.
+        // Emit `TARI_WALLET__GRPC_CREDENTIALS` so the per-run credential takes precedence over any `grpc_credentials`
+        // list configured in the wallet's config.toml.
         let random_user = "mcp_wallet";
         let random_password = Uuid::new_v4().to_string();
-        env_vars.insert(
-            "TARI_WALLET__GRPC_AUTHENTICATION__USERNAME".to_string(),
-            random_user.to_string(),
-        );
-        env_vars.insert(
-            "TARI_WALLET__GRPC_AUTHENTICATION__PASSWORD".to_string(),
-            random_password.clone(),
-        );
+        let creds_json = serde_json::json!([{
+            "username": random_user,
+            "password": random_password,
+        }])
+        .to_string();
+        env_vars.insert("TARI_WALLET__GRPC_CREDENTIALS".to_string(), creds_json);
         config.wallet_grpc.authentication = GrpcAuthentication::Basic {
             username: random_user.to_string(),
             password: SafePassword::from(random_password),
@@ -682,6 +682,7 @@ impl WalletMcpServer {
 mod tests {
     use clap::Parser;
     use log::Level;
+    use tari_common_types::grpc_authentication::GrpcCredential;
     use tokio::net::TcpListener;
 
     use super::*;
@@ -728,13 +729,23 @@ mod tests {
         let (args, mut env_vars) = WalletMcpServer::prepare_auto_launch_params(&mut config, &cli);
         WalletMcpServer::prepare_launch_tls(&config, &cli, &mut env_vars).unwrap();
         drop(std::fs::remove_dir_all(&base));
-        let grpc_password = env_vars.get("TARI_WALLET__GRPC_AUTHENTICATION__PASSWORD").unwrap();
+
+        assert!(!env_vars.contains_key("TARI_WALLET__GRPC_AUTHENTICATION__USERNAME"));
+        assert!(!env_vars.contains_key("TARI_WALLET__GRPC_AUTHENTICATION__PASSWORD"));
+        let creds_raw = env_vars
+            .get("TARI_WALLET__GRPC_CREDENTIALS")
+            .expect("expected TARI_WALLET__GRPC_CREDENTIALS in env");
+        let parsed: Vec<GrpcCredential> = serde_json::from_str(creds_raw).unwrap();
+        assert_eq!(parsed.len(), 1);
+        let cred = parsed.first().unwrap();
+        let grpc_password = std::str::from_utf8(cred.password.reveal()).unwrap();
+        assert!(!grpc_password.is_empty());
 
         // Args must NOT contain any passwords or credentials
         for arg in &args {
             assert!(!arg.contains("test_wallet_auth"));
             assert!(!arg.contains("mcp_wallet"));
-            assert!(!arg.contains(grpc_password.as_str()));
+            assert!(!arg.contains(grpc_password));
             assert_ne!(arg, "-p");
             assert_ne!(arg, "--password");
         }
@@ -750,17 +761,16 @@ mod tests {
         );
 
         // Env vars must contain generated gRPC authentication
-        assert_eq!(
-            env_vars.get("TARI_WALLET__GRPC_AUTHENTICATION__USERNAME"),
-            Some(&"mcp_wallet".to_string())
-        );
-        assert!(env_vars.contains_key("TARI_WALLET__GRPC_AUTHENTICATION__PASSWORD"));
+        assert_eq!(cred.username, "mcp_wallet");
 
-        // Config should have been updated to GrpcAuthentication::Basic
-        assert!(matches!(
-            config.wallet_grpc.authentication,
-            GrpcAuthentication::Basic { .. }
-        ));
+        // Config should have been updated to GrpcAuthentication::Basic with the same per-run credential
+        match &config.wallet_grpc.authentication {
+            GrpcAuthentication::Basic { username, password } => {
+                assert_eq!(username, "mcp_wallet");
+                assert_eq!(password.reveal(), cred.password.reveal());
+            },
+            GrpcAuthentication::None => panic!("expected GrpcAuthentication::Basic"),
+        }
     }
 
     #[test]
@@ -777,14 +787,18 @@ mod tests {
         }
 
         // The launched wallet and the endpoint pinned to it use a per-run credential, not the configured one
-        let password = env_vars.get("TARI_WALLET__GRPC_AUTHENTICATION__PASSWORD").unwrap();
-        assert_ne!(password, "test_grpc_auth");
-        assert_eq!(
-            env_vars
-                .get("TARI_WALLET__GRPC_AUTHENTICATION__USERNAME")
-                .map(String::as_str),
-            Some("mcp_wallet")
-        );
+        assert!(!env_vars.contains_key("TARI_WALLET__GRPC_AUTHENTICATION__USERNAME"));
+        assert!(!env_vars.contains_key("TARI_WALLET__GRPC_AUTHENTICATION__PASSWORD"));
+        let creds_raw = env_vars
+            .get("TARI_WALLET__GRPC_CREDENTIALS")
+            .expect("expected TARI_WALLET__GRPC_CREDENTIALS in env");
+        let parsed: Vec<GrpcCredential> = serde_json::from_str(creds_raw).unwrap();
+        assert_eq!(parsed.len(), 1);
+        let cred = parsed.first().unwrap();
+        assert_eq!(cred.username, "mcp_wallet");
+        assert!(!cred.password.reveal().is_empty());
+        assert_ne!(cred.password.reveal().as_slice(), b"test_grpc_auth");
+
         let output = vec!["STDOUT: Minotari Console Wallet gRPC listening on 127.0.0.1:49215".to_string()];
         let tls_ca = Certificate::from_pem(test_certs().0);
         let endpoint = WalletMcpServer::reported_endpoint(&output, true, &tls_ca, &config).unwrap();
@@ -794,7 +808,7 @@ mod tests {
                 password: endpoint_password,
             } => {
                 assert_eq!(username, "mcp_wallet");
-                assert_eq!(endpoint_password.reveal().as_slice(), password.as_bytes());
+                assert_eq!(endpoint_password.reveal(), cred.password.reveal());
             },
             GrpcAuthentication::None => panic!("the launched endpoint must authenticate"),
         }
