@@ -72,6 +72,14 @@ pub struct WalletGrpcConfig {
     /// Console wallet password for auto-launch. Never serialized: `SafePassword` serializes plain bytes.
     #[serde(skip_serializing, default)]
     pub wallet_password: Option<SafePassword>,
+
+    /// PEM CA certificate pinned for the wallet's TLS. Selects `https://` when the address has no scheme.
+    #[serde(default)]
+    pub tls_ca_path: Option<PathBuf>,
+
+    /// Allow plaintext `http://` (and Basic credentials over it) to a non-loopback wallet host
+    #[serde(default)]
+    pub allow_insecure: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,6 +164,8 @@ impl WalletMcpConfig {
             auto_launch: cli.auto_launch_wallet,
             authentication: grpc_authentication,
             wallet_password,
+            tls_ca_path: cli.wallet_grpc_tls_ca_path.clone(),
+            allow_insecure: cli.wallet_grpc_allow_insecure,
         };
 
         let security_config = WalletSecurityConfig {
@@ -214,6 +224,8 @@ impl WalletMcpConfig {
     pub fn wallet_grpc_url(&self) -> String {
         if self.wallet_grpc.address.starts_with("http://") || self.wallet_grpc.address.starts_with("https://") {
             self.wallet_grpc.address.clone()
+        } else if self.wallet_grpc.tls_ca_path.is_some() {
+            format!("https://{}", self.wallet_grpc.address)
         } else {
             format!("http://{}", self.wallet_grpc.address)
         }
@@ -274,6 +286,8 @@ impl Default for WalletGrpcConfig {
             auto_launch: true,
             authentication: GrpcAuthentication::None,
             wallet_password: None,
+            tls_ca_path: None,
+            allow_insecure: false,
         }
     }
 }

@@ -27,7 +27,6 @@ use bytes::{Bytes, BytesMut};
 use log::warn;
 use prost::encoding;
 
-use super::RpcError;
 use crate::{
     decode_budget::{DecodeBudget, check_decode_budget},
     proto,
@@ -35,6 +34,7 @@ use crate::{
     protocol::{
         rpc,
         rpc::{
+            RpcStatus,
             RpcStatusCode,
             body::{Body, IntoBody},
             context::RequestContext,
@@ -52,26 +52,30 @@ pub struct Request<T> {
 
 impl Request<Bytes> {
     /// Decodes the request message, allowing at most [rpc::DEFAULT_MAX_DECODE_ITEMS] embedded message instances.
-    pub fn decode<T: prost::Message + Default + DecodeBudget>(self) -> Result<Request<T>, RpcError> {
+    pub fn decode<T: prost::Message + Default + DecodeBudget>(self) -> Result<Request<T>, RpcStatus> {
         self.decode_with_max_items(rpc::DEFAULT_MAX_DECODE_ITEMS)
     }
 
     /// Decodes the request message, first checking that it carries at most `max_items` embedded message instances
     /// (see [crate::decode_budget]) and that the server's [rpc::RpcAdmission] admits it. A request over the budget or
     /// refused is rejected before prost allocates anything for it; one over the budget is charged to the admission.
+    /// A budget or decode rejection is a `BadRequest` that the server counts against the peer (see
+    /// [rpc::RpcServerBuilder::with_pre_handler_rejection_ban]); an admission refusal (`Busy`) is not counted.
     pub fn decode_with_max_items<T: prost::Message + Default + DecodeBudget>(
         mut self,
         max_items: usize,
-    ) -> Result<Request<T>, RpcError> {
-        let items = check_decode_budget::<T>(&self.inner.message, max_items).inspect_err(|_| {
+    ) -> Result<Request<T>, RpcStatus> {
+        let items = check_decode_budget::<T>(&self.inner.message, max_items).map_err(|_| {
             if let Some(context) = &self.context {
                 context.charge(self.inner.message.len());
             }
+            RpcStatus::request_decode_rejected("Request exceeds the decode budget")
         })?;
         if let Some(context) = &self.context {
             context.admit(self.inner.method.id(), self.inner.message.len(), items)?;
         }
-        let message = T::decode(&mut self.inner.message)?;
+        let message = T::decode(&mut self.inner.message)
+            .map_err(|_| RpcStatus::request_decode_rejected("Failed to decode request"))?;
         Ok(Request {
             context: self.context,
             inner: BaseRequest::new(self.inner.method, message),
@@ -454,8 +458,35 @@ mod test {
         request(payload.clone()).decode_with_max_items::<Leaves>(2).unwrap();
         assert!(admission.0.lock().unwrap().is_empty());
         let err = request(payload.clone()).decode_with_max_items::<Leaves>(1).unwrap_err();
-        assert!(matches!(err, RpcError::DecodeBudgetExceeded { .. }), "{err}");
+        assert!(err.is_rejected_before_handler(), "{err}");
         assert_eq!(*admission.0.lock().unwrap(), vec![payload.len()]);
+    }
+
+    /// Refuses everything
+    struct Refuser;
+
+    impl RpcAdmission for Refuser {
+        fn admit(&self, _: &NodeId, _: u32, _: usize, _: usize) -> bool {
+            false
+        }
+
+        fn charge(&self, _: &NodeId, _: usize) {}
+    }
+
+    #[test]
+    fn an_admission_refusal_is_not_a_pre_handler_rejection() {
+        let context = RequestContext::new(
+            0,
+            NodeId::default(),
+            Box::new(MockCommsProvider),
+            Some(Arc::new(Refuser)),
+        );
+        let payload = Bytes::from(prost::Message::encode_to_vec(&Leaves { leaves: vec![Leaf {}] }));
+        let err = Request::with_context(context, 1.into(), payload)
+            .decode_with_max_items::<Leaves>(1)
+            .unwrap_err();
+        assert!(err.is_busy(), "{err}");
+        assert!(!err.is_rejected_before_handler());
     }
 
     fn to_proto(resp: &RpcResponse) -> proto::rpc::RpcResponse {
