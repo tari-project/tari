@@ -694,7 +694,8 @@ mod test {
         // replace
         let custom_value = MicroMinotari(6000);
         let covenant = crate::covenant!(identity()).unwrap();
-        let custom_output = TestParams::new(&alice_key_manager)
+        let custom_memo = MemoField::new_open(b"custom output".to_vec(), TxType::PaymentToOther).unwrap();
+        let mut custom_output = TestParams::new(&alice_key_manager)
             .create_output(
                 UtxoTestParams {
                     value: custom_value,
@@ -702,6 +703,7 @@ mod test {
                     covenant: covenant.clone(),
                     // A floor equal to the amount is shown and warned about, not refused
                     minimum_value_promise: custom_value,
+                    payment_id: custom_memo.clone(),
                     ..Default::default()
                 },
                 &alice_view_key_manager,
@@ -713,6 +715,23 @@ mod test {
             "the output must carry a real signature, or the builder takes its placeholder branch"
         );
         let custom_sender_offset = alice_view_key_manager.get_random_key(None, None).unwrap();
+        // Encrypted data that disagrees with the shown amount and memo, which the signer must not publish
+        let stale_encrypted_data = alice_view_key_manager
+            .encrypt_data_for_recovery(
+                custom_output.commitment_mask_key_id(),
+                None,
+                1,
+                MemoField::new_open(b"not shown".to_vec(), TxType::PaymentToOther).unwrap(),
+            )
+            .unwrap();
+        custom_output
+            .change_encrypted_data(
+                stale_encrypted_data.clone(),
+                &custom_sender_offset.key_id,
+                custom_memo.clone(),
+                &alice_view_key_manager,
+            )
+            .unwrap();
         tx_builder
             .with_output(custom_output, custom_sender_offset.key_id, None)
             .unwrap();
@@ -753,6 +772,7 @@ mod test {
         )
         .unwrap();
         assert_eq!(init.info.outputs.len(), 1);
+        assert_eq!(init.info.outputs[0].encrypted_data(), &stale_encrypted_data);
 
         // The summary the operator approves must account for the custom output and show its covenant
         let summary = PayloadSummary::from_one_sided(init.clone());
@@ -805,6 +825,30 @@ mod test {
             1,
             "the signed custom output must keep its floor"
         );
+
+        // The summary shows the payload output's memo, so the published output must carry that memo and the shown
+        // amount, not whatever the payload's own encrypted data said
+        let published = signed
+            .signed_transaction
+            .transaction
+            .body
+            .outputs()
+            .iter()
+            .find(|o| o.covenant == covenant)
+            .unwrap();
+        assert_ne!(published.encrypted_data(), &stale_encrypted_data);
+        let (_, value, memo, _) = alice_key_manager
+            .try_output_key_recovery(
+                published.commitment(),
+                published.encrypted_data(),
+                &published.sender_offset_public_key,
+            )
+            .unwrap()
+            .expect("the custom output must be recoverable");
+        assert_eq!(value, custom_value);
+        let mut expected_memo = custom_memo.clone();
+        expected_memo.set_fee(signed.signed_transaction.transaction.body.kernels()[0].fee);
+        assert_eq!(memo, expected_memo);
 
         let tx = signed.signed_transaction.transaction.clone();
         // recipient + custom output + change

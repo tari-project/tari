@@ -856,10 +856,10 @@ impl WalletOutput {
             // Replaced by the signer before the output is signed
             sender_offset_public_key: _sender_offset_public_key,
             metadata_signature: _metadata_signature,
-            // Commit to and prove the shown amount and floor
+            // Taken as supplied; one that doesn't match the shown amount and floor makes the transaction invalid
             commitment: _commitment,
             range_proof: _range_proof,
-            // The recipient's encrypted value, mask and memo; the memo is shown
+            // Rebuilt by the signer from the shown amount and memo
             encrypted_data: _encrypted_data,
             // Only used when this output is later spent
             input_data: _input_data,
