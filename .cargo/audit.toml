@@ -15,4 +15,20 @@ ignore = [
     # test harness. Last reviewed 2026-10-27; remove once `pgp` and `k256` move off `elliptic-curve` 0.13.
     "RUSTSEC-2026-0387",
 
+    # RUSTSEC-2026-0620 (scalar multiplication arithmetic bug in the `curve25519-dalek` x86_64 AVX-512 IFMA backend,
+    # patched only in >= 5.1.0; no patched 4.x release exists). The 5.x line used by `tari_crypto` and
+    # `tari_bulletproofs_plus` is on 5.1.0 in `Cargo.lock` and `minotari_ledger_wallet/comms_testing/Cargo.lock`,
+    # and `deny.toml` (`[bans] deny`) blocks `< 5.1.0` on the >= 4.2.0 / 5.x range where `rustc >= 1.89` can select
+    # AVX-512 on stable builds (such as `-C target-cpu=native` on Ice Lake+ or Zen 4+). `curve25519-dalek` 4.1.3
+    # remains in the root `Cargo.lock` transitively via `ed25519-dalek` 2.2, `monero` 0.21, `pgp` 0.19, `snow` 0.9
+    # and `x25519-dalek` 2.0 (none of those release lines depend on `curve25519-dalek` 5.x yet), and in the
+    # excluded `minotari_ledger_wallet/wallet/Cargo.lock` because `ledger_device_sdk` 1.35.0's `LedgerRng` uses
+    # `rand_core` 0.6 (`curve25519-dalek` 5.x moved to `rand_core` 0.10). In 4.1.3 the AVX-512 IFMA backend is
+    # compiled only under its `cfg(nightly)` build-script gate on `x86_64` (`avx512ifma` + `avx512vl`): the root
+    # workspace builds on stable Rust (and `x25519-dalek`'s x-only Montgomery multiplication is unaffected
+    # regardless), while `minotari_ledger_wallet/wallet` builds on nightly only for 32-bit ARM Ledger BOLOS targets
+    # where the `x86_64` AVX-512 backend does not exist. Last reviewed 2026-12-19; remove once those transitive
+    # dependencies and `ledger_device_sdk` move to `curve25519-dalek` >= 5.1.0.
+    "RUSTSEC-2026-0620",
+
 ]
