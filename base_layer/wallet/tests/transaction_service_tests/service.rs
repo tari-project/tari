@@ -2521,63 +2521,96 @@ async fn new_base_node_tip_moves_locked_transactions_to_confirmed() {
         None,
     )
     .await;
-    let mut tx = create_mock_completed_transaction(
-        TariAddress::default(),
-        TariAddress::default(),
-        MicroMinotari::from(100),
-        TransactionDirection::Inbound,
-        "locked",
-    );
-    let tx_id = tx.tx_id;
-    tx.status = LegacyTransactionStatus::MinedConfirmedLocked;
-    tx.mined_height = Some(10);
-    tx.lock_height = 100;
-    ts_interface
-        .ts_db
-        .write(WriteOperation::Insert(DbKeyValuePair::CompletedTransaction(
-            tx_id,
-            Box::new(tx),
-        )))
-        .unwrap();
+    let mut tx_ids = Vec::new();
+    for status in [
+        LegacyTransactionStatus::MinedConfirmedLocked,
+        LegacyTransactionStatus::CoinbaseConfirmedLocked,
+    ] {
+        let mut tx = create_mock_completed_transaction(
+            TariAddress::default(),
+            TariAddress::default(),
+            MicroMinotari::from(100),
+            TransactionDirection::Inbound,
+            "locked",
+        );
+        tx_ids.push(tx.tx_id);
+        tx.status = status;
+        tx.mined_height = Some(10);
+        tx.lock_height = 100;
+        ts_interface
+            .ts_db
+            .write(WriteOperation::Insert(DbKeyValuePair::CompletedTransaction(
+                tx.tx_id,
+                Box::new(tx),
+            )))
+            .unwrap();
+    }
+    let (mined_id, coinbase_id) = (tx_ids[0], tx_ids[1]);
+    let mut handle = ts_interface.transaction_service_handle.clone();
+    let mut statuses = async || {
+        let mut statuses = Vec::new();
+        for tx_id in [mined_id, coinbase_id] {
+            let tx = handle.get_completed_transaction(tx_id).await.unwrap();
+            statuses.push(tx.status);
+        }
+        statuses
+    };
     // The round trip also waits for the service to subscribe to base node events.
-    let tx = ts_interface
-        .transaction_service_handle
-        .get_completed_transaction(tx_id)
-        .await
-        .unwrap();
-    assert_eq!(tx.status, LegacyTransactionStatus::MinedConfirmedLocked);
+    let locked = vec![
+        LegacyTransactionStatus::MinedConfirmedLocked,
+        LegacyTransactionStatus::CoinbaseConfirmedLocked,
+    ];
+    assert_eq!(statuses().await, locked);
 
     let mut event_stream = ts_interface.transaction_service_handle.get_event_stream();
-    ts_interface
-        .base_node_service_event_publisher
-        .send(Arc::new(BaseNodeEvent::BaseNodeStateChanged(BaseNodeState {
+    let new_tip = |is_synced| {
+        Arc::new(BaseNodeEvent::BaseNodeStateChanged(BaseNodeState {
             chain_metadata: Some(
                 ChainMetadata::new(100, HashOutput::zero(), 0, 0, 1.into(), EpochTime::now().as_u64()).unwrap(),
             ),
-            is_synced: Some(true),
+            is_synced,
             updated: None,
             latency: None,
-        })))
-        .unwrap();
+        }))
+    };
+    // A tip from a node that is not synced is ignored; if it were used, the synced event below at the same height
+    // would be skipped.
+    for is_synced in [Some(false), None] {
+        ts_interface
+            .base_node_service_event_publisher
+            .send(new_tip(is_synced))
+            .unwrap();
+    }
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(statuses().await, locked);
 
+    ts_interface
+        .base_node_service_event_publisher
+        .send(new_tip(Some(true)))
+        .unwrap();
     let delay = sleep(Duration::from_secs(30));
     tokio::pin!(delay);
+    let mut coinbase_confirmed = false;
     loop {
         tokio::select! {
             event = event_stream.recv() => {
-                if matches!(*event.unwrap(), TransactionEvent::TransactionValidationStateChanged { faux: false, .. }) {
-                    break;
+                match *event.unwrap() {
+                    TransactionEvent::DetectedTransactionConfirmed { tx_id, is_valid: true } => {
+                        assert_eq!(tx_id, coinbase_id);
+                        coinbase_confirmed = true;
+                    },
+                    TransactionEvent::TransactionValidationStateChanged { faux: false, .. } => break,
+                    _ => {},
                 }
             },
             () = &mut delay => panic!("no state change event after the new tip"),
         }
     }
-    let tx = ts_interface
-        .transaction_service_handle
-        .get_completed_transaction(tx_id)
-        .await
-        .unwrap();
-    assert_eq!(tx.status, LegacyTransactionStatus::MinedConfirmed);
+    assert!(coinbase_confirmed);
+    assert_eq!(statuses().await, vec![
+        LegacyTransactionStatus::MinedConfirmed,
+        LegacyTransactionStatus::CoinbaseConfirmed
+    ]);
 }
 
 #[tokio::test]

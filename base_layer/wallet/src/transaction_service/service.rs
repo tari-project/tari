@@ -2001,7 +2001,8 @@ where
                 );
                 self.base_node_chain_metadata = state.chain_metadata;
                 self.base_node_is_synced = state.is_synced;
-                if let Some(tip) = tip {
+                // A syncing node reports a stale tip, which would relock confirmed transactions.
+                if let (Some(tip), Some(true)) = (tip, state.is_synced) {
                     self.check_lock_height_status(tip);
                 }
             },
@@ -2013,21 +2014,24 @@ where
             return;
         }
         match self.db.check_lock_height_status(tip) {
-            Ok(changed) => {
+            Ok((changed, unlocked_detected)) => {
                 self.last_lock_height_check_tip = Some(tip);
-                if changed > 0 {
-                    let _size = self
-                        .event_publisher
-                        .send(Arc::new(TransactionEvent::TransactionValidationStateChanged {
+                let events = unlocked_detected
+                    .into_iter()
+                    .map(|tx_id| TransactionEvent::DetectedTransactionConfirmed { tx_id, is_valid: true })
+                    .chain(
+                        (changed > 0).then(|| TransactionEvent::TransactionValidationStateChanged {
                             faux: false,
                             id: OperationId::new_random(),
-                        }))
-                        .inspect_err(|e| {
-                            trace!(
-                                target: LOG_TARGET,
-                                "Error sending event, usually because there are no subscribers: {e:?}"
-                            );
-                        });
+                        }),
+                    );
+                for event in events {
+                    let _size = self.event_publisher.send(Arc::new(event)).inspect_err(|e| {
+                        trace!(
+                            target: LOG_TARGET,
+                            "Error sending event, usually because there are no subscribers: {e:?}"
+                        );
+                    });
                 }
             },
             Err(e) => warn!(target: LOG_TARGET, "Failed to check lock height status at tip {tip}: {e}"),
