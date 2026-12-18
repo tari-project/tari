@@ -4782,6 +4782,7 @@ dependencies = [
  "tari_service_framework",
  "tari_shutdown",
  "tari_utilities",
+ "tempfile",
  "tokio",
 ]
 

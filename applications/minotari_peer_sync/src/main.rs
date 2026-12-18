@@ -48,7 +48,7 @@ use futures::{StreamExt, future, stream};
 use log::*;
 use minotari_app_utilities::{
     consts,
-    identity_management::{load_tor_identity, setup_node_identity},
+    identity_management::{load_from_json, load_tor_identity, setup_node_identity},
     utilities::setup_runtime,
 };
 use tari_common::{
@@ -82,6 +82,7 @@ use tari_comms_dht::{
     event::DhtEvent,
 };
 use tari_p2p::{
+    TransportConfig,
     TransportType,
     comms_connector::InboundDomainConnector,
     initialization::{P2pInitializer, spawn_comms_using_transport},
@@ -650,8 +651,14 @@ async fn start_comms(
     shutdown_signal: tari_shutdown::ShutdownSignal,
 ) -> Result<(CommsNode, BootstrapWaiter), ExitError> {
     let mut p2p_config = config.base_node.p2p.clone();
-    if cli.use_node_identity && p2p_config.transport.transport_type.uses_tor_hidden_service() {
-        p2p_config.transport.tor.identity = load_tor_identity(&config.base_node.tor_identity_file, false)?;
+    if cli.use_node_identity {
+        let tor_identity_file = &config.base_node.tor_identity_file;
+        if p2p_config.transport.transport_type.uses_tor_hidden_service() {
+            p2p_config.transport.tor.identity = load_tor_identity(tor_identity_file, false)?;
+        }
+        let identity_file = &config.base_node.identity_file;
+        let node_addresses = addresses_to_check(p2p_config.transport.transport_type, &node_identity, identity_file)?;
+        check_node_onion(&p2p_config.transport, node_addresses, identity_file, tor_identity_file)?;
     }
 
     let user_agent = cli
@@ -693,6 +700,118 @@ async fn start_comms(
         .map_err(|e| e.to_exit_error())?;
 
     Ok((comms, bootstrap))
+}
+
+/// The node addresses `check_node_onion` checks. Under TCP the loaded identity has already had its onion stripped, so
+/// this reads the stored claim. Otherwise it is the in-memory claim this process advertises, so a rotation saved after
+/// it was loaded is caught rather than passing on the newer file.
+fn addresses_to_check(
+    transport_type: TransportType,
+    node_identity: &NodeIdentity,
+    identity_file: &Path,
+) -> Result<Vec<Multiaddr>, ExitError> {
+    if transport_type != TransportType::Tcp {
+        return Ok(node_identity.public_addresses());
+    }
+    let stored = load_from_json::<_, NodeIdentity>(identity_file, false).map_err(|e| {
+        ExitError::new(
+            ExitCode::ConfigError,
+            format!(
+                "Could not read the base node identity at {}: {e}",
+                identity_file.display()
+            ),
+        )
+    })?;
+    // A missing or different file would hide the onion the loaded identity had, so fail closed.
+    match stored {
+        Some(stored) if stored.public_key() == node_identity.public_key() => Ok(stored.public_addresses()),
+        Some(_) => Err(ExitError::new(
+            ExitCode::ConfigError,
+            format!(
+                "The base node identity at {} changed after it was loaded, so its onion could not be checked",
+                identity_file.display()
+            ),
+        )),
+        None => Err(ExitError::new(
+            ExitCode::ConfigError,
+            format!(
+                "The base node identity at {} disappeared before its onion could be checked",
+                identity_file.display()
+            ),
+        )),
+    }
+}
+
+/// Over a Tor hidden-service transport, refuses unless the node's onion addresses are exactly the one Tor will
+/// host: otherwise this process would serve an onion that does not match the address in the node's signed claim. Over
+/// plain TCP, refuses if the node has a stored onion, which the TCP load strips and re-signs without, so peers would
+/// drop it from the node's claim.
+fn check_node_onion(
+    transport: &TransportConfig,
+    stored_addresses: Vec<Multiaddr>,
+    identity_file: &Path,
+    tor_identity_file: &Path,
+) -> Result<(), ExitError> {
+    let stored: Vec<Multiaddr> = stored_addresses
+        .into_iter()
+        .filter(|addr| addr.iter().any(|p| matches!(p, Protocol::Onion3(_))))
+        .collect();
+    if transport.transport_type == TransportType::Tcp && !stored.is_empty() {
+        return Err(ExitError::new(
+            ExitCode::ConfigError,
+            format!(
+                "--use-node-identity over TCP would re-sign the base node identity at {} without its onion address \
+                 {}, removing it from peers; use the base node's Tor transport instead",
+                identity_file.display(),
+                stored.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+            ),
+        ));
+    }
+    if !transport.transport_type.uses_tor_hidden_service() {
+        return Ok(());
+    }
+    let Some(tor_identity) = &transport.tor.identity else {
+        return Err(ExitError::new(
+            ExitCode::ConfigError,
+            format!(
+                "--use-node-identity over Tor needs the base node's Tor identity at {}; start the base node first so \
+                 it creates one",
+                tor_identity_file.display()
+            ),
+        ));
+    };
+    // Tor hosts on the configured port, not the one saved in the Tor identity.
+    let onion_port = transport.tor.onion_port.get();
+    let hosted: Multiaddr = format!("/onion3/{}:{onion_port}", tor_identity.service_id)
+        .parse()
+        .map_err(|e| {
+            ExitError::new(
+                ExitCode::ConfigError,
+                format!(
+                    "Invalid onion address in Tor identity at {}: {e}",
+                    tor_identity_file.display()
+                ),
+            )
+        })?;
+    if stored == [hosted] {
+        return Ok(());
+    }
+    let stored = if stored.is_empty() {
+        "no onion address".to_string()
+    } else {
+        stored.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+    };
+    Err(ExitError::new(
+        ExitCode::ConfigError,
+        format!(
+            "The base node identity at {} advertises {stored}, which does not match its Tor identity at {} on the \
+             configured onion port {onion_port}; make sure the onion port matches the base node's, and start the base \
+             node so it updates its identity first or, if the identity file is read-only or mounted as a single file, \
+             make it writable so the base node can save its new onion",
+            identity_file.display(),
+            tor_identity_file.display()
+        ),
+    ))
 }
 
 /// The listener binds asynchronously, and if it fails the connection manager exits without dialing anything. Waiting
@@ -1688,8 +1807,153 @@ mod test {
         peer_manager::{Peer, PeerFeatures, PeerFlags},
     };
 
-    use super::{DialOutcome, Report, Sanitized, escape_untrusted, generalize_failure};
+    use super::{
+        DialOutcome,
+        Multiaddr,
+        Report,
+        Sanitized,
+        addresses_to_check,
+        check_node_onion,
+        escape_untrusted,
+        generalize_failure,
+    };
     use crate::{cli::Cli, config::PeerSyncConfig};
+
+    #[test]
+    fn tcp_checks_the_stored_onion_the_load_strips() {
+        use minotari_app_utilities::identity_management::{save_as_json, setup_node_identity};
+        use tari_p2p::{TransportConfig, TransportType};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base_node_id.json");
+        let onion: Multiaddr = "/onion3/vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd:18141"
+            .parse()
+            .unwrap();
+        let stored = NodeIdentity::random_multiple_addresses(
+            &mut rand::rng(),
+            vec![onion.clone()],
+            PeerFeatures::COMMUNICATION_NODE,
+        );
+        save_as_json(&path, &stored).unwrap();
+
+        let loaded = setup_node_identity(
+            &path,
+            Vec::new(),
+            false,
+            PeerFeatures::COMMUNICATION_NODE,
+            TransportType::Tcp,
+            false,
+        )
+        .unwrap();
+        assert!(loaded.public_addresses().is_empty(), "the TCP load strips the onion");
+
+        let addresses = addresses_to_check(TransportType::Tcp, &loaded, &path).unwrap();
+        assert_eq!(addresses, vec![onion]);
+        let transport = TransportConfig {
+            transport_type: TransportType::Tcp,
+            ..Default::default()
+        };
+        let err = check_node_onion(&transport, addresses, &path, &path).unwrap_err();
+        assert!(matches!(err.exit_code, tari_common::exit_codes::ExitCode::ConfigError));
+        // Over Tor the in-memory claim is what is checked.
+        assert!(
+            addresses_to_check(TransportType::Tor, &loaded, &path)
+                .unwrap()
+                .is_empty()
+        );
+
+        // A file swapped for another identity, or removed, after the load fails closed.
+        let other =
+            NodeIdentity::random_multiple_addresses(&mut rand::rng(), Vec::new(), PeerFeatures::COMMUNICATION_NODE);
+        save_as_json(&path, &other).unwrap();
+        let err = addresses_to_check(TransportType::Tcp, &loaded, &path).unwrap_err();
+        assert!(matches!(err.exit_code, tari_common::exit_codes::ExitCode::ConfigError));
+        std::fs::remove_file(&path).unwrap();
+        let err = addresses_to_check(TransportType::Tcp, &loaded, &path).unwrap_err();
+        assert!(matches!(err.exit_code, tari_common::exit_codes::ExitCode::ConfigError));
+    }
+
+    #[test]
+    fn check_node_onion_refuses_unless_the_node_advertises_the_hosted_onion() {
+        use std::path::Path;
+
+        use tari_common::exit_codes::{ExitCode, ExitError};
+        use tari_comms::tor::{PrivateKey, TorIdentity};
+        use tari_p2p::{TransportConfig, TransportType};
+
+        let addr = |s: &str| s.parse::<Multiaddr>().unwrap();
+        let tcp = addr("/ip4/127.0.0.1/tcp/18189");
+        let hosted = addr("/onion3/vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd:18141");
+        let old = addr("/onion3/pd6sf3mqkkkfrn4rk5odgcr2j5sn7m523a4tt7pzy5hrdvhafdgn7ydt:18141");
+        let tor_identity = TorIdentity {
+            private_key: PrivateKey::Ed25519V3("key".to_string()),
+            service_id: "vww6ybal4bd7szmgncyruucpgfkqahzddi37ktceo3ah7ngmcopnpyyd".to_string(),
+            // Never the hosted port: Tor hosts on the configured one.
+            onion_port: 1,
+        };
+        let check = |transport_type, identity: Option<&TorIdentity>, onion_port: u16, addresses: Vec<Multiaddr>| {
+            let mut transport = TransportConfig {
+                transport_type,
+                ..Default::default()
+            };
+            transport.tor.identity = identity.cloned();
+            transport.tor.onion_port = onion_port.try_into().unwrap();
+            check_node_onion(&transport, addresses, Path::new("id.json"), Path::new("tor.json"))
+        };
+        let is_config_error =
+            |res: Result<(), ExitError>| matches!(res, Err(e) if matches!(e.exit_code, ExitCode::ConfigError));
+
+        // No Tor identity.
+        assert!(is_config_error(check(TransportType::Tor, None, 18141, vec![
+            hosted.clone()
+        ])));
+        // Stale onion only, and the hosted onion alongside a stale one.
+        assert!(is_config_error(check(
+            TransportType::Tor,
+            Some(&tor_identity),
+            18141,
+            vec![tcp.clone(), old.clone()]
+        )));
+        assert!(is_config_error(check(
+            TransportType::Tor,
+            Some(&tor_identity),
+            18141,
+            vec![hosted.clone(), old]
+        )));
+        // No onion advertised at all, also under a mixed transport.
+        assert!(is_config_error(check(
+            TransportType::Tor,
+            Some(&tor_identity),
+            18141,
+            vec![tcp.clone()]
+        )));
+        assert!(is_config_error(check(
+            TransportType::TcpTor,
+            Some(&tor_identity),
+            18141,
+            vec![tcp.clone()]
+        )));
+        // A configured port that differs from the node's claim.
+        assert!(is_config_error(check(
+            TransportType::Tor,
+            Some(&tor_identity),
+            18142,
+            vec![hosted.clone()]
+        )));
+        check(TransportType::Tor, Some(&tor_identity), 18141, vec![
+            tcp.clone(),
+            hosted.clone(),
+        ])
+        .unwrap();
+        // Over TCP a stored onion would be stripped from the node's claim.
+        assert!(is_config_error(check(TransportType::Tcp, None, 18141, vec![
+            tcp.clone(),
+            hosted.clone()
+        ])));
+        check(TransportType::Tcp, None, 18141, vec![tcp.clone()]).unwrap();
+        // SOCKS5 never strips stored onions.
+        check(TransportType::Socks5, None, 18141, vec![tcp, hosted]).unwrap();
+    }
 
     fn empty_report() -> Report {
         let cli = Cli::parse_from(["minotari_peer_sync"]);
