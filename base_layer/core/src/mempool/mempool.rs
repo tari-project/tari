@@ -463,10 +463,11 @@ impl Mempool {
             let checks = run_height_checks(to_check, height, prev_hash).await?;
             let found = checks.failed.len().saturating_add(checks.not_yet_valid.len());
             let to_reinsert = retrieved.transactions_to_remove_and_insert.clone();
+            let reevaluated = !to_reinsert.is_empty();
             self.record_template_checks(generation, checks, prev_hash, to_reinsert, &mut filter, &mut totals)
                 .await?;
 
-            if last_pass || found == 0 {
+            if last_pass || (found == 0 && !reevaluated) {
                 if totals.dropped > 0 || !filter.excluded.is_empty() {
                     info!(
                         target: LOG_TARGET,
@@ -1148,10 +1149,13 @@ mod test {
             let max_weight = create_consensus_rules()
                 .consensus_constants(height)
                 .max_block_transaction_weight();
-            mempool.retrieve(max_weight, height, *block4.hash()).await.unwrap();
+            let retrieved = mempool.retrieve(max_weight, height, *block4.hash()).await.unwrap();
 
             assert_eq!(status(&mempool, &tx_2).await, TxStorageResponse::UnconfirmedPool);
             assert_eq!(status(&mempool, &tx_3).await, TxStorageResponse::UnconfirmedPool);
+            assert_eq!(retrieved.len(), 2);
+            assert!(retrieved.contains(&tx_2));
+            assert!(retrieved.contains(&tx_3));
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
