@@ -63,7 +63,7 @@ use tari_common::{
     configuration::bootstrap::{ApplicationType, grpc_default_port},
     exit_codes::{ExitCode, ExitError},
 };
-use tari_common_types::grpc_authentication::GrpcAuthentication;
+use tari_common_types::grpc_authentication::GrpcCredential;
 use tari_comms::{NodeIdentity, multiaddr::Multiaddr, utils::multiaddr::multiaddr_to_socketaddr};
 use tari_core::base_node::{StateMachineHandle, state_machine_service::states::StatusInfo};
 use tari_shutdown::{Shutdown, ShutdownSignal};
@@ -159,12 +159,12 @@ pub async fn run_base_node_with_cli(
     let (readiness_grpc_server, readiness_handler) = ReadinessGrpcServer::new();
     let readiness_grpc_shutdown = Shutdown::new();
     let mut readiness_task: Option<JoinHandle<Result<(), anyhow::Error>>> = None;
-    if let Some((grpc_address, auth, tls_identity)) = &grpc_params {
+    if let Some((grpc_address, credentials, tls_identity)) = &grpc_params {
         if config.base_node.grpc_readiness_enabled {
             readiness_task = Some(task::spawn(run_grpc(
                 readiness_grpc_server,
                 grpc_address.clone(),
-                auth.clone(),
+                credentials.clone(),
                 tls_identity.clone(),
                 None,
                 readiness_grpc_shutdown.to_signal(),
@@ -237,14 +237,14 @@ pub async fn run_base_node_with_cli(
     // Go, GRPC, go go
     let grpc = grpc::base_node_grpc_server::BaseNodeGrpcServer::from_base_node_context(&ctx, config.base_node.clone());
 
-    if let Some((grpc_address, auth, tls_identity)) = grpc_params {
+    if let Some((grpc_address, credentials, tls_identity)) = grpc_params {
         // Spawn the main gRPC server and keep its handle so a bind failure (e.g. EADDRINUSE)
         // is surfaced as a fatal startup error rather than silently disabling gRPC for the
         // lifetime of the process.
         let grpc_handle = task::spawn(run_grpc(
             grpc,
             grpc_address.clone(),
-            auth.clone(),
+            credentials.clone(),
             tls_identity,
             Some(ctx.state_machine()),
             shutdown.to_signal(),
@@ -359,7 +359,7 @@ pub async fn run_base_node_with_cli(
 async fn run_grpc<T: tari_rpc::base_node_server::BaseNode>(
     grpc: T,
     grpc_address: Multiaddr,
-    auth_config: GrpcAuthentication,
+    credentials: Vec<GrpcCredential>,
     tls_identity: Option<Identity>,
     health_state_machine: Option<StateMachineHandle>,
     interrupt_signal: ShutdownSignal,
@@ -367,7 +367,7 @@ async fn run_grpc<T: tari_rpc::base_node_server::BaseNode>(
     info!(target: LOG_TARGET, "Starting GRPC on {grpc_address}");
 
     let grpc_address = multiaddr_to_socketaddr(&grpc_address)?;
-    let auth = ServerAuthenticationInterceptor::new(auth_config)
+    let auth = ServerAuthenticationInterceptor::from_credentials(credentials)
         .ok_or(anyhow::anyhow!("Unable to prepare server gRPC authentication"))?;
 
     let sized_server = minotari_app_grpc::tari_rpc::base_node_server::BaseNodeServer::new(grpc)
@@ -469,17 +469,17 @@ fn is_grpc_health_serving(status: &StatusInfo) -> bool {
 /// Prepares the parameters required to call the `run_grpc` function
 async fn prepare_grpc_params(
     config: &ApplicationConfig,
-) -> Result<(Multiaddr, GrpcAuthentication, Option<Identity>), ExitError> {
+) -> Result<(Multiaddr, Vec<GrpcCredential>, Option<Identity>), ExitError> {
     let grpc_address = config.base_node.grpc_address.clone().unwrap_or_else(|| {
         let port = grpc_default_port(ApplicationType::BaseNode, config.base_node.network);
         format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap()
     });
 
-    let auth = config.base_node.grpc_authentication.clone();
-    if let Some(warning) = minotari_app_grpc::tls::validate_grpc_auth_transport(
+    let credentials = config.base_node.effective_grpc_credentials();
+    if let Some(warning) = minotari_app_grpc::tls::validate_grpc_credentials_transport(
         &grpc_address,
         config.base_node.grpc_tls_enabled,
-        &auth,
+        &credentials,
         config.base_node.grpc_require_secure_auth,
     )
     .map_err(|e| ExitError::new(ExitCode::ConfigError, e))?
@@ -495,7 +495,7 @@ async fn prepare_grpc_params(
             .map_err(|e| ExitError::new(ExitCode::TlsConfigurationError, e.to_string()))?;
     }
 
-    Ok((grpc_address, auth, tls_identity))
+    Ok((grpc_address, credentials, tls_identity))
 }
 
 #[cfg(test)]
@@ -739,5 +739,27 @@ mod tests {
             !outcome.closed_by_server,
             "server closed a connection that acks keepalive PINGs"
         );
+    }
+
+    #[tokio::test]
+    async fn prepare_grpc_params_warns_and_refuses_plaintext_grpc_credentials_on_non_loopback() {
+        use tari_common::exit_codes::ExitCode;
+        use tari_common_types::grpc_authentication::{GrpcAuthentication, GrpcCredential};
+
+        let mut cfg = super::ApplicationConfig::default();
+        cfg.base_node.grpc_enabled = true;
+        cfg.base_node.grpc_address = Some("/ip4/0.0.0.0/tcp/18142".parse().unwrap());
+        cfg.base_node.grpc_tls_enabled = false;
+        cfg.base_node.grpc_authentication = GrpcAuthentication::None;
+        cfg.base_node.grpc_credentials = vec![GrpcCredential::new("admin", "secret")];
+        cfg.base_node.grpc_require_secure_auth = false;
+
+        let (_addr, creds, _tls) = super::prepare_grpc_params(&cfg).await.unwrap();
+        assert_eq!(creds.len(), 1);
+
+        cfg.base_node.grpc_require_secure_auth = true;
+        let err = super::prepare_grpc_params(&cfg).await.unwrap_err();
+        assert!(matches!(err.exit_code, ExitCode::ConfigError));
+        assert!(err.details.unwrap_or_default().contains("cleartext"));
     }
 }

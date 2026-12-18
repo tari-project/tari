@@ -186,8 +186,12 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   responsible for the confidentiality of the config directory.
 - **What that means:** An authenticated wallet gRPC client can spend funds, and can release the inputs locked by a
   prepared offline-signing payload with `CancelTransaction`. An authenticated base node gRPC client
-  can call every enabled method, including expensive ones. Loopback gRPC listeners (`127.0.0.1`, `::1`, `localhost`)
-  are exempt from the plaintext Basic authentication check and rely on local host isolation. Because the local CA
+  can call every enabled method, including expensive ones. Every entry in `grpc_credentials` grants the same full
+  access to the enabled methods. When two or more credentials are configured and multiple clients share a non-loopback
+  source IP (such as behind NAT or a Docker bridge), repeated authentication failures on one username can keep a
+  healthy client on another username backed off until the failure window expires, because per-IP backoff only clears on
+  login when every failure in the window targeted that same username. Loopback gRPC listeners (`127.0.0.1`, `::1`,
+  `localhost`) are exempt from the plaintext Basic authentication check and rely on local host isolation. Because the local CA
   certificate has no name constraints, anyone who reads `node_ca.key` or `wallet_ca.key` from the config directory can
   mint leaf certificates accepted by any client that pins `node_ca.pem` or `wallet_ca.pem`. Running
   `create-tls-certs --renew-leaf` only rotates the leaf certificate and key (`server.pem` / `server.key`) under the same
