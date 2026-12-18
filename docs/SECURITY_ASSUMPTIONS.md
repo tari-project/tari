@@ -272,30 +272,44 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   blocks and transactions, transfers, atomic swaps, coin splits, claims and refunds) are exposed only when the
   operator starts the server with control operations enabled (`control_enabled`). The operator is responsible for
   who can talk to the server's stdio and for deciding whether to enable control operations.
-- **What that means:** With control operations enabled, the agent can submit blocks and transactions through the
-  node, and can move wallet funds, without a per-call human confirmation (the wallet server refuses to start with
-  `require_confirmation` and control operations both set). The agent may be prompt-injected, including by text
-  that reaches it through tool results. Text that comes from upstream (gRPC error messages, peer user agents, ban
-  reasons, addresses and protocols, wallet failure messages) is cleaned of control and invisible format characters,
-  capped in length, and quoted or labelled as untrusted (`upstream: "..."`, `untrusted_peer_claims`); it is not
-  neutralised and can still carry instructions. On the wallet side, the damage is limited by a cumulative spend
-  budget per server process (default 1,000,000 Tari) and a `fee_per_gram` ceiling (default 10,000 µT/g) on every
-  fund-moving call, both configurable. Transfers, atomic swaps and coin splits are charged their amount plus an
-  upper-bound estimate of their fee; claims and refunds are charged their fee estimate. A call that fails after funds
-  may have left the wallet is still charged, as is a call the wallet accepts but reports as failed, so failed or
-  unconfirmed attempts can also use up the budget. The budget is held in memory and a server restart resets it. It
-  only limits calls made through the MCP server: an agent or process that can reach the wallet's gRPC interface
-  directly (with the wallet's gRPC credentials if Basic authentication is enabled; see A-GRPC-01), or that can restart
-  the MCP server, can bypass or reset it. The wallet MCP server authenticates to its wallet with Basic credentials when
-  auto-launching (using configured credentials or a per-run generated password) or when credentials are configured
-  (from the environment or a password file; with the defaults and no credentials configured, it still adopts an
-  existing unauthenticated wallet on the configured port), and the node MCP server can authenticate to its base node
-  (Basic credentials from the environment or a password file, and TLS); see A-GRPC-02.
+- **What that means:** With control operations enabled, the agent can submit blocks and transactions through the node,
+  and can move wallet funds, without a per-call human confirmation (the wallet server refuses to start with
+  `require_confirmation` and control operations both set). The agent may be prompt-injected, including by text that
+  reaches it through tool results. Text that comes from upstream (gRPC error messages, peer user agents, ban reasons,
+  addresses and protocols, wallet failure messages) is cleaned of control and invisible format characters, capped in
+  length, and quoted or labelled as untrusted (`upstream: "..."`, `untrusted_peer_claims`); it is not neutralised and
+  can still carry instructions. On the wallet side, the damage is limited by a cumulative spend budget per server
+  process (default 1,000,000 Tari) and a `fee_per_gram` ceiling (default 10,000 µT/g) on every fund-moving call, both
+  configurable. Transfers, atomic swaps and coin splits are charged their amount plus an upper-bound estimate of their
+  fee; claims and refunds are charged their fee estimate. A call that fails after funds may have left the wallet is
+  still charged, as is a call the wallet accepts but reports as failed, so failed or unconfirmed attempts can also use
+  up the budget. The budget is held in memory and a server restart resets it. It only limits calls made through the MCP
+  server: an agent or process that can reach the wallet's gRPC interface directly (with the wallet's gRPC credentials if
+  Basic authentication is enabled; see A-GRPC-01), or that can restart the MCP server, can bypass or reset it. When the
+  wallet MCP server auto-launches a wallet, it connects only to the port that wallet reports, over TLS pinned to a CA
+  generated for that run (the CA stays in memory; the server certificate and key are rewritten owner-only each run to
+  `config/mcp_wallet` under the base path, a dir only the launched wallet uses; with an operator-configured CA nothing
+  is generated and the wallet uses its own files), with Basic credentials generated for that run (never the configured
+  ones, which other clients may know or an earlier run may have sent to an unverified listener), passed to the wallet
+  only through its environment; the launched wallet must also refuse a call without credentials, or it is stopped, and
+  if it exits the MCP server stops rather than reconnect to whatever binds its port next. Its per-request timeout
+  applies only to read-only calls; streams and calls that move funds or change wallet state have none. For a wallet that
+  is already listening or run separately, it uses the configured CA (refused unless the file is owned by the user or
+  root and not writable by group or others; only owner and mode bits are checked, not macOS or Windows ACLs; the pin
+  relies on the wallet's `server.key` being readable only by the wallet's user) and Basic credentials (a failed
+  handshake or authentication is an error, with no plaintext fallback) and refuses plaintext to a non-loopback host
+  unless `allow_insecure` is set. Without a configured CA, the wallet's identity is not verified: with the defaults it
+  adopts an existing unauthenticated wallet on the configured loopback port, and configured Basic credentials are sent
+  unencrypted to whatever holds that port (both with a warning), so any local process that binds the port first is
+  trusted as the wallet. The node MCP server can authenticate to its base node (Basic credentials from the environment
+  or a password file, and TLS); see A-GRPC-02.
 - **Not covered:** Reaching a control tool when control operations are disabled, calling a gRPC method the server does
   not list as a tool, passing a discovered tool arguments its input schema does not accept, moving more than the
-  configured spend budget or paying more than the fee ceiling through the MCP server, and making the server use
-  unbounded memory through upstream data (stream results and peer text must stay bounded). A single request line from
-  the client itself is not yet bounded by the stdio transport.
+  configured spend budget or paying more than the fee ceiling through the MCP server, the wallet MCP server (when it
+  launches the wallet itself) connecting or sending its credentials to anything but that wallet's pinned identity,
+  connecting to a wallet that fails a configured CA or falling back to plaintext when a CA is configured, and making
+  the server use unbounded memory through upstream data (stream results and peer text must stay bounded). A single
+  request line from the client itself is not yet bounded by the stdio transport.
 - **Where:** `applications/minotari_mcp_common`, `applications/minotari_mcp_node`, `applications/minotari_mcp_wallet`.
 - **Recorded:** 2026-11-23.
 

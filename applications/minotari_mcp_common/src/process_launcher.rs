@@ -567,8 +567,10 @@ impl TariProcessLauncher {
 
         args.extend(additional_args);
 
+        // The caller checks readiness itself (the launched wallet may serve TLS only), so a port-0 endpoint skips
+        // the launcher's plaintext health check for any `grpc_address`
         let health_config = HealthCheckConfig {
-            grpc_endpoint: format!("http://{grpc_address}"),
+            grpc_endpoint: "http://127.0.0.1:0".to_string(),
             initial_delay: Duration::from_secs(10), // Wallet takes longer to start
             check_interval: Duration::from_secs(3),
             max_wait_time: Duration::from_secs(180), // Wallet can take up to 3 minutes

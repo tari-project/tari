@@ -64,8 +64,11 @@ pub struct WalletToolRegistry;
 impl WalletToolRegistry {
     /// Create a new wallet tool registry with all available tools
     #[allow(clippy::new_ret_no_self)] // Factory method for registry
+    /// `grpc_client` applies the per-request timeout and serves unary reads; `untimed_client` serves streams and
+    /// every call that moves funds or changes wallet state.
     pub fn new(
         grpc_client: Arc<WalletGrpcClient<Channel>>,
+        untimed_client: Arc<WalletGrpcClient<Channel>>,
         control_enabled: bool,
         limits: Arc<SpendLimits>,
     ) -> ToolRegistry {
@@ -84,8 +87,8 @@ impl WalletToolRegistry {
 
         // Transaction tools (read-only)
         registry.register(Box::new(GetTransactionInfoTool::new(grpc_client.clone())));
-        registry.register(Box::new(GetCompletedTransactionsTool::new(grpc_client.clone())));
-        registry.register(Box::new(TransactionAnalysisTool::new(grpc_client.clone())));
+        registry.register(Box::new(GetCompletedTransactionsTool::new(untimed_client.clone())));
+        registry.register(Box::new(TransactionAnalysisTool::new(untimed_client.clone())));
 
         // Address tools
         registry.register(Box::new(GetAddressTool::new(grpc_client.clone())));
@@ -100,21 +103,24 @@ impl WalletToolRegistry {
         // Control tools (only if control operations are enabled)
         if control_enabled {
             // Transaction control tools
-            registry.register(Box::new(SimpleTransferTool::new(grpc_client.clone())));
-            registry.register(Box::new(TransferTool::new(grpc_client.clone(), limits.clone())));
-            registry.register(Box::new(CoinSplitTool::new(grpc_client.clone(), limits.clone())));
-            registry.register(Box::new(CancelTransactionTool::new(grpc_client.clone())));
+            registry.register(Box::new(SimpleTransferTool::new(untimed_client.clone())));
+            registry.register(Box::new(TransferTool::new(untimed_client.clone(), limits.clone())));
+            registry.register(Box::new(CoinSplitTool::new(untimed_client.clone(), limits.clone())));
+            registry.register(Box::new(CancelTransactionTool::new(untimed_client.clone())));
 
             // Atomic swap control tools
             registry.register(Box::new(SendShaAtomicSwapTool::new(
-                grpc_client.clone(),
+                untimed_client.clone(),
                 limits.clone(),
             )));
             registry.register(Box::new(ClaimShaAtomicSwapTool::new(
-                grpc_client.clone(),
+                untimed_client.clone(),
                 limits.clone(),
             )));
-            registry.register(Box::new(ClaimHtlcRefundTool::new(grpc_client.clone(), limits.clone())));
+            registry.register(Box::new(ClaimHtlcRefundTool::new(
+                untimed_client.clone(),
+                limits.clone(),
+            )));
         }
 
         registry
