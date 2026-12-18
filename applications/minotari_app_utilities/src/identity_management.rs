@@ -109,7 +109,11 @@ where
         },
         Err(IdentityError::InvalidPermissions) => Err(invalid_permissions_error(
             identity_file.as_ref(),
-            "a new one will be created on next start",
+            if persist {
+                "a new one will be created on next start"
+            } else {
+                "start the base node so it creates a new one"
+            },
         )),
         Err(e @ (IdentityError::HardLinked(_) | IdentityError::WrongOwner { .. })) => {
             let msg = format!(
@@ -513,7 +517,11 @@ pub fn load_tor_identity<P: AsRef<Path>>(path: P, persist: bool) -> Result<Optio
         },
         Err(IdentityError::InvalidPermissions) => Err(invalid_permissions_error(
             path.as_ref(),
-            "a new one, with a new onion address, will be created on next start",
+            if persist {
+                "a new one, with a new onion address, will be created on next start"
+            } else {
+                "start the base node so it creates a new one, with a new onion address"
+            },
         )),
         Err(e) => Err(ExitError::new(
             ExitCode::ConfigError,
@@ -1202,6 +1210,12 @@ mod test {
             details.contains("Move the identity file aside and a new one, with a new onion address"),
             "permission error message must lead with moving the identity file aside: {details}"
         );
+        // A process that never writes the identity cannot recreate it.
+        let details = load_tor_identity(&path, false).unwrap_err().details.unwrap();
+        assert!(
+            details.contains("Move the identity file aside and start the base node so it creates a new one"),
+            "got: {details}"
+        );
         assert!(
             !details.to_lowercase().contains("delete"),
             "permission error message must not advise deleting the identity file: {details}"
@@ -1851,6 +1865,38 @@ mod test {
         assert_eq!(with_onion_address(vec![addr(ONION_B)], addr(ONION_B)), vec![addr(
             ONION_B
         )]);
+    }
+
+    #[test]
+    fn hidden_service_transport_keeps_the_stored_onion_and_drops_configured_ones() {
+        let (_dir, path) = temp_path();
+        let tcp_b = addr("/ip4/127.0.0.1/tcp/18142");
+        // SOCKS5 keeps the configured onion, so it ends up stored.
+        setup_node_identity(
+            &path,
+            vec![addr(TCP), addr(ONION_A)],
+            true,
+            PeerFeatures::COMMUNICATION_NODE,
+            TransportType::Socks5,
+            true,
+        )
+        .unwrap();
+        for persist in [true, false] {
+            let loaded = setup_node_identity(
+                &path,
+                vec![tcp_b.clone(), addr(ONION_B)],
+                false,
+                PeerFeatures::COMMUNICATION_NODE,
+                TransportType::Tor,
+                persist,
+            )
+            .unwrap();
+            assert_eq!(
+                loaded.public_addresses(),
+                vec![tcp_b.clone(), addr(ONION_A)],
+                "persist: {persist}"
+            );
+        }
     }
 
     #[test]

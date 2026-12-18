@@ -1952,7 +1952,35 @@ mod test {
         ])));
         check(TransportType::Tcp, None, 18141, vec![tcp.clone()]).unwrap();
         // SOCKS5 never strips stored onions.
-        check(TransportType::Socks5, None, 18141, vec![tcp, hosted]).unwrap();
+        check(TransportType::Socks5, None, 18141, vec![tcp.clone(), hosted.clone()]).unwrap();
+
+        // A real identity loaded for Tor without persisting, as peer_sync loads it.
+        use minotari_app_utilities::identity_management::{save_as_json, setup_node_identity};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base_node_id.json");
+        let stored = NodeIdentity::random_multiple_addresses(
+            &mut rand::rng(),
+            vec![tcp, hosted],
+            PeerFeatures::COMMUNICATION_NODE,
+        );
+        save_as_json(&path, &stored).unwrap();
+        let loaded = setup_node_identity(
+            &path,
+            Vec::new(),
+            false,
+            PeerFeatures::COMMUNICATION_NODE,
+            TransportType::Tor,
+            false,
+        )
+        .unwrap();
+        let addresses = addresses_to_check(TransportType::Tor, &loaded, &path).unwrap();
+        check(TransportType::Tor, Some(&tor_identity), 18141, addresses.clone()).unwrap();
+        assert!(is_config_error(check(
+            TransportType::Tor,
+            Some(&tor_identity),
+            18142,
+            addresses
+        )));
     }
 
     fn empty_report() -> Report {
