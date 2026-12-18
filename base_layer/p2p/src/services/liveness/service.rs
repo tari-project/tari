@@ -263,7 +263,7 @@ where
                     conn.direction().is_outbound()
                 {
                     // Reload so changes made to the peer since this message arrived are not overwritten
-                    let Ok(Some(mut peer)) = self.peer_manager.find_by_node_id(&node_id).await else {
+                    let Some(mut peer) = self.peer_manager.find_by_node_id(&node_id).await? else {
                         return Ok(());
                     };
                     let address = conn.address().clone();
