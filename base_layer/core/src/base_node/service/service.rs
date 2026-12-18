@@ -699,36 +699,51 @@ async fn handle_incoming_response(
     waiting_requests: WaitingRequests<Result<NodeCommsResponse, CommsInterfaceError>>,
     domain_msg: DomainMessage<Result<proto::BaseNodeServiceResponse, prost::DecodeError>>,
 ) -> Result<(), BaseNodeServiceError> {
-    let incoming_response = domain_msg
-        .inner()
-        .clone()
-        .map_err(|e| BaseNodeServiceError::InvalidResponse(format!("Received invalid base node response: {e}")))?;
     let proto::BaseNodeServiceResponse {
         request_key,
         response,
         is_synced,
-    } = incoming_response;
-    let response: NodeCommsResponse = response
-        .and_then(|r| r.try_into().ok())
-        .ok_or_else(|| BaseNodeServiceError::InvalidResponse("Received an invalid base node response".to_string()))?;
+    } = domain_msg
+        .into_inner()
+        .map_err(|e| BaseNodeServiceError::InvalidResponse(format!("Received invalid base node response: {e}")))?;
 
-    if let Some((reply_tx, started)) = waiting_requests.remove(request_key).await {
+    // Any peer can send a response, so only convert one that a request is waiting for
+    let Some((reply_tx, started)) = waiting_requests.remove(request_key).await else {
         trace!(
             target: LOG_TARGET,
-            "Response for {} (request key: {}) received after {}ms and is_synced: {}",
-            response,
-            request_key,
-            started.elapsed().as_millis(),
-            is_synced
+            "Dropping base node response (request key: {request_key}) that no request is waiting for"
         );
-        let _result = reply_tx.send(Ok(response).map_err(|e| {
-            warn!(
-                target: LOG_TARGET,
-                "Failed to finalize request (request key:{}): {:?}", request_key, e
-            );
-            e
-        }));
-    }
+        return Ok(());
+    };
+
+    let response: NodeCommsResponse = match response.and_then(|r| r.try_into().ok()) {
+        Some(r) => r,
+        None => {
+            // The waiter was taken out above, so fail it now rather than leave it to time out
+            let _result = reply_tx.send(Err(CommsInterfaceError::InvalidPeerResponse(
+                "Received an invalid base node response".to_string(),
+            )));
+            return Err(BaseNodeServiceError::InvalidResponse(
+                "Received an invalid base node response".to_string(),
+            ));
+        },
+    };
+
+    trace!(
+        target: LOG_TARGET,
+        "Response for {} (request key: {}) received after {}ms and is_synced: {}",
+        response,
+        request_key,
+        started.elapsed().as_millis(),
+        is_synced
+    );
+    let _result = reply_tx.send(Ok(response).map_err(|e| {
+        warn!(
+            target: LOG_TARGET,
+            "Failed to finalize request (request key:{}): {:?}", request_key, e
+        );
+        e
+    }));
 
     Ok(())
 }
@@ -976,7 +991,7 @@ mod test {
     use tari_p2p::tari_message::TariMessageType;
     use tari_service_framework::reply_channel;
     use tari_transaction_components::tari_proof_of_work::PowAlgorithm;
-    use tokio::sync::broadcast;
+    use tokio::sync::{broadcast, oneshot};
 
     use super::*;
     use crate::{
@@ -1272,7 +1287,6 @@ mod test {
     ) {
         use tari_comms::message::MessageTag;
         use tari_comms_dht::outbound::{MessageSendState, SendMessageResponse, mock::create_outbound_service_mock};
-        use tokio::sync::oneshot;
 
         let (outbound_requester, outbound_mock) = create_outbound_service_mock();
         let outbound_state = outbound_mock.get_state();
@@ -1684,6 +1698,9 @@ mod test {
         let (mut service, _db, mut connectivity, connectivity_state, _outbound) = service_recording_bans();
         let source_peer = build_node_identity(PeerFeatures::COMMUNICATION_NODE).to_peer();
         for origin in [None, Some(source_peer.public_key.clone())] {
+            // Only a response that a request is waiting for is converted
+            let (reply_tx, _reply_rx) = oneshot::channel();
+            service.waiting_requests.insert(123, reply_tx).await;
             service.spawn_handle_incoming_response(malformed_response(
                 source_peer.clone(),
                 DhtMessageFlags::NONE,
@@ -1701,5 +1718,66 @@ mod test {
             let banned = banned_peers(&mut connectivity, &connectivity_state, 1).await;
             assert_eq!(banned, vec![source_peer.node_id.clone()], "block {origin:?}");
         }
+    }
+
+    fn response_from(
+        source_peer: tari_comms::peer_manager::Peer,
+        response: Option<proto::base_node_service_response::Response>,
+    ) -> DomainMessage<Result<proto::BaseNodeServiceResponse, prost::DecodeError>> {
+        let mut msg = malformed_response(source_peer, tari_comms_dht::envelope::DhtMessageFlags::NONE, None);
+        msg.inner = Ok(proto::BaseNodeServiceResponse {
+            request_key: 123,
+            response,
+            is_synced: true,
+        });
+        msg
+    }
+
+    /// A response no request is waiting for is dropped without being converted, so it is not an error
+    #[tokio::test]
+    async fn an_unsolicited_response_is_dropped() {
+        use tari_comms::{peer_manager::PeerFeatures, test_utils::node_identity::build_node_identity};
+
+        let source_peer = build_node_identity(PeerFeatures::COMMUNICATION_NODE).to_peer();
+        let result = handle_incoming_response(WaitingRequests::new(), response_from(source_peer, None)).await;
+        assert!(result.is_ok());
+    }
+
+    /// A response with a waiting request is delivered to it
+    #[tokio::test]
+    async fn a_matching_response_is_delivered() {
+        use tari_comms::{peer_manager::PeerFeatures, test_utils::node_identity::build_node_identity};
+
+        let source_peer = build_node_identity(PeerFeatures::COMMUNICATION_NODE).to_peer();
+        let waiting_requests = WaitingRequests::new();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        waiting_requests.insert(123, reply_tx).await;
+        let response = NodeCommsResponse::Block(Box::new(None)).try_into().unwrap();
+        handle_incoming_response(waiting_requests.clone(), response_from(source_peer, Some(response)))
+            .await
+            .unwrap();
+        assert!(matches!(reply_rx.await.unwrap(), Ok(NodeCommsResponse::Block(b)) if b.is_none()));
+        assert!(waiting_requests.remove(123).await.is_none());
+    }
+
+    /// A response with a waiting request that cannot be converted fails the request at once and is an error
+    #[tokio::test]
+    async fn an_invalid_matching_response_fails_its_request() {
+        use tari_comms::{peer_manager::PeerFeatures, test_utils::node_identity::build_node_identity};
+
+        let source_peer = build_node_identity(PeerFeatures::COMMUNICATION_NODE).to_peer();
+        let waiting_requests = WaitingRequests::new();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        waiting_requests.insert(123, reply_tx).await;
+        let err = handle_incoming_response(waiting_requests.clone(), response_from(source_peer, None))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BaseNodeServiceError::InvalidResponse(_)));
+        assert!(matches!(
+            reply_rx.await.unwrap(),
+            Err(CommsInterfaceError::InvalidPeerResponse(_))
+        ));
+        // The timeout that follows finds nothing left to fail
+        handle_request_timeout(waiting_requests, 123).await.unwrap();
     }
 }
