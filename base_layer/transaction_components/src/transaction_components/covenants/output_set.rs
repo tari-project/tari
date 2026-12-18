@@ -60,13 +60,19 @@ impl<'a> OutputSet<'a> {
     pub fn retain<F>(&mut self, mut f: F) -> Result<(), CovenantError>
     where F: FnMut(&'a TransactionOutput) -> Result<bool, CovenantError> {
         let mut err = None;
-        self.0.retain(|output| match f(output) {
-            Ok(b) => b,
-            Err(e) => {
-                // Theres no way to stop retain early, so keep the error for when this completes
-                err = Some(e);
-                false
-            },
+        self.0.retain(|output| {
+            // Theres no way to stop retain early, so skip the remaining outputs and keep the error for when this
+            // completes
+            if err.is_some() {
+                return false;
+            }
+            match f(output) {
+                Ok(b) => b,
+                Err(e) => {
+                    err = Some(e);
+                    false
+                },
+            }
         });
         match err {
             Some(err) => Err(err),

@@ -23,9 +23,11 @@
 use crate::transaction_components::covenants::{
     arguments::CovenantArg,
     context::CovenantContext,
+    decoder::CovenantDecodeError,
     error::CovenantError,
     filters::Filter,
     output_set::OutputSet,
+    work::byte_work,
 };
 
 /// Holding struct for the "fields equal" filter
@@ -38,7 +40,12 @@ impl Filter for FieldEqFilter {
     fn filter(&self, context: &mut CovenantContext<'_>, output_set: &mut OutputSet<'_>) -> Result<(), CovenantError> {
         let field = context.next_arg()?.require_outputfield()?;
         let arg = context.next_arg()?;
-        context.charge(output_set.len() as u64)?;
+        // Equality stops at the first difference, so no more of the field is compared than the argument holds (its
+        // encoding less the byte code)
+        let mut encoded_arg = Vec::new();
+        arg.write_to(&mut encoded_arg).map_err(CovenantDecodeError::from)?;
+        let per_output = byte_work(encoded_arg.len().saturating_sub(1));
+        context.charge((output_set.len() as u64).saturating_mul(per_output))?;
         output_set.retain(|output| {
             #[allow(clippy::enum_glob_use)]
             use CovenantArg::*;
@@ -89,7 +96,11 @@ mod test {
         key_manager::KeyManager,
         transaction_components::{
             OutputType,
-            covenants::test::{create_context, create_input, create_outputs},
+            covenants::{
+                Covenant,
+                WorkMeter,
+                test::{create_context, create_input, create_outputs, script_encoded_512},
+            },
         },
     };
 
@@ -229,5 +240,34 @@ mod test {
         let mut output_set = OutputSet::new(&outputs);
         let err = FieldEqFilter.filter(&mut context, &mut output_set).unwrap_err();
         unpack_enum!(CovenantError::InvalidArgument { .. } = err);
+    }
+
+    #[test]
+    fn it_charges_one_unit_per_64_bytes_of_the_argument() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let input = create_input(&key_manager);
+        let outputs = create_outputs(10, Default::default(), &key_manager);
+        let work_charged = |covenant: Covenant| {
+            let mut context = CovenantContext::with_limits(
+                covenant.tokens().unwrap().into(),
+                &input,
+                0,
+                WorkMeter::unlimited(),
+                None,
+            );
+            context.next_filter().unwrap();
+            FieldEqFilter
+                .filter(&mut context, &mut OutputSet::new(&outputs))
+                .unwrap();
+            u64::MAX.saturating_sub(context.into_meter().remaining())
+        };
+        assert_eq!(
+            work_charged(covenant!(field_eq(@field::features_maturity, @uint(42))).unwrap()),
+            10
+        );
+        assert_eq!(
+            work_charged(covenant!(field_eq(@field::script, @script(script_encoded_512()))).unwrap()),
+            10 * 8
+        );
     }
 }

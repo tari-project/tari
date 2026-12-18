@@ -29,6 +29,8 @@ message ValidatorNodeRegistration {
   Signature signature = 2;
   bytes claim_public_key = 3;
   uint64 max_epoch = 4;
+  // The first epoch the registration is valid in (part of the signed message).
+  uint64 min_epoch = 5;
 }
 
 message ValidatorNodeExit {

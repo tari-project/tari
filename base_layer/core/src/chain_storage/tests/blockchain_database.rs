@@ -626,10 +626,17 @@ mod validator_node_merkle_root {
             Network::LocalNet.as_byte(),
             None,
             &public_key,
+            VnEpoch(0),
             VnEpoch::zero(),
         );
-        let features =
-            OutputFeatures::for_validator_node_registration(signature, public_key.clone(), None, VnEpoch::zero());
+        let features = OutputFeatures::for_validator_node_registration(
+            signature,
+            public_key.clone(),
+            None,
+            Network::LocalNet.as_byte(),
+            VnEpoch(0),
+            VnEpoch::zero(),
+        );
         let (tx, _outputs) = schema_to_transaction(
             &[txn_schema!(
                 from: vec![outputs[0].clone()],
@@ -672,12 +679,15 @@ mod validator_node_merkle_root {
             Network::LocalNet.as_byte(),
             Some(&sidechain_public),
             &public_key,
+            VnEpoch(0),
             VnEpoch::zero(),
         );
         let features = OutputFeatures::for_validator_node_registration(
             signature,
             public_key.clone(),
             Some(&sidechain_private),
+            Network::LocalNet.as_byte(),
+            VnEpoch(0),
             VnEpoch::zero(),
         );
         let (tx, _outputs) = schema_to_transaction(
@@ -727,12 +737,15 @@ mod validator_node_merkle_root {
             Network::LocalNet.as_byte(),
             sidechain.map(|(_, pk)| pk),
             &public_key,
+            VnEpoch(0),
             VnEpoch::zero(),
         );
         let features = OutputFeatures::for_validator_node_registration(
             signature,
             public_key.clone(),
             sidechain.map(|(sk, _)| sk),
+            Network::LocalNet.as_byte(),
+            VnEpoch(0),
             VnEpoch::zero(),
         );
         let (tx, _outputs) = schema_to_transaction(
@@ -1008,15 +1021,23 @@ mod validator_node_exit {
                 NETWORK.as_byte(),
                 None,
                 &self.public_key,
+                VnEpoch(0),
                 MAX_EPOCH,
             );
-            OutputFeatures::for_validator_node_registration(signature, self.public_key.clone(), None, MAX_EPOCH)
+            OutputFeatures::for_validator_node_registration(
+                signature,
+                self.public_key.clone(),
+                None,
+                NETWORK.as_byte(),
+                VnEpoch(0),
+                MAX_EPOCH,
+            )
         }
 
         fn exit_features(&self, activation_epoch: VnEpoch) -> OutputFeatures {
             let signature =
                 ValidatorNodeSignature::sign_for_exit(&self.sk, NETWORK.as_byte(), None, activation_epoch, MAX_EPOCH);
-            OutputFeatures::for_validator_node_exit(signature, None, activation_epoch, MAX_EPOCH)
+            OutputFeatures::for_validator_node_exit(signature, None, NETWORK.as_byte(), activation_epoch, MAX_EPOCH)
         }
 
         fn exit_output(&self, activation_epoch: VnEpoch) -> TransactionOutput {
@@ -1082,6 +1103,40 @@ mod validator_node_exit {
             assert!(activation_epoch <= self.current_epoch());
             (registration, activation_epoch)
         }
+    }
+
+    #[test]
+    fn it_rejects_a_registration_before_its_min_epoch_and_accepts_it_once_reached() {
+        let mut chain = Chain::new();
+        let min_epoch = chain.current_epoch().saturating_add(VnEpoch(1));
+        let signature = ValidatorNodeSignature::sign_for_registration(
+            &chain.sk,
+            NETWORK.as_byte(),
+            None,
+            &chain.public_key,
+            min_epoch,
+            MAX_EPOCH,
+        );
+        let registration = TransactionOutput {
+            features: OutputFeatures::for_validator_node_registration(
+                signature,
+                chain.public_key.clone(),
+                None,
+                NETWORK.as_byte(),
+                min_epoch,
+                MAX_EPOCH,
+            ),
+            ..Default::default()
+        };
+
+        let err = chain.check_registration(&registration).unwrap_err();
+        assert!(
+            matches!(err, ValidationError::ValidatorNodeRegistrationMinEpoch { min_epoch: e, .. } if e == min_epoch),
+            "{err}"
+        );
+        chain.mine_epochs(1);
+        assert_eq!(chain.current_epoch(), min_epoch);
+        chain.check_registration(&registration).unwrap();
     }
 
     #[test]
@@ -1229,6 +1284,7 @@ mod validator_node_exit {
                 NETWORK.as_byte(),
                 None,
                 &chain.public_key,
+                VnEpoch(0),
                 max_epoch,
             );
             let output = TransactionOutput {
@@ -1236,6 +1292,8 @@ mod validator_node_exit {
                     signature,
                     chain.public_key.clone(),
                     None,
+                    NETWORK.as_byte(),
+                    VnEpoch(0),
                     max_epoch,
                 ),
                 ..Default::default()

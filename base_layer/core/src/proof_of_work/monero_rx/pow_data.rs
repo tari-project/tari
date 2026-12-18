@@ -29,7 +29,7 @@ use std::{
 use borsh::{BorshDeserialize, BorshSerialize};
 use monero::{
     VarInt,
-    blockdata::transaction::{RawExtraField, TxIn, TxOut},
+    blockdata::transaction::{RawExtraField, TxOut},
     consensus::{Decodable, Encodable},
     cryptonote::hash::Hashable,
     util::ringct::{RctSigBase, RctType},
@@ -46,7 +46,12 @@ use tari_utilities::{
 };
 use tiny_keccak::{Hasher, Keccak};
 
-use super::{error::MergeMineError, fixed_array::FixedByteArray, merkle_tree::MerkleProof};
+use super::{
+    bounded_decode::{ErrorFn, decode_coinbase_inputs, decode_counted_vec, decode_prefix_component},
+    error::MergeMineError,
+    fixed_array::FixedByteArray,
+    merkle_tree::MerkleProof,
+};
 use crate::{consensus::BaseNodeConsensusManager, proof_of_work::monero_rx::helpers::create_block_hashing_blob};
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -354,93 +359,12 @@ fn check_legacy_sponge_parameters(hasher: &Keccak) -> Result<(), MergeMineError>
     Ok(())
 }
 
-/// Decodes one component of a Monero coinbase transaction prefix, naming it if it will not decode.
-fn decode_prefix_component<T: Decodable>(cursor: &mut Cursor<&[u8]>, what: &str) -> Result<T, MergeMineError> {
-    T::consensus_decode(cursor).map_err(|e| MergeMineError::NonCanonicalCoinbasePrefix(format!("{what}: {e}")))
-}
-
 /// Re-encodes one component, for the canonicality comparison in [`check_coinbase_prefix_bytes`].
 fn encode_prefix_component<T: Encodable>(value: &T, into: &mut Vec<u8>) -> Result<(), MergeMineError> {
     value
         .consensus_encode(into)
         .map(|_| ())
         .map_err(|e| MergeMineError::NonCanonicalCoinbasePrefix(format!("could not re-encode the prefix: {e}")))
-}
-
-/// Decodes a `VarInt`-counted vector the way monero's `impl Decodable for Vec<T>` does, but without believing the
-/// count before any of it has been read.
-///
-/// Monero's own impl calls `Vec::with_capacity(count)` up front, bounded only by its 32 MiB
-/// `MAX_VEC_MEM_ALLOC_SIZE`. That is a sane bound for a whole block but not for this path, where a peer supplied
-/// prefix of at most [`MAX_MONERO_COINBASE_PREFIX_SIZE`] bytes would otherwise turn a 10-byte VarInt into a 32 MiB
-/// allocation on every header validated. Every element costs at least one byte, so a count larger than the bytes
-/// remaining cannot be honest and is refused before anything is allocated on it.
-///
-/// Be precise about what that covers: **this bounds the count of this vector only.** It says nothing about what
-/// `T::consensus_decode` goes on to allocate per element, and monero's `Decodable` impls are free to call the
-/// blanket `Vec<T>` impl - with its 32 MiB bound - on nested fields. The prefix has exactly two counted vectors
-/// and they are handled differently for that reason:
-///
-///   * inputs - `TxIn::ToKey` holds `key_offsets: Vec<VarInt>`, which is nested and unbounded here: `8 * 4_194_304 ==
-///     33_554_432` is exactly `MAX_VEC_MEM_ALLOC_SIZE`, so a count of `4_194_304` passes monero's `>` test and reserves
-///     the full 32 MiB off a ~9-byte prefix. That vector is therefore *not* decoded with this function - see
-///     [`decode_coinbase_inputs`], which never reaches the `ToKey` branch at all.
-///   * outputs - `TxOut` is `amount: VarInt` plus `TxOutTarget`, and `TxOutTarget` is a one-byte tag plus a `[u8; 32]`
-///     key and, for `ToTaggedKey`, a `u8` view tag. Every field is fixed width and nothing nests a `Vec`, so the count
-///     bound here is the whole bound. An element costs at least 34 bytes, so the vector that is actually built is
-///     smaller still.
-fn decode_counted_vec<T: Decodable>(cursor: &mut Cursor<&[u8]>, what: &str) -> Result<Vec<T>, MergeMineError> {
-    let count = decode_prefix_component::<VarInt>(cursor, what)?.0;
-    let remaining = u64::try_from(cursor.get_ref().len())
-        .unwrap_or(u64::MAX)
-        .saturating_sub(cursor.position());
-    if count > remaining {
-        return Err(MergeMineError::NonCanonicalCoinbasePrefix(format!(
-            "{what}: a count of {count} cannot fit in the {remaining} bytes that are left"
-        )));
-    }
-    let mut items = Vec::new();
-    for _ in 0..count {
-        items.push(decode_prefix_component::<T>(cursor, what)?);
-    }
-    Ok(items)
-}
-
-/// The tag monero gives a coinbase (`Gen`) input. See `impl Decodable for TxIn` in `monero-0.21.0`.
-const MONERO_COINBASE_INPUT_TAG: u8 = 0xff;
-
-/// Decodes the input vector of a Monero *coinbase* transaction, which is always exactly one `TxIn::Gen`.
-///
-/// This deliberately does not go through `TxIn::consensus_decode`. That function dispatches on a leading tag byte
-/// and, for `0x02` (`ToKey`), decodes `key_offsets: Vec<VarInt>` with monero's blanket `impl Decodable for
-/// Vec<T>`, which reserves `Vec::with_capacity(count)` up front bounded only by `MAX_VEC_MEM_ALLOC_SIZE`. For
-/// `VarInt` that bound is `32 MiB / 8 == 4_194_304` elements and the check is `>`, so a count of exactly
-/// `4_194_304` passes and reserves the full 32 MiB. The whole payload needed for that is nine bytes -
-/// `02 00 01 02 00 80 80 80 02` - well inside [`MAX_MONERO_COINBASE_PREFIX_SIZE`], and it would run on every
-/// peer supplied header. The allocation happens *inside* `consensus_decode`, before any value comes back that
-/// could be inspected, so rejecting `ToKey` after the fact is too late: the tag has to be refused before the
-/// decoder is handed the rest.
-///
-/// Requiring one `Gen` input is not just a bound, it is the correct rule. A Monero coinbase has exactly one input
-/// and it is always `Gen` - that is what makes it a coinbase - and `construct_monero_data` encodes
-/// `block.miner_tx.prefix.inputs` straight from a Monero block, so honest data always satisfies this. Tightening
-/// the accepted format here costs nothing and removes the `ToKey` decoder from the attack surface entirely.
-fn decode_coinbase_inputs(cursor: &mut Cursor<&[u8]>) -> Result<Vec<TxIn>, MergeMineError> {
-    let count = decode_prefix_component::<VarInt>(cursor, "inputs")?.0;
-    if count != 1 {
-        return Err(MergeMineError::NonCanonicalCoinbasePrefix(format!(
-            "a Monero coinbase has exactly one input, but {count} were encoded"
-        )));
-    }
-    let tag = decode_prefix_component::<u8>(cursor, "input tag")?;
-    if tag != MONERO_COINBASE_INPUT_TAG {
-        return Err(MergeMineError::NonCanonicalCoinbasePrefix(format!(
-            "a Monero coinbase's only input must be a `Gen` input (tag {MONERO_COINBASE_INPUT_TAG:#04x}), but the tag \
-             was {tag:#04x}"
-        )));
-    }
-    let height = decode_prefix_component::<VarInt>(cursor, "input height")?;
-    Ok(vec![TxIn::Gen { height }])
 }
 
 /// The self-delimiting check itself: `bytes` must be exactly one canonically encoded Monero coinbase transaction
@@ -456,12 +380,13 @@ fn decode_coinbase_inputs(cursor: &mut Cursor<&[u8]>) -> Result<Vec<TxIn>, Merge
 fn check_coinbase_prefix_bytes(bytes: &[u8]) -> Result<(), MergeMineError> {
     let mut cursor = Cursor::new(bytes);
     // The same four components, in the same order, that `construct_monero_data` encodes.
-    let version = decode_prefix_component::<VarInt>(&mut cursor, "version")?;
-    let unlock_time = decode_prefix_component::<VarInt>(&mut cursor, "unlock time")?;
+    let err: ErrorFn = MergeMineError::NonCanonicalCoinbasePrefix;
+    let version = decode_prefix_component::<VarInt>(&mut cursor, "version", err)?;
+    let unlock_time = decode_prefix_component::<VarInt>(&mut cursor, "unlock time", err)?;
     // Not `decode_counted_vec`: the input vector is the one place a nested unbounded allocation is reachable.
     // See `decode_coinbase_inputs`.
-    let inputs = decode_coinbase_inputs(&mut cursor)?;
-    let outputs = decode_counted_vec::<TxOut>(&mut cursor, "outputs")?;
+    let inputs = decode_coinbase_inputs(&mut cursor, err)?;
+    let outputs = decode_counted_vec::<TxOut>(&mut cursor, "outputs", err)?;
 
     // Nothing may be left over. This is the boundary check: bytes after a complete prefix are exactly what the
     // shifted interpretation needs somewhere to put `VarInt(len(extra)) || extra[..j]`.

@@ -2433,6 +2433,8 @@ message RegisterValidatorNodeRequest {
   uint64 fee_per_gram = 5;
   bytes payment_id = 6;
   bytes sidechain_deployment_key = 7;
+  // The first epoch the registration is valid in, as signed by the validator node.
+  uint64 min_epoch = 8;
 }
 
 message RegisterValidatorNodeResponse {

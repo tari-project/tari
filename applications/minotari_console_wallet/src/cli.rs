@@ -198,7 +198,7 @@ pub enum CliCommands {
     FinaliseShaAtomicSwap(FinaliseShaAtomicSwapArgs),
     ClaimShaAtomicSwapRefund(ClaimShaAtomicSwapRefundArgs),
     RegisterValidatorNode(RegisterValidatorNodeArgs),
-    CreateTlsCerts,
+    CreateTlsCerts(CreateTlsCertsArgs),
     Sync(SyncArgs),
     ExportViewKeyAndSpendKey(ExportViewKeyAndSpendKeyArgs),
     ImportPaperWallet(ImportPaperWalletArgs),
@@ -698,7 +698,11 @@ pub struct RegisterValidatorNodeArgs {
     #[clap(long, value_parser = parse_hex, required = true)]
     pub validator_node_signature: Vec<Vec<u8>>,
     pub validator_node_claim_public_key: UniPublicKey,
+    /// The max epoch the validator node signed
     pub epoch: VnEpoch,
+    /// The min epoch the validator node signed
+    #[clap(long)]
+    pub min_epoch: VnEpoch,
     #[clap(long, value_parser = parse_hex, required = false)]
     pub sidechain_deployment_key: Vec<Vec<u8>>,
     #[clap(short, long, default_value = "Registering VN")]
@@ -794,4 +798,15 @@ pub struct ValidateOutputsArgs {
     /// Hex-encoded commitments of outputs to validate
     #[clap(long, num_args = 1.., required = true)]
     pub commitments: Vec<String>,
+}
+
+#[derive(Debug, Args, Clone, Default)]
+pub struct CreateTlsCertsArgs {
+    /// Renew the leaf certificate while retaining the existing CA. Note: --renew-leaf keeps the same CA, so it handles
+    /// certificate expiry but not a leaked config directory (which requires full regeneration).
+    #[clap(long)]
+    pub renew_leaf: bool,
+    /// DNS names or IP addresses for the leaf certificate (replaces existing SANs when used with --renew-leaf)
+    #[clap(long = "san")]
+    pub sans: Vec<String>,
 }

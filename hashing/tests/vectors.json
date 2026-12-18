@@ -55,6 +55,12 @@
       "tag_hex": "4200000000000000636f6d2e746172692e626173655f6c617965722e636f72652e7472616e73616374696f6e732e736964655f636861696e2e76616c696461746f725f6e6f64652e7630"
     },
     {
+      "name": "SideChainIdHashDomain",
+      "domain": "com.tari.base_layer.core.transactions.side_chain.sidechain_id",
+      "version": 1,
+      "tag_hex": "4000000000000000636f6d2e746172692e626173655f6c617965722e636f72652e7472616e73616374696f6e732e736964655f636861696e2e73696465636861696e5f69642e7631"
+    },
+    {
       "name": "KeyManagerDomain",
       "domain": "com.tari.base_layer.key_manager",
       "version": 1,

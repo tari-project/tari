@@ -463,6 +463,7 @@ mod test {
                 SideChainFeatureData::ValidatorNodeRegistration(Box::new(ValidatorNodeRegistration::new(
                     ValidatorNodeSignature::new(CompressedPublicKey::default(), Default::default()),
                     CompressedPublicKey::default(),
+                    VnEpoch(0),
                     VnEpoch(1),
                 ))),
                 SideChainFeatureData::CodeTemplateRegistration(CodeTemplateRegistration {

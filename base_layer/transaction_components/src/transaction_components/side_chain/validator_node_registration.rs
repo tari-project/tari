@@ -40,14 +40,26 @@ pub struct ValidatorNodeRegistration {
     claim_public_key: CompressedPublicKey,
     /// The maximum epoch for which this registration is valid.
     max_epoch: VnEpoch,
+    /// The first epoch for which this registration is valid. The default (epoch 0) only applies to serde formats that
+    /// carry field names, such as the wallet's features JSON, where an output stored before this field existed is
+    /// already mined and its signature is never checked again. Bincode and borsh are strict: a node or wallet holding
+    /// registration outputs stored by an older version (igor, localnet) must resync.
+    #[serde(default)]
+    min_epoch: VnEpoch,
 }
 
 impl ValidatorNodeRegistration {
-    pub fn new(signature: ValidatorNodeSignature, claim_public_key: CompressedPublicKey, max_epoch: VnEpoch) -> Self {
+    pub fn new(
+        signature: ValidatorNodeSignature,
+        claim_public_key: CompressedPublicKey,
+        min_epoch: VnEpoch,
+        max_epoch: VnEpoch,
+    ) -> Self {
         Self {
             signature,
             claim_public_key,
             max_epoch,
+            min_epoch,
         }
     }
 
@@ -56,6 +68,7 @@ impl ValidatorNodeRegistration {
         network: u8,
         sidechain_pk: Option<&CompressedPublicKey>,
         claim_public_key: CompressedPublicKey,
+        min_epoch: VnEpoch,
         max_epoch: VnEpoch,
     ) -> Self {
         Self {
@@ -64,10 +77,12 @@ impl ValidatorNodeRegistration {
                 network,
                 sidechain_pk,
                 &claim_public_key,
+                min_epoch,
                 max_epoch,
             ),
             claim_public_key,
             max_epoch,
+            min_epoch,
         }
     }
 
@@ -77,6 +92,7 @@ impl ValidatorNodeRegistration {
             network,
             sidechain_pk,
             &self.claim_public_key,
+            self.min_epoch,
             self.max_epoch,
         )
     }
@@ -114,6 +130,10 @@ impl ValidatorNodeRegistration {
 
     pub fn max_epoch(&self) -> VnEpoch {
         self.max_epoch
+    }
+
+    pub fn min_epoch(&self) -> VnEpoch {
+        self.min_epoch
     }
 
     pub fn sidechain_id_message(&self) -> &[u8] {
@@ -154,7 +174,7 @@ mod test {
         let claim_public_key = CompressedPublicKey::from_secret_key(&sk);
         let epoch = VnEpoch(1);
 
-        ValidatorNodeRegistration::signed(&sk, NETWORK, None, claim_public_key, epoch)
+        ValidatorNodeRegistration::signed(&sk, NETWORK, None, claim_public_key, VnEpoch(0), epoch)
     }
 
     mod is_valid_signature_for {
@@ -172,8 +192,16 @@ mod test {
             let claim_public_key = CompressedPublicKey::from_secret_key(&sk);
 
             let reg = ValidatorNodeRegistration::new(
-                ValidatorNodeSignature::sign_for_registration(&sk, NETWORK, None, &claim_public_key, VnEpoch(2)),
+                ValidatorNodeSignature::sign_for_registration(
+                    &sk,
+                    NETWORK,
+                    None,
+                    &claim_public_key,
+                    VnEpoch(0),
+                    VnEpoch(2),
+                ),
                 claim_public_key,
+                VnEpoch(0),
                 VnEpoch(1),
             );
             assert!(!reg.is_valid_signature_for(NETWORK, None));
@@ -185,10 +213,46 @@ mod test {
             reg = ValidatorNodeRegistration::new(
                 ValidatorNodeSignature::new(reg.public_key().clone(), CompressedSignature::default()),
                 Default::default(),
+                reg.min_epoch,
                 reg.max_epoch,
             );
             assert!(!reg.is_valid_signature_for(NETWORK, None));
         }
+    }
+
+    #[test]
+    fn changing_the_min_epoch_after_signing_invalidates_the_signature() {
+        let sk = PrivateKey::random(&mut rand::rng());
+        let claim_public_key = CompressedPublicKey::from_secret_key(&sk);
+        let reg = ValidatorNodeRegistration::signed(&sk, NETWORK, None, claim_public_key, VnEpoch(3), VnEpoch(9));
+        assert!(reg.is_valid_signature_for(NETWORK, None));
+        let moved = ValidatorNodeRegistration {
+            min_epoch: VnEpoch(2),
+            ..reg
+        };
+        assert!(!moved.is_valid_signature_for(NETWORK, None));
+    }
+
+    #[test]
+    fn the_min_epoch_is_encoded_after_the_max_epoch() {
+        let sk = PrivateKey::random(&mut rand::rng());
+        let claim_public_key = CompressedPublicKey::from_secret_key(&sk);
+        let reg = ValidatorNodeRegistration::signed(&sk, NETWORK, None, claim_public_key, VnEpoch(3), VnEpoch(9));
+        let bytes = borsh::to_vec(&reg).unwrap();
+        let mut tail = 9u64.to_le_bytes().to_vec();
+        tail.extend_from_slice(&3u64.to_le_bytes());
+        assert!(bytes.ends_with(&tail));
+        assert_eq!(ValidatorNodeRegistration::try_from_slice(&bytes).unwrap(), reg);
+    }
+
+    #[test]
+    fn json_without_a_min_epoch_decodes_with_epoch_zero() {
+        let sk = PrivateKey::random(&mut rand::rng());
+        let claim_public_key = CompressedPublicKey::from_secret_key(&sk);
+        let reg = ValidatorNodeRegistration::signed(&sk, NETWORK, None, claim_public_key, VnEpoch(0), VnEpoch(9));
+        let mut json = serde_json::to_value(&reg).unwrap();
+        json.as_object_mut().unwrap().remove("min_epoch").unwrap();
+        assert_eq!(serde_json::from_value::<ValidatorNodeRegistration>(json).unwrap(), reg);
     }
 
     mod does_require_new_shard_key {

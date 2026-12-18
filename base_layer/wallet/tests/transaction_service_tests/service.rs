@@ -6711,3 +6711,331 @@ async fn utxo_scanner_imports_an_owned_output_found_only_in_a_later_chunk_of_a_b
     .expect("the scan must complete");
     assert_eq!(recovered, (1, value));
 }
+
+async fn add_unspent_input(ts: &mut TransactionServiceNoCommsInterface, value: MicroMinotari) -> WalletOutput {
+    let uo = make_input(
+        &mut rand::rng(),
+        value,
+        &OutputFeatures::default(),
+        ts.key_manager_handle.key_manager(),
+    );
+    ts.output_manager_service_handle
+        .add_output(uo.clone(), None)
+        .await
+        .unwrap();
+    ts.oms_db
+        .mark_outputs_as_unspent(vec![(uo.output_hash(), true)])
+        .unwrap();
+    uo
+}
+
+async fn random_address() -> (TariAddress, CompressedPublicKey) {
+    let key_manager = create_new_random_key_manager().await.unwrap();
+    let address = TariAddress::new_dual_address_with_default_features(
+        key_manager.get_view_key().pub_key,
+        key_manager.get_spend_key().pub_key,
+        Network::LocalNet,
+    )
+    .unwrap();
+    (address, key_manager.get_spend_key().pub_key)
+}
+
+/// Makes every insert of a completed transaction fail, or with `after_first`, every insert after the first.
+fn fail_completed_transaction_inserts(db_connection: &WalletDbConnection, after_first: bool) {
+    use diesel::RunQueryDsl;
+    use tari_common_sqlite::sqlite_connection_pool::PooledDbConnection;
+
+    let condition = if after_first {
+        "WHEN (SELECT COUNT(*) FROM completed_transactions) > 0"
+    } else {
+        ""
+    };
+    let mut conn = db_connection.get_pooled_connection().unwrap();
+    diesel::sql_query(format!(
+        "CREATE TRIGGER fail_insert BEFORE INSERT ON completed_transactions {condition} BEGIN SELECT RAISE(ABORT, \
+         'forced'); END"
+    ))
+    .execute(&mut conn)
+    .unwrap();
+}
+
+/// Sends that fail after their inputs were locked, here because the fee exceeds the amount sent, release them without
+/// a restart, and leave another pending transaction's short-term lock alone.
+#[tokio::test]
+async fn a_send_failing_before_its_confirm_releases_only_its_own_inputs() {
+    let factories = CryptoFactories::default();
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(factories, connection, None).await;
+    let other = add_unspent_input(&mut alice, MicroMinotari(1_000_000)).await;
+    let other_tx_id = TxId::from(77u64);
+    alice
+        .output_manager_service_handle
+        .prepare_transaction_to_send(
+            other_tx_id,
+            MicroMinotari(10_000),
+            UtxoSelectionCriteria::default(),
+            OutputFeatures::default(),
+            MicroMinotari(5),
+            TariScript::default(),
+            Covenant::default(),
+            MemoField::new_empty(),
+        )
+        .await
+        .unwrap();
+    let other_locked = (OutputStatus::ShortTermEncumberedToBeSpent, Some(other_tx_id));
+    assert_eq!(output_status(&mut alice, &other).await, other_locked);
+    let input = add_unspent_input(&mut alice, MicroMinotari(1_000_000)).await;
+    let (bob_address, bob_spend_key) = random_address().await;
+    let mut handle = alice.transaction_service_handle.clone();
+
+    let results = [
+        handle
+            .create_multisig_utxo(MicroMinotari(1), 1, vec![bob_spend_key], bob_address.clone())
+            .await
+            .map(|_| ()),
+        handle
+            .burn_tari(
+                MicroMinotari(1),
+                UtxoSelectionCriteria::default(),
+                MicroMinotari(5),
+                MemoField::new_empty(),
+                None,
+                None,
+            )
+            .await
+            .map(|_| ()),
+        handle
+            .send_one_sided_transaction(
+                bob_address,
+                MicroMinotari(1),
+                UtxoSelectionCriteria::default(),
+                OutputFeatures::default(),
+                MicroMinotari(5),
+                MemoField::new_empty(),
+            )
+            .await
+            .map(|_| ()),
+    ];
+    for result in results {
+        assert!(
+            matches!(
+                result,
+                Err(TransactionServiceError::TransactionBuilderError(
+                    TransactionBuilderError::FeeGreaterThanAmount { .. }
+                ))
+            ),
+            "{result:?}"
+        );
+    }
+    assert_eq!(output_status(&mut alice, &input).await, (OutputStatus::Unspent, None));
+    assert_eq!(output_status(&mut alice, &other).await, other_locked);
+}
+
+/// A send that fails after its confirm but before its record is written releases its inputs and cancels its change.
+#[tokio::test]
+async fn a_send_failing_before_its_record_is_written_releases_its_inputs() {
+    let factories = CryptoFactories::default();
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(factories, connection.clone(), None).await;
+    let input = add_unspent_input(&mut alice, MicroMinotari(1_000_000)).await;
+    let (bob_address, _) = random_address().await;
+    fail_completed_transaction_inserts(&connection, false);
+
+    let result = alice
+        .transaction_service_handle
+        .send_one_sided_multi_recipient_transaction(
+            vec![(bob_address, MicroMinotari(100_000), MemoField::new_empty())],
+            UtxoSelectionCriteria::default(),
+            OutputFeatures::default(),
+            MicroMinotari(5),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(TransactionServiceError::TransactionStorageError(_))),
+        "{result:?}"
+    );
+    assert_eq!(output_status(&mut alice, &input).await.0, OutputStatus::Unspent);
+    let change = alice
+        .output_manager_service_handle
+        .get_outputs_by_query(OutputBackendQuery {
+            status: vec![OutputStatus::CancelledInbound],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(change.len(), 1);
+}
+
+/// A send that fails once its record is written leaves its outputs to the transaction's own cancellation.
+#[tokio::test]
+async fn a_send_failing_after_its_record_is_written_keeps_its_inputs_locked() {
+    let factories = CryptoFactories::default();
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(factories, connection.clone(), None).await;
+    let input = add_unspent_input(&mut alice, MicroMinotari(1_000_000)).await;
+    let (bob_address, _) = random_address().await;
+    let (carol_address, _) = random_address().await;
+    fail_completed_transaction_inserts(&connection, true);
+
+    let result = alice
+        .transaction_service_handle
+        .send_one_sided_multi_recipient_transaction(
+            vec![
+                (bob_address, MicroMinotari(100_000), MemoField::new_empty()),
+                (carol_address, MicroMinotari(100_000), MemoField::new_empty()),
+            ],
+            UtxoSelectionCriteria::default(),
+            OutputFeatures::default(),
+            MicroMinotari(5),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(TransactionServiceError::TransactionStorageError(_))),
+        "{result:?}"
+    );
+    let completed = alice
+        .transaction_service_handle
+        .get_completed_transactions(None, None, None, 0)
+        .await
+        .unwrap();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(
+        output_status(&mut alice, &input).await,
+        (OutputStatus::EncumberedToBeSpent, Some(completed[0].tx_id))
+    );
+    assert_eq!(change_statuses(&mut alice, completed[0].tx_id).await, vec![
+        OutputStatus::EncumberedToBeReceived
+    ]);
+}
+
+/// An offline payload that fails after its inputs were locked, here because its lifetime is over the maximum, releases
+/// them.
+#[tokio::test]
+async fn a_payload_failing_after_its_lock_releases_its_inputs() {
+    let factories = CryptoFactories::default();
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(factories, connection, None).await;
+    let input = add_unspent_input(&mut alice, MicroMinotari(1_000_000)).await;
+    let (bob_address, _) = random_address().await;
+
+    let result = alice
+        .transaction_service_handle
+        .prepare_one_sided_transaction_for_signing(
+            bob_address,
+            MicroMinotari(100_000),
+            UtxoSelectionCriteria::default(),
+            OutputFeatures::default(),
+            MicroMinotari(5),
+            MemoField::new_empty(),
+            Some(Duration::from_secs(8 * 24 * 60 * 60)),
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(TransactionServiceError::TransactionBuilderError(
+                TransactionBuilderError::Other(_)
+            ))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(output_status(&mut alice, &input).await, (OutputStatus::Unspent, None));
+}
+
+/// A replacement that fails after its confirm keeps the inputs it took over locked, as the original may still be mined.
+#[tokio::test]
+async fn a_replacement_failing_after_its_confirm_keeps_the_inputs_locked() {
+    let factories = CryptoFactories::default();
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(factories, connection.clone(), None).await;
+    let (uo, tx_id) = replaceable_one_sided_transaction(&mut alice).await;
+    fail_completed_transaction_inserts(&connection, false);
+
+    let result = alice
+        .transaction_service_handle
+        .replace_by_fee(tx_id, MicroMinotari(1_000))
+        .await;
+    assert!(
+        matches!(result, Err(TransactionServiceError::TransactionStorageError(_))),
+        "{result:?}"
+    );
+    assert_eq!(
+        output_status(&mut alice, &uo).await.0,
+        OutputStatus::EncumberedToBeSpent
+    );
+}
+
+/// A pay-for-fee child that fails after its confirm does not release the parent's unmined change as `Unspent`.
+#[tokio::test]
+async fn a_pay_for_fee_child_failing_after_its_confirm_does_not_release_the_parents_change() {
+    let factories = CryptoFactories::default();
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(factories, connection.clone(), None).await;
+    add_unspent_input(&mut alice, MicroMinotari(1_000_000)).await;
+    let (bob_address, _) = random_address().await;
+    let parent_tx_id = alice
+        .transaction_service_handle
+        .send_one_sided_transaction(
+            bob_address.clone(),
+            MicroMinotari(100_000),
+            UtxoSelectionCriteria::default(),
+            OutputFeatures::default(),
+            MicroMinotari(5),
+            MemoField::new_empty(),
+        )
+        .await
+        .unwrap();
+    fail_completed_transaction_inserts(&connection, true);
+
+    let result = alice
+        .transaction_service_handle
+        .user_pay_for_fee(parent_tx_id, bob_address, MicroMinotari(1_000))
+        .await;
+    assert!(
+        matches!(result, Err(TransactionServiceError::TransactionStorageError(_))),
+        "{result:?}"
+    );
+    let change = alice
+        .output_manager_service_handle
+        .fetch_outputs_by_tx_id(parent_tx_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|o| o.received_in_tx_id == Some(parent_tx_id))
+        .collect::<Vec<_>>();
+    assert_eq!(change.len(), 1);
+    // Stuck under the unrecorded child until an output manager release can restore it (see the sweep shortcut)
+    assert_eq!(change[0].status, OutputStatus::EncumberedToBeSpent);
+    assert!(change[0].spent_in_tx_id.is_some_and(|id| id != parent_tx_id));
+}
+
+/// A burn that fails after adding its burned output keeps its inputs locked, as releasing them would leave that output
+/// counted in the balance.
+#[tokio::test]
+async fn a_burn_failing_after_adding_its_output_keeps_its_inputs_locked() {
+    let factories = CryptoFactories::default();
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(factories, connection.clone(), None).await;
+    let input = add_unspent_input(&mut alice, MicroMinotari(1_000_000)).await;
+    fail_completed_transaction_inserts(&connection, false);
+
+    let result = alice
+        .transaction_service_handle
+        .burn_tari(
+            MicroMinotari(100_000),
+            UtxoSelectionCriteria::default(),
+            MicroMinotari(5),
+            MemoField::new_empty(),
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(TransactionServiceError::TransactionStorageError(_))),
+        "{result:?}"
+    );
+    assert_eq!(
+        output_status(&mut alice, &input).await.0,
+        OutputStatus::EncumberedToBeSpent
+    );
+}

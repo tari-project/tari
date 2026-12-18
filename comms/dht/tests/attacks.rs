@@ -74,7 +74,8 @@ async fn large_join_messages_with_many_addresses() {
     let node_identity = (*node_a.node_identity()).clone();
     let message = JoinMessage::from_node_identity(&node_identity, addresses);
 
-    node_a
+    // Sent once the frame is written to A's one messaging substream to B, so B reads it before anything A sends next
+    let sent = node_a
         .dht
         .outbound_requester()
         .send_message_no_header(
@@ -88,28 +89,40 @@ async fn large_join_messages_with_many_addresses() {
             message,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .resolve()
+        .await
+        .unwrap()
+        .wait_single()
+        .await;
+    assert!(sent);
+
+    // Once C has learnt A from this honest Join, B has read the oversized one too
+    node_a.dht.dht_requester().send_join().await.unwrap();
 
     let node_b_peer_manager = node_b.comms.peer_manager();
     let node_c_peer_manager = node_c.comms.peer_manager();
-
-    // Check that Node B bans node A
     async_assert_eventually!(
-        node_b_peer_manager
-            .is_peer_banned(node_a.node_identity().node_id())
+        node_c_peer_manager
+            .exists(node_a.node_identity().public_key())
             .await
             .unwrap(),
         expect = true,
         max_attempts = 20,
         interval = Duration::from_secs(1)
     );
-    // Node B did not propagate
-    assert!(
-        !node_c_peer_manager
-            .exists(node_a.node_identity().public_key())
-            .await
-            .unwrap()
-    );
+
+    // B's inbound pipeline runs messages concurrently, so give the oversized Join the pipeline's 10 s to be handled: B
+    // drops it without a ban (older relays still forward them)
+    for _ in 0..10 {
+        assert!(
+            !node_b_peer_manager
+                .is_peer_banned(node_a.node_identity().node_id())
+                .await
+                .unwrap()
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 
     node_a.shutdown().await;
     node_b.shutdown().await;

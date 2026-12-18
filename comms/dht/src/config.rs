@@ -100,6 +100,11 @@ const _: () = assert!(FORWARD_BUDGET_FACTOR < FORWARDED_FLOOD_BAN_FACTOR);
 /// without a budget, where R would be banned. The factor is not raised to make this harder, because a higher factor
 /// would let a single identity push more through than it could without a budget.
 pub(crate) const FORWARD_SOURCE_BUDGET_FACTOR: usize = 1;
+/// The largest body a Join, Discovery or DiscoveryResponse may have, checked on the received (possibly encrypted)
+/// bytes. An honest one carries a single identity claim of at most `max_permitted_peer_addresses_per_claim` (5)
+/// addresses, each at most a 253-byte DNS name and a TCP port, so its plain text is under 2 KiB; encryption pads it to
+/// one 6000-byte block. Even 5 claims of 5 such addresses (`max_permitted_peer_claims`) stay far below this.
+pub(crate) const MAX_DHT_PROTOCOL_BODY_BYTES: usize = 32 * 1024;
 /// Lower bound for `source_budget_window`.
 const MIN_SOURCE_BUDGET_WINDOW: Duration = Duration::from_secs(60);
 /// Bounds for `on_connect_sync_timeout`.

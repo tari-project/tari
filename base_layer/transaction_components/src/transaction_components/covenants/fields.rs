@@ -42,7 +42,7 @@ use super::{
 use crate::transaction_components::{
     TransactionInput,
     TransactionOutput,
-    covenants::{byte_codes, error::CovenantError},
+    covenants::{byte_codes, context::CovenantContext, error::CovenantError, work::byte_work},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -171,6 +171,30 @@ impl OutputField {
                 .minimum_value_promise()
                 .map(|minimum_value_promise| *minimum_value_promise == output.minimum_value_promise)
                 .unwrap_or(false),
+        }
+    }
+
+    /// The encoded length of this field of `input`, or 0 if the input does not carry it
+    pub fn input_field_value_len(self, input: &TransactionInput) -> usize {
+        fn len<T: BorshSerialize, E>(value: Result<&T, E>) -> usize {
+            value
+                .ok()
+                .and_then(|value| borsh::object_length(value).ok())
+                .unwrap_or(0)
+        }
+        #[allow(clippy::enum_glob_use)]
+        use OutputField::*;
+        match self {
+            Commitment => len(input.commitment()),
+            Script => len(input.script()),
+            SenderOffsetPublicKey => len(input.sender_offset_public_key()),
+            Covenant => len(input.covenant()),
+            Features => len(input.features()),
+            FeaturesOutputType => len(input.features().map(|features| &features.output_type)),
+            FeaturesMaturity => len(input.features().map(|features| &features.maturity)),
+            FeaturesSideChainFeatures => len(input.features().map(|features| &features.sidechain_feature)),
+            FeaturesRangeProofType => len(input.features().map(|features| &features.range_proof_type)),
+            MinimumValuePromise => len(input.minimum_value_promise()),
         }
     }
 
@@ -341,15 +365,29 @@ impl OutputFields {
         self.fields.is_empty()
     }
 
-    /// Given a `TransactionOutput` it iteratively hashes the field value for a
-    /// `TransactionOutput`, over the underlying list of field values
-    pub fn construct_challenge_from(&self, output: &TransactionOutput) -> Blake2b<U32> {
+    /// Hashes the encoded value of each of the fields of `output`, in order. The encoded values are charged to
+    /// `context` ([`byte_work`] per field, at least one unit per output) before any of them is hashed.
+    pub fn construct_challenge_from(
+        &self,
+        output: &TransactionOutput,
+        context: &mut CovenantContext<'_>,
+    ) -> Result<Blake2b<U32>, CovenantError> {
+        let values = self
+            .fields
+            .iter()
+            .map(|field| field.get_field_value_bytes(output))
+            .collect::<Vec<_>>();
+        let units = values
+            .iter()
+            .map(|value| byte_work(value.len()))
+            .fold(0, u64::saturating_add);
+        context.charge(units.max(1))?;
         let mut challenge = Blake2b::<U32>::default();
         BaseLayerCovenantsDomain::add_domain_separation_tag(&mut challenge, COVENANTS_FIELD_HASHER_LABEL);
-        for field in &self.fields {
-            challenge.update(field.get_field_value_bytes(output).as_slice());
+        for value in &values {
+            challenge.update(value);
         }
-        challenge
+        Ok(challenge)
     }
 
     /// Produces a slice of the underlying fields of `OutputFields`.
@@ -387,7 +425,7 @@ mod test {
             OutputFeatures,
             OutputType,
             SpentOutput,
-            covenants::test::{create_input, create_outputs, make_sample_sidechain_feature},
+            covenants::test::{create_context, create_input, create_outputs, make_sample_sidechain_feature},
         },
     };
 
@@ -620,7 +658,13 @@ mod test {
                 fields.push(OutputField::Commitment);
                 fields.push(OutputField::Script);
                 fields.push(OutputField::MinimumValuePromise);
-                let hash = fields.construct_challenge_from(&output).finalize();
+                let covenant = covenant!(identity()).unwrap();
+                let input = create_input(&key_manager);
+                let mut context = create_context(&covenant, &input, 0);
+                let hash = fields
+                    .construct_challenge_from(&output, &mut context)
+                    .unwrap()
+                    .finalize();
                 let hash = hash.to_vec();
 
                 let mut hasher = Blake2b::<U32>::default();
