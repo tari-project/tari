@@ -25,4 +25,5 @@ pub use aggregate_body_internal_validator::{
     run_height_reading_scripts,
     validate_covenants,
     validate_individual_output,
+    verify_height_reading_scripts,
 };

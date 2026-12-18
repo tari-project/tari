@@ -29,7 +29,7 @@ use std::{
 use log::*;
 use tari_common_types::{
     chain_metadata::ChainMetadata,
-    types::{CompressedSignature, FixedHash, HashOutput, PrivateKey},
+    types::{CommitmentFactory, CompressedSignature, FixedHash, HashOutput, PrivateKey},
 };
 use tari_node_components::blocks::Block;
 use tari_transaction_components::{
@@ -40,7 +40,7 @@ use tari_transaction_components::{
     transaction_components::{OutputType, Transaction, TransactionError},
     validation::{
         AggregatedBodyValidationError,
-        aggregate_body::{run_height_reading_scripts, validate_covenants},
+        aggregate_body::{run_height_reading_scripts, validate_covenants, verify_height_reading_scripts},
         helpers::check_no_coinbase_kernels,
     },
     weight::TransactionWeight,
@@ -86,7 +86,7 @@ pub struct MempoolStorage {
     pub(crate) unconfirmed_pool: UnconfirmedPool,
     reorg_pool: ReorgPool,
     validator: Arc<dyn TransactionValidator>,
-    rules: BaseNodeConsensusManager,
+    pub(crate) rules: BaseNodeConsensusManager,
     pub(crate) last_seen_height: u64,
     pub(crate) last_seen_hash: FixedHash,
     /// Incremented every time the mempool processes a change to the chain (block, reorg, sync or failed block)
@@ -194,25 +194,74 @@ impl MempoolStorage {
         storage: &RwLock<MempoolStorage>,
         tx: Arc<Transaction>,
     ) -> Result<TxStorageResponse, MempoolError> {
-        Self::insert_unlocked_with_ban_reason(storage, tx).map(|(response, _)| response)
+        Self::insert_unlocked_with_ban_reason(storage, tx, Charge::Never).map(|(response, ..)| response)
+    }
+
+    /// Whether `tx`, a pool transaction, is still valid for the block after the current tip. Internal consistency
+    /// validation covers its height-reading scripts and covenants, input maturity, lock heights and the consensus
+    /// constants in force there. Validated without the lock, as [`MempoolStorage::insert_unlocked`]; a transaction that
+    /// is no longer valid is dropped with its descendants, unless the chain changed meanwhile. Not valid if the tip is
+    /// not known.
+    pub fn recheck_unlocked(storage: &RwLock<MempoolStorage>, tx: &Transaction) -> Result<bool, MempoolError> {
+        let (validator, generation) = {
+            let lock = storage.read().map_err(|_| MempoolError::RwLockPoisonError)?;
+            (lock.validator.clone(), lock.chain_generation)
+        };
+        let Some(tip) = validator.chain_metadata().unwrap_or_else(|e| {
+            warn!(target: LOG_TARGET, "Could not fetch the chain tip: {e}");
+            None
+        }) else {
+            return Ok(false);
+        };
+        let failure = match validator.validate_internal_consistency(tx, Some(&tip)) {
+            // Anything else is a local fault, not a verdict on the transaction
+            Err(ValidationError::AggregatedBodyValidationError(e)) => Some(e.to_string()),
+            Err(e) => {
+                warn!(target: LOG_TARGET, "Could not re-check transaction {}: {e}", tx_id(tx));
+                return Ok(false);
+            },
+            Ok(()) => height_validation(tx, Some(&tip))
+                .err()
+                .map(|response| response.to_string()),
+        };
+        let Some(reason) = failure else {
+            return Ok(true);
+        };
+        let mut lock = storage.write().map_err(|_| MempoolError::RwLockPoisonError)?;
+        if lock.chain_generation == generation &&
+            let Some(key) = lock.unconfirmed_pool.key_of(tx)
+        {
+            let removed = lock.unconfirmed_pool.remove_transactions_and_descendants([key])?;
+            info!(
+                target: LOG_TARGET,
+                "Dropped transaction {}, which is not valid at height {} ({reason}), with {} descendant(s)",
+                tx_id(tx),
+                tip.best_block_height().saturating_add(1),
+                removed.saturating_sub(1)
+            );
+        }
+        Ok(false)
     }
 
     /// As [`MempoolStorage::insert_unlocked`], also returning a ban reason if the transaction failed a final internal
-    /// consistency check (see `internal_failure_ban_reason`).
+    /// consistency check (see `internal_failure_ban_reason`), and whether the rejection is charged to the sender's
+    /// failure budget under `charge` (see `AttemptFailure::charged`), once per submission however many attempts it
+    /// took.
     pub fn insert_unlocked_with_ban_reason(
         storage: &RwLock<MempoolStorage>,
         tx: Arc<Transaction>,
-    ) -> Result<(TxStorageResponse, Option<BanReason>), MempoolError> {
+        charge: Charge,
+    ) -> Result<(TxStorageResponse, Option<BanReason>, bool), MempoolError> {
         // The failure of the last attempt, if it failed (rather than succeeding at a stale chain state)
         let mut last_failure = None;
         for attempt in 1..MAX_VALIDATION_ATTEMPTS {
             let timer = Instant::now();
-            let (validator, generation) = {
+            let (validator, generation, rules) = {
                 let lock = storage.read().map_err(|_| MempoolError::RwLockPoisonError)?;
-                if let Some(rejection) = lock.pre_check(&tx) {
-                    return Ok(rejection);
+                if let Some((response, ban_reason)) = lock.pre_check(&tx) {
+                    return Ok((response, ban_reason, false));
                 }
-                (lock.validator.clone(), lock.chain_generation)
+                (lock.validator.clone(), lock.chain_generation, lock.rules.clone())
             };
 
             let tip = validator.chain_metadata().unwrap_or_else(|e| {
@@ -222,18 +271,15 @@ impl MempoolStorage {
             let ValidatedTransaction { parents, validation } =
                 match validate_attempt(storage, validator.as_ref(), &tx, tip.as_ref())? {
                     Ok(validated) => validated,
-                    Err(AttemptFailure {
-                        response,
-                        tip_dependent,
-                        covenant_height_dependent,
-                        ban_reason,
-                    }) => {
+                    Err(failure) => {
                         // A failure that depends on the tip (e.g. a mempool parent that was mined and removed from the
                         // pool, or a height check) may be due to the chain changing during validation, so it is only
                         // final if the chain did not change. Any other failure is final.
-                        if tip_dependent &&
-                            chain_changed(storage, validator.as_ref(), generation, tip.as_ref())? &&
-                            (!covenant_height_dependent || covenants_pass_at_current_tip(validator.as_ref(), &tx))
+                        let stale_tip = failure.tip_dependent &&
+                            chain_changed(storage, validator.as_ref(), generation, tip.as_ref())?;
+                        if stale_tip &&
+                            (!failure.covenant_height_dependent ||
+                                covenants_pass_at_current_tip(validator.as_ref(), &tx))
                         {
                             debug!(
                                 target: LOG_TARGET,
@@ -242,12 +288,14 @@ impl MempoolStorage {
                                 tx_id(&tx),
                                 attempt,
                                 MAX_VALIDATION_ATTEMPTS,
-                                response
+                                failure.response
                             );
-                            last_failure = Some(response);
+                            last_failure = Some(failure);
                             continue;
                         }
-                        return Ok((response, ban_reason));
+                        // Not charged if it failed against a tip that had already changed (or could not be read)
+                        let charged = !stale_tip && failure.charged(&tx, charge, &rules);
+                        return Ok((failure.response, failure.ban_reason, charged));
                     },
                 };
             debug!(
@@ -274,16 +322,17 @@ impl MempoolStorage {
             if let Some(parents) = &parents &&
                 let Err(response) = check_pool_parents(&lock.unconfirmed_pool, parents)
             {
-                return Ok((response, None));
+                return Ok((response, None, false));
             }
             return lock
                 .insert_into_unconfirmed_pool(tx, parents.map(|p| p.outputs), validation)
-                .map(|response| (response, None))
+                .map(|response| (response, None, false))
                 .map_err(|e| MempoolError::InternalError(e.to_string()));
         }
-        // A transaction that failed its last attempt is rejected; failure-driven retries never take the lock
-        if let Some(response) = last_failure {
-            return Ok((response, None));
+        // A transaction that failed its last attempt is rejected; failure-driven retries never take the lock. It is not
+        // charged, as it failed against a tip that had already changed (or could not be read).
+        if let Some(failure) = last_failure {
+            return Ok((failure.response, None, false));
         }
         // The last attempt succeeded, but at a stale chain state. The final attempt validates under the write lock, so
         // that the chain cannot change during it. Rejecting the transaction instead would make a wallet treat a valid
@@ -300,7 +349,7 @@ impl MempoolStorage {
         let mut lock = storage.write().map_err(|_| MempoolError::RwLockPoisonError)?;
         let tip = lock.chain_tip();
         lock.insert(tx, tip.as_ref())
-            .map(|response| (response, None))
+            .map(|response| (response, None, false))
             .map_err(|e| MempoolError::InternalError(e.to_string()))
     }
 
@@ -1084,6 +1133,69 @@ struct AttemptFailure {
     covenant_height_dependent: bool,
     /// Set if the failure is a final internal consistency failure
     ban_reason: Option<BanReason>,
+    /// Whether internal consistency validation, or the height check after it, rejected the transaction itself, rather
+    /// than failing for a local reason such as a storage error or an unknown tip. The sender's failure budget is
+    /// charged for it as `AttemptFailure::charged` decides.
+    chargeable: bool,
+    /// For a tip-dependent failure, the height check to re-check one block either side of the tip it failed against
+    /// before charging it. Only done for a final failure that is to be charged, as it can run scripts.
+    near_tip: Option<(NearTipCheck, ChainMetadata)>,
+    /// The height of the tip the attempt validated against, if known
+    tip_height: Option<u64>,
+}
+
+impl AttemptFailure {
+    /// Whether the sender's failure budget is charged for this failure under `charge`
+    fn charged(&self, tx: &Transaction, charge: Charge, rules: &BaseNodeConsensusManager) -> bool {
+        let constants_changed = |blocks: u64| {
+            self.tip_height
+                .is_some_and(|height| constants_change_near(rules, height, blocks))
+        };
+        self.chargeable &&
+            match charge {
+                Charge::Never => false,
+                Charge::UnlessNearTip => {
+                    !constants_changed(1) &&
+                        !self
+                            .near_tip
+                            .as_ref()
+                            .is_some_and(|(check, tip)| passes_near_tip(tx, *check, tip))
+                },
+                Charge::TipIndependentOnly => {
+                    !constants_changed(SYNC_CONSTANTS_CHANGE_GRACE_BLOCKS) && self.near_tip.is_none()
+                },
+            }
+    }
+}
+
+/// Blocks (about a day) after a consensus constants change during which mempool sync charges nothing, since pooled
+/// transactions are not re-checked when the constants change
+const SYNC_CONSTANTS_CHANGE_GRACE_BLOCKS: u64 = 720;
+
+/// Whether the consensus constants for the block after `tip_height` took effect within the last `blocks` blocks, or
+/// change at the block after that. A transaction valid under one set can fail under the other, so an honest relay a
+/// block away, or a peer whose pool predates the change, forwards it.
+fn constants_change_near(rules: &BaseNodeConsensusManager, tip_height: u64, blocks: u64) -> bool {
+    let next = tip_height.saturating_add(1);
+    let effective_from = rules.consensus_constants(next).effective_from_height();
+    effective_from > next.saturating_sub(blocks) ||
+        effective_from !=
+            rules
+                .consensus_constants(tip_height.saturating_add(2))
+                .effective_from_height()
+}
+
+/// Which rejections a submission charges to the sender's failure budget (see `AttemptFailure::charged`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Charge {
+    /// There is no sender to charge
+    Never,
+    /// Rejections of the transaction itself, except a tip-dependent failure that passes one block either side of the
+    /// tip, which an honest relay a block away forwards
+    UnlessNearTip,
+    /// Only rejections that do not depend on the tip. For mempool sync, as an honest peer's pool can hold transactions
+    /// that stopped passing tip-dependent checks many blocks ago.
+    TipIndependentOnly,
 }
 
 /// One unlocked validation attempt: chain-linked checks, then the mempool parents of any inputs not in the chain
@@ -1112,6 +1224,9 @@ fn validate_attempt(
         ),
         response: validation_error_to_response(error),
         ban_reason: None,
+        chargeable: false,
+        near_tip: None,
+        tip_height: tip.map(|tip| tip.best_block_height()),
     };
     let parents = match pool_parents(validator.validate_chain_linked(tx)) {
         Ok(parents) => parents,
@@ -1126,13 +1241,22 @@ fn validate_attempt(
                 tip_dependent: true,
                 covenant_height_dependent: false,
                 ban_reason: None,
+                chargeable: false,
+                near_tip: None,
+                tip_height: tip.map(|tip| tip.best_block_height()),
             }));
         }
     }
     if let Err(e) = validator.validate_internal_consistency(tx, tip) {
         let ban_reason = internal_failure_ban_reason(&e);
+        let near_tip = near_tip_check(&e);
+        // Checked for the block after an unknown tip, a height check failure is a local fault
+        let chargeable =
+            matches!(e, ValidationError::AggregatedBodyValidationError(_)) && (near_tip.is_none() || tip.is_some());
         return Ok(Err(AttemptFailure {
             ban_reason,
+            chargeable,
+            near_tip: near_tip.zip(tip.cloned()),
             ..failure(e)
         }));
     }
@@ -1143,7 +1267,77 @@ fn validate_attempt(
             tip_dependent: false,
             covenant_height_dependent: false,
             ban_reason: None,
+            chargeable: tip.is_some(),
+            // shortcut: the failing input is not known here, so scripts are re-checked in input order; this follows a
+            // passing internal validation for the same block, so it only happens if scripts are not deterministic.
+            near_tip: tip.map(|tip| (NearTipCheck::Scripts(None), tip.clone())),
+            tip_height: tip.map(|tip| tip.best_block_height()),
         })),
+    }
+}
+
+/// The height check that a tip-dependent failure failed, re-checked one block either side before the failure is charged
+/// (see `passes_near_tip`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NearTipCheck {
+    /// Kernel lock heights and input maturity
+    Locks,
+    /// The input scripts that read the height; the index of the failing input, if known
+    Scripts(Option<usize>),
+    /// Covenants that read the height
+    Covenants,
+}
+
+/// The height check to re-check one block either side before charging `error`, if it is a tip-dependent failure of
+/// internal consistency validation
+fn near_tip_check(error: &ValidationError) -> Option<NearTipCheck> {
+    let ValidationError::AggregatedBodyValidationError(error) = error else {
+        return None;
+    };
+    match error {
+        AggregatedBodyValidationError::MaturityError |
+        AggregatedBodyValidationError::TransactionError(TransactionError::InputMaturity) => Some(NearTipCheck::Locks),
+        AggregatedBodyValidationError::InputScript {
+            height_dependent: true,
+            input,
+            ..
+        } => Some(NearTipCheck::Scripts(Some(*input))),
+        AggregatedBodyValidationError::Covenant {
+            height_dependent: true, ..
+        } |
+        AggregatedBodyValidationError::CovenantOutputsClaimedTwice {
+            height_dependent: true, ..
+        } => Some(NearTipCheck::Covenants),
+        _ => None,
+    }
+}
+
+/// Whether `tx`, which failed `check` for the block after `tip`, would pass it for the block before or after that one.
+/// Such a failure is not charged to the sender's failure budget, since an honest relay a block ahead of or behind this
+/// node forwards it.
+fn passes_near_tip(tx: &Transaction, check: NearTipCheck, tip: &ChainMetadata) -> bool {
+    let after_next = tip.best_block_height().saturating_add(2);
+    let heights = [after_next, tip.best_block_height()];
+    match check {
+        // A satisfied lock stays satisfied at a greater height, so only the block after next can pass
+        NearTipCheck::Locks => {
+            tx.body.kernels().iter().all(|kernel| kernel.lock_height <= after_next) &&
+                tx.body
+                    .inputs()
+                    .iter()
+                    .all(|input| input.is_mature_at(after_next).unwrap_or(false))
+        },
+        NearTipCheck::Scripts(failing_input) => {
+            let factory = CommitmentFactory::default();
+            // shortcut: both run on top of the tip, as the parent of the block after next is unknown and the tip's
+            // parent hash is not at hand; upgrade if scripts that read the previous block hash need this exemption.
+            heights.into_iter().any(|height| {
+                verify_height_reading_scripts(&tx.body, height, tip.best_block_hash(), &factory, failing_input).is_ok()
+            })
+        },
+        NearTipCheck::Covenants => heights
+            .into_iter()
+            .any(|height| validate_covenants(&tx.body, height).is_ok()),
     }
 }
 
@@ -1166,8 +1360,11 @@ fn spend_cap_refusal(tx: &Transaction) -> TxStorageResponse {
 /// never be valid, and gets a long ban. Covenant failures are not banned, whether or not the failing covenant reads the
 /// height (see `is_tip_dependent`), and exceeding the covenant work limit is not banned either. An input script failure
 /// (see `is_tip_dependent`) is only excluded if the input that failed reads the block height. Such a failure cannot be
-/// told apart from the height having moved on, so it is never banned, even if the script could never have succeeded;
-/// reaching it means passing every earlier check first.
+/// told apart from the height having moved on, so it is never banned, even if the script could never have succeeded.
+/// Reaching it needs a balanced body with valid kernel signatures, but scripts run before the output metadata
+/// signatures and range proofs, and the kernel sum does not prove knowledge of the spent outputs' openings: any peer
+/// can produce such a failure by spending any output on chain whose script reads the height. What bounds it is the
+/// failure budget each peer is charged against (see `Mempool::charge_failure` and `mempool/failure_budget.rs`).
 fn internal_failure_ban_reason(error: &ValidationError) -> Option<BanReason> {
     match error {
         ValidationError::AggregatedBodyValidationError(
@@ -1467,6 +1664,8 @@ mod test {
         pool_during_chain_linked: Mutex<Vec<Arc<Transaction>>>,
         chain_linked_calls: AtomicUsize,
         internal_calls: AtomicUsize,
+        // The height of the scripted tips, 1 if not set
+        tip_height: Mutex<Option<u64>>,
     }
 
     impl ScriptedValidator {
@@ -1552,16 +1751,24 @@ mod test {
             } else {
                 tips.front().copied()
             };
-            Ok(tip.map(|hash| ChainMetadata::new(1, hash, 0, 0, 1u64.into(), 0).unwrap()))
+            let height = self.tip_height.lock().unwrap().unwrap_or(1);
+            Ok(tip.map(|hash| ChainMetadata::new(height, hash, 0, 0, 1u64.into(), 0).unwrap()))
         }
     }
 
     fn create_storage(validator: &Arc<ScriptedValidator>) -> Arc<RwLock<MempoolStorage>> {
+        create_storage_with_rules(validator, create_consensus_rules())
+    }
+
+    fn create_storage_with_rules(
+        validator: &Arc<ScriptedValidator>,
+        rules: BaseNodeConsensusManager,
+    ) -> Arc<RwLock<MempoolStorage>> {
         let mut config = MempoolConfig::default();
         config.unconfirmed_pool.min_fee = 0;
         let storage = Arc::new(RwLock::new(MempoolStorage::new(
             config,
-            create_consensus_rules(),
+            rules,
             Box::new(validator.clone()),
         )));
         *validator.storage.lock().unwrap() = Arc::downgrade(&storage);
@@ -1825,6 +2032,7 @@ mod test {
         AggregatedBodyValidationError::InputScript {
             error: TransactionError::ScriptError(error),
             height_dependent,
+            input: 0,
         }
         .into()
     }
@@ -2032,8 +2240,10 @@ mod test {
             let validator = ScriptedValidator::new(vec![], vec![FixedHash::from([1u8; 32])]);
             *validator.internal_results.lock().unwrap() = vec![Err(error)].into();
             let storage = create_storage(&validator);
-            let (response, ban) = MempoolStorage::insert_unlocked_with_ban_reason(&storage, tx.clone()).unwrap();
+            let (response, ban, chargeable) =
+                MempoolStorage::insert_unlocked_with_ban_reason(&storage, tx.clone(), Charge::UnlessNearTip).unwrap();
             assert!(matches!(response, TxStorageResponse::NotStored(_)), "{response:?}");
+            assert!(chargeable);
             ban.map(|ban| ban.ban_duration())
         };
 
@@ -2061,6 +2271,311 @@ mod test {
         let height_dependent = script_error(ScriptError::VerifyFailed, true);
         assert!(is_tip_dependent(&height_dependent));
         assert_eq!(ban_for(height_dependent), None);
+    }
+
+    #[test]
+    fn local_faults_are_not_reported_as_internal_validation_failures() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let tx = with_input_script(&create_tx(&key_manager), script!(CheckHeightVerify(100) Nop).unwrap());
+
+        let validator = ScriptedValidator::new(vec![], vec![FixedHash::from([1u8; 32])]);
+        *validator.internal_results.lock().unwrap() =
+            vec![Err(ValidationError::FatalStorageError("database is gone".to_string()))].into();
+        let storage = create_storage(&validator);
+        let (response, ban, chargeable) =
+            MempoolStorage::insert_unlocked_with_ban_reason(&storage, tx.clone(), Charge::UnlessNearTip).unwrap();
+        assert!(!response.is_stored(), "{response:?}");
+        assert!(ban.is_none());
+        assert!(!chargeable);
+
+        // The tip is not known, so the height-reading script is not checked
+        let validator = ScriptedValidator::new(vec![], vec![]);
+        let storage = create_storage(&validator);
+        let (response, ban, chargeable) =
+            MempoolStorage::insert_unlocked_with_ban_reason(&storage, tx, Charge::UnlessNearTip).unwrap();
+        assert!(
+            matches!(&response, TxStorageResponse::NotStored(Some(msg)) if msg.contains("not known")),
+            "{response:?}"
+        );
+        assert!(ban.is_none());
+        assert!(!chargeable);
+    }
+
+    /// `tx` with the lock height of every kernel set to `lock_height`
+    fn with_lock_height(tx: &Transaction, lock_height: u64) -> Arc<Transaction> {
+        let mut kernels = tx.body.kernels().clone();
+        kernels.iter_mut().for_each(|kernel| kernel.lock_height = lock_height);
+        Arc::new(Transaction::new(
+            tx.body.inputs().clone(),
+            tx.body.outputs().clone(),
+            kernels,
+            tx.offset.clone(),
+            tx.script_offset.clone(),
+        ))
+    }
+
+    #[test]
+    fn a_lock_height_failure_is_only_charged_if_the_lock_is_not_one_block_away() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let tx = |lock_height| with_lock_height(&create_tx(&key_manager), lock_height);
+        let maturity = || AggregatedBodyValidationError::MaturityError.into();
+        // Validated for height 2
+        assert!(!charged(tx(3), maturity(), true));
+        assert!(charged(tx(4), maturity(), true));
+        assert!(charged(tx(u64::MAX), maturity(), true));
+
+        // Nothing is charged without a sender to charge
+        let validator = ScriptedValidator::new(vec![], vec![FixedHash::from([1u8; 32])]);
+        *validator.internal_results.lock().unwrap() = vec![Err(maturity())].into();
+        let storage = create_storage(&validator);
+        let (_, _, charged) = MempoolStorage::insert_unlocked_with_ban_reason(&storage, tx(4), Charge::Never).unwrap();
+        assert!(!charged);
+    }
+
+    /// `tx` with the maturity of its first input set to `maturity`
+    fn with_input_maturity(tx: &Transaction, maturity: u64) -> Arc<Transaction> {
+        let mut inputs = tx.body.inputs().clone();
+        match &mut inputs[0].spent_output {
+            SpentOutput::OutputData { features, .. } => features.maturity = maturity,
+            SpentOutput::OutputHash(_) => panic!("Expected a full input"),
+        }
+        Arc::new(Transaction::new(
+            inputs,
+            tx.body.outputs().clone(),
+            tx.body.kernels().clone(),
+            tx.offset.clone(),
+            tx.script_offset.clone(),
+        ))
+    }
+
+    /// Whether `tx`, failing internal validation with `error` against the scripted tip at height 1 (or an unknown tip
+    /// if not `tip_known`), is charged
+    fn charged(tx: Arc<Transaction>, error: ValidationError, tip_known: bool) -> bool {
+        let tips = if tip_known {
+            vec![FixedHash::from([1u8; 32])]
+        } else {
+            vec![]
+        };
+        let validator = ScriptedValidator::new(vec![], tips);
+        *validator.internal_results.lock().unwrap() = vec![Err(error)].into();
+        let storage = create_storage(&validator);
+        let (response, _, charged) =
+            MempoolStorage::insert_unlocked_with_ban_reason(&storage, tx, Charge::UnlessNearTip).unwrap();
+        assert!(!response.is_stored(), "{response:?}");
+        charged
+    }
+
+    #[test]
+    fn an_input_maturity_failure_is_only_charged_if_the_input_does_not_mature_one_block_away() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let input_maturity = || AggregatedBodyValidationError::TransactionError(TransactionError::InputMaturity).into();
+        // Validated for height 2
+        assert!(!charged(
+            with_input_maturity(&create_tx(&key_manager), 3),
+            input_maturity(),
+            true
+        ));
+        assert!(charged(
+            with_input_maturity(&create_tx(&key_manager), 4),
+            input_maturity(),
+            true
+        ));
+    }
+
+    #[test]
+    fn a_height_reading_covenant_failure_is_only_charged_if_it_fails_one_block_either_side() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let covenant_error = || -> ValidationError {
+            AggregatedBodyValidationError::Covenant {
+                error: CovenantError::NoMatchingOutputs,
+                height_dependent: true,
+            }
+            .into()
+        };
+        // Validated for height 2: passes only at 3 or above, only at 1, and only at 4 or above
+        for (covenant, expected) in [
+            (covenant!(absolute_height(@uint(3))).unwrap(), false),
+            (covenant!(not(absolute_height(@uint(2)))).unwrap(), false),
+            (covenant!(absolute_height(@uint(4))).unwrap(), true),
+        ] {
+            let tx = with_input_covenant(&create_tx(&key_manager), covenant);
+            assert_eq!(charged(tx, covenant_error(), true), expected);
+        }
+    }
+
+    #[test]
+    fn a_tip_dependent_failure_against_an_unknown_tip_is_not_charged() {
+        let key_manager = KeyManager::new_random().unwrap();
+        assert!(!charged(
+            with_lock_height(&create_tx(&key_manager), u64::MAX),
+            AggregatedBodyValidationError::MaturityError.into(),
+            false
+        ));
+        // A failure that does not depend on the tip is still charged
+        assert!(charged(
+            create_tx(&key_manager),
+            AggregatedBodyValidationError::CovenantWorkLimitExceeded { limit: 1 }.into(),
+            false
+        ));
+    }
+
+    #[test]
+    fn a_failure_against_a_tip_that_changed_during_each_attempt_is_not_charged() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let tx = with_lock_height(&create_tx(&key_manager), u64::MAX);
+        let validator = ScriptedValidator::new(vec![], vec![FixedHash::from([1u8; 32]), FixedHash::from([2u8; 32])]);
+        validator.chain_changes.store(usize::MAX, Ordering::SeqCst);
+        *validator.internal_results.lock().unwrap() = (0..MAX_VALIDATION_ATTEMPTS)
+            .map(|_| Err(AggregatedBodyValidationError::MaturityError.into()))
+            .collect();
+        let storage = create_storage(&validator);
+        let (response, _, charged) =
+            MempoolStorage::insert_unlocked_with_ban_reason(&storage, tx, Charge::UnlessNearTip).unwrap();
+        assert!(!response.is_stored(), "{response:?}");
+        assert!(!charged);
+    }
+
+    #[test]
+    fn a_covenant_failure_not_retried_after_the_chain_changed_is_not_charged() {
+        let key_manager = KeyManager::new_random().unwrap();
+        // Fails at every height near the scripted tips, so it is charged against an unchanged tip
+        let tx = with_input_covenant(
+            &create_tx(&key_manager),
+            covenant!(absolute_height(@uint(u64::MAX))).unwrap(),
+        );
+        let covenant_error = || -> ValidationError {
+            AggregatedBodyValidationError::Covenant {
+                error: CovenantError::NoMatchingOutputs,
+                height_dependent: true,
+            }
+            .into()
+        };
+        assert!(charged(tx.clone(), covenant_error(), true));
+
+        // The chain changes during the attempt, and the covenants still fail at the new tip, so it is not retried
+        let validator = ScriptedValidator::new(vec![], vec![FixedHash::from([1u8; 32]), FixedHash::from([2u8; 32])]);
+        validator.chain_changes.store(1, Ordering::SeqCst);
+        *validator.internal_results.lock().unwrap() = vec![Err(covenant_error())].into();
+        let storage = create_storage(&validator);
+        let (response, _, charged) =
+            MempoolStorage::insert_unlocked_with_ban_reason(&storage, tx, Charge::UnlessNearTip).unwrap();
+        assert!(!response.is_stored(), "{response:?}");
+        assert_eq!(validator.internal_calls(), 1);
+        assert!(!charged);
+    }
+
+    #[test]
+    fn a_failure_within_one_block_of_a_consensus_constants_change_is_not_charged() {
+        // Validated for height 2, after the scripted tip at height 1
+        for charge in [Charge::UnlessNearTip, Charge::TipIndependentOnly] {
+            assert!(!charged_across_constants_switch(2, 1, charge));
+            assert!(!charged_across_constants_switch(3, 1, charge));
+            assert!(charged_across_constants_switch(4, 1, charge));
+        }
+    }
+
+    #[test]
+    fn mempool_sync_charges_nothing_for_a_day_after_a_consensus_constants_change() {
+        // Validated 100 and 800 blocks after the switch
+        assert!(!charged_across_constants_switch(1000, 1099, Charge::TipIndependentOnly));
+        assert!(charged_across_constants_switch(1000, 1799, Charge::TipIndependentOnly));
+        assert!(charged_across_constants_switch(1000, 1099, Charge::UnlessNearTip));
+    }
+
+    /// Whether a tip-independent failure is charged under `charge`, against a tip at `tip_height`, with consensus
+    /// constants that switch at `switch_height`
+    fn charged_across_constants_switch(switch_height: u64, tip_height: u64, charge: Charge) -> bool {
+        use tari_common::configuration::Network;
+        use tari_transaction_components::consensus::ConsensusConstantsBuilder;
+
+        let key_manager = KeyManager::new_random().unwrap();
+        let rules = BaseNodeConsensusManager::builder(Network::LocalNet)
+            .add_consensus_constants(ConsensusConstantsBuilder::new(Network::LocalNet).build())
+            .add_consensus_constants(
+                ConsensusConstantsBuilder::new(Network::LocalNet)
+                    .with_effective_from_height(switch_height)
+                    .build(),
+            )
+            .build()
+            .unwrap();
+        let validator = ScriptedValidator::new(vec![], vec![FixedHash::from([1u8; 32])]);
+        *validator.tip_height.lock().unwrap() = Some(tip_height);
+        *validator.internal_results.lock().unwrap() =
+            vec![Err(AggregatedBodyValidationError::InvalidAccountingBalance.into())].into();
+        let storage = create_storage_with_rules(&validator, rules);
+        let (response, ban, charged) =
+            MempoolStorage::insert_unlocked_with_ban_reason(&storage, create_tx(&key_manager), charge).unwrap();
+        assert!(!response.is_stored(), "{response:?}");
+        // The ban reason does not change
+        assert_eq!(ban.unwrap().ban_duration(), BanPeriod::Long);
+        charged
+    }
+
+    #[test]
+    fn only_tip_independent_failures_are_charged_if_requested() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let charged = |tx: Arc<Transaction>, error: ValidationError| {
+            let validator = ScriptedValidator::new(vec![], vec![FixedHash::from([1u8; 32])]);
+            *validator.internal_results.lock().unwrap() = vec![Err(error)].into();
+            let storage = create_storage(&validator);
+            let (response, _, charged) =
+                MempoolStorage::insert_unlocked_with_ban_reason(&storage, tx, Charge::TipIndependentOnly).unwrap();
+            assert!(!response.is_stored(), "{response:?}");
+            charged
+        };
+        // Tip-dependent failures that are charged without the near-tip exemption are not
+        assert!(!charged(
+            with_lock_height(&create_tx(&key_manager), u64::MAX),
+            AggregatedBodyValidationError::MaturityError.into()
+        ));
+        assert!(!charged(
+            with_input_script(&create_tx(&key_manager), script!(CheckHeightVerify(100) Nop).unwrap()),
+            script_error(ScriptError::VerifyFailed, true)
+        ));
+        assert!(charged(
+            create_tx(&key_manager),
+            AggregatedBodyValidationError::InvalidAccountingBalance.into()
+        ));
+        assert!(charged(
+            create_tx(&key_manager),
+            script_error(ScriptError::VerifyFailed, false)
+        ));
+    }
+
+    #[test]
+    fn a_height_reading_script_failure_is_only_charged_if_it_fails_one_block_either_side() {
+        use tari_script::ExecutionStack;
+        use tari_transaction_components::{
+            test_helpers::{TestParams, UtxoTestParams, new_public_key, spend_utxos},
+            txn_schema,
+        };
+
+        // Signed for the key the script returns at height 100 or above
+        let key_manager = KeyManager::new_random().unwrap();
+        let params = TestParams::new(&key_manager);
+        let other = Box::new(new_public_key());
+        let signed = Box::new(params.script_key_pk.clone());
+        let script = script!(CheckHeight(100) LtZero IfThen PushPubKey(other) Else PushPubKey(signed) EndIf).unwrap();
+        let utxo = params.create_input(
+            UtxoTestParams {
+                value: 100_000.into(),
+                script,
+                input_data: Some(ExecutionStack::default()),
+                ..Default::default()
+            },
+            &key_manager,
+        );
+        let (tx, _) = spend_utxos(txn_schema!(from: vec![utxo], to: vec![50_000.into()]), &key_manager);
+        let check = near_tip_check(&script_error(ScriptError::VerifyFailed, true)).unwrap();
+        assert_eq!(check, NearTipCheck::Scripts(Some(0)));
+        let tip = |height| ChainMetadata::new(height, FixedHash::zero(), 0, 0, 1u64.into(), 0).unwrap();
+
+        // Validated for height 99, it passes at 100
+        assert!(passes_near_tip(&tx, check, &tip(98)));
+        // Validated for height 98, it fails at 97, 98 and 99
+        assert!(!passes_near_tip(&tx, check, &tip(97)));
+        // The same script failure on an input that does not read the height is not re-checked
+        assert!(near_tip_check(&script_error(ScriptError::VerifyFailed, false)).is_none());
     }
 
     #[test]
@@ -2220,9 +2735,11 @@ mod test {
         );
 
         for tx in [coinbase_kernel, coinbase_output] {
-            let (response, ban) = MempoolStorage::insert_unlocked_with_ban_reason(&storage, Arc::new(tx)).unwrap();
+            let (response, ban, chargeable) =
+                MempoolStorage::insert_unlocked_with_ban_reason(&storage, Arc::new(tx), Charge::UnlessNearTip).unwrap();
             assert!(matches!(response, TxStorageResponse::NotStored(_)));
             assert_eq!(ban.unwrap().ban_duration, BanPeriod::Long);
+            assert!(!chargeable);
         }
         assert_eq!(validator.chain_linked_calls(), 0);
         assert_eq!(validator.internal_calls(), 0);

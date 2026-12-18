@@ -40,16 +40,25 @@ pub async fn handle<T: BlockchainBackend + 'static>(
     mempool_service: &mut MempoolHandle,
     transaction: Transaction,
 ) -> Result<TxSubmissionResponse, anyhow::Error> {
-    let is_synced = query_service
-        .get_tip_info()
-        .await
-        .map_err(|e| {
-            error!(target: LOG_TARGET, "Failed to get tip info: {e}");
-            anyhow::anyhow!("Failed to get tip info: {e}")
-        })?
-        .is_synced;
+    let read_synced = async || {
+        query_service
+            .get_tip_info()
+            .await
+            .map(|tip| tip.is_synced)
+            .map_err(|e| {
+                error!(target: LOG_TARGET, "Failed to get tip info: {e}");
+                anyhow::anyhow!("Failed to get tip info: {e}")
+            })
+    };
+    let synced_before = read_synced().await?;
     let first_kernel_sig = transaction.first_kernel_excess_sig().cloned();
-    let res = match mempool_service.submit_transaction(transaction).await {
+    let submitted = mempool_service.submit_transaction(transaction).await;
+    // A transaction the mempool stored while not synced is only propagated if it is submitted again, so the caller
+    // must not be told the node was synced if it was not when the mempool decided. shortcut: a node that drops out of
+    // sync and back during the submission still reports synced; return the mempool's own reading with the response if
+    // that matters.
+    let is_synced = synced_before && read_synced().await?;
+    let res = match submitted {
         Ok(response) => {
             debug!(target: LOG_TARGET, "Transaction submitted successfully: {response:?}");
             match response {

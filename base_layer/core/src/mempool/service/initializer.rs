@@ -42,7 +42,7 @@ use tari_transaction_components::transaction_components::Transaction;
 use tokio::sync::mpsc;
 
 use crate::{
-    base_node::comms_interface::LocalNodeCommsInterface,
+    base_node::{StateMachineHandle, comms_interface::LocalNodeCommsInterface},
     mempool::{
         mempool::Mempool,
         service::{
@@ -53,6 +53,7 @@ use crate::{
             outbound_interface::OutboundMempoolServiceInterface,
             service::{MempoolService, MempoolStreams},
         },
+        sync_status::LocalSyncStatus,
     },
     proto,
     proto::transaction::TransactionProtoConversionError,
@@ -177,7 +178,11 @@ impl ServiceInitializer for MempoolServiceInitializer {
             let outbound_message_service = handles.expect_handle::<Dht>().outbound_requester();
             let base_node = handles.expect_handle::<LocalNodeCommsInterface>();
             let connectivity = handles.expect_handle::<ConnectivityRequester>();
-            let inbound_handlers = inbound_handlers.with_peer_bans(connectivity, ban_periods);
+            let sync_status =
+                LocalSyncStatus::new(handles.expect_handle::<StateMachineHandle>().get_status_info_watch());
+            let inbound_handlers = inbound_handlers
+                .with_peer_bans(connectivity, ban_periods)
+                .with_sync_status(sync_status);
 
             let streams = MempoolStreams {
                 outbound_tx_stream,

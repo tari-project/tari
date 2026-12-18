@@ -26,6 +26,8 @@ mod config;
 
 mod error;
 
+mod failure_budget;
+
 #[allow(clippy::module_inception)]
 mod mempool;
 
@@ -49,7 +51,7 @@ mod unconfirmed_pool;
 
 pub use error::MempoolError;
 pub use mempool::{Mempool, MempoolLastSeen, ValidationPermit};
-pub use mempool_storage::select_disjoint_kernel_cover;
+pub use mempool_storage::{Charge, select_disjoint_kernel_cover};
 use tari_transaction_components::rpc::models::FeePerGramStat;
 
 pub use self::config::{MempoolConfig, MempoolServiceConfig};
@@ -60,6 +62,8 @@ pub mod service;
 pub use service::{MempoolServiceError, MempoolServiceInitializer, OutboundMempoolServiceInterface};
 
 mod sync_protocol;
+
+mod sync_status;
 use core::fmt::{Display, Error, Formatter};
 use std::sync::Arc;
 

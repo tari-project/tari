@@ -283,7 +283,8 @@ impl MempoolService {
 /// for either permit. Once it holds the validation permit it is no longer cancellable: validation, insertion and
 /// propagation always run to completion, and the submission permit is held until they have, so that abandoning a
 /// submission after validation started cannot be used to get around the bound (and a transaction that was validated
-/// and stored is always propagated). Read-only requests are simply raced against the requester going away.
+/// and stored is propagated, unless the node is not synced; see [MempoolInboundHandlers]). Read-only requests are
+/// simply raced against the requester going away.
 async fn handle_request(
     mut inbound_handlers: MempoolInboundHandlers,
     request: MempoolRequest,

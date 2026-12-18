@@ -176,6 +176,34 @@ impl TransactionValidator for MockValidator {
     }
 }
 
+/// Chain-linked validation passes; internal consistency validation fails with the given error, against a tip at height
+/// 0
+pub struct InternalFailureValidator(pub fn() -> ValidationError);
+
+impl TransactionValidator for InternalFailureValidator {
+    fn validate_full(&self, _tx: &Transaction) -> Result<(), ValidationError> {
+        Err((self.0)())
+    }
+
+    fn validate_chain_linked(&self, _tx: &Transaction) -> Result<(), ValidationError> {
+        Ok(())
+    }
+
+    fn validate_internal_consistency(
+        &self,
+        _tx: &Transaction,
+        _tip: Option<&ChainMetadata>,
+    ) -> Result<(), ValidationError> {
+        Err((self.0)())
+    }
+
+    fn chain_metadata(&self) -> Result<Option<ChainMetadata>, ValidationError> {
+        Ok(Some(
+            ChainMetadata::new(0, Default::default(), 0, 0, 1u64.into(), 0).expect("valid chain metadata"),
+        ))
+    }
+}
+
 impl<B: BlockchainBackend> FinalHorizonStateValidation<B> for MockValidator {
     fn validate(
         &self,

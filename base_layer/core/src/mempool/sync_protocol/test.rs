@@ -52,24 +52,30 @@ use tari_comms::{
 };
 use tari_shutdown::Shutdown;
 use tari_transaction_components::{
+    consensus::ConsensusConstantsBuilder,
     helpers::borsh::SerializedSize,
     key_manager::KeyManager,
     tari_amount::uT,
     test_helpers::create_tx,
     transaction_components::Transaction,
+    validation::AggregatedBodyValidationError,
 };
 use tari_utilities::ByteArray;
 use tokio::{
-    sync::{broadcast, mpsc},
+    sync::{broadcast, mpsc, watch},
     task,
 };
 
 use crate::{
+    base_node::state_machine_service::states::StatusInfo,
     consensus::BaseNodeConsensusManager,
     mempool::{
         Mempool,
+        MempoolConfig,
         MempoolServiceConfig,
+        failure_budget::FAILURE_BUDGET_MAX_WEIGHT_TXS,
         proto,
+        service::PeerBanPeriods,
         sync_protocol::{
             INVENTORY_INDEXES_MAX_DECODE_ITEMS,
             MAX_FRAME_SIZE,
@@ -82,11 +88,15 @@ use crate::{
             STREAM_ITEM_TIMEOUT,
             decode_frame,
         },
+        sync_status::LocalSyncStatus,
         test_utils::{covenant_over_token_limit, transaction_proto_with_covenant},
         unconfirmed_pool::MAX_BLOCK_TEMPLATE_BODY_BYTES,
     },
     proto as shared_proto,
-    validation::mocks::MockValidator,
+    validation::{
+        ValidationError,
+        mocks::{InternalFailureValidator, MockValidator},
+    },
 };
 
 pub fn create_transactions(n: usize) -> Vec<Transaction> {
@@ -125,8 +135,27 @@ async fn setup(
     // Returned so the caller keeps it alive: dropping it shuts the protocol down.
     Shutdown,
 ) {
-    let (protocol_notif_tx, protocol_notif_rx) = mpsc::channel(1);
     let (mempool, transactions) = new_mempool_with_transactions(num_txns).await;
+    let (protocol_notif_tx, connectivity_manager_mock_state, shutdown) = setup_with_mempool(mempool.clone()).await;
+    (
+        protocol_notif_tx,
+        connectivity_manager_mock_state,
+        mempool,
+        transactions,
+        shutdown,
+    )
+}
+
+/// Runs the sync protocol over `mempool`, with a mock connectivity
+async fn setup_with_mempool(
+    mempool: Mempool,
+) -> (
+    ProtocolNotificationTx<MemorySocket>,
+    ConnectivityManagerMockState,
+    // Returned so the caller keeps it alive: dropping it shuts the protocol down.
+    Shutdown,
+) {
+    let (protocol_notif_tx, protocol_notif_rx) = mpsc::channel(1);
     let (connectivity, connectivity_manager_mock) = create_connectivity_mock();
     let connectivity_manager_mock_state = connectivity_manager_mock.spawn();
     let (block_event_sender, _) = broadcast::channel(1);
@@ -135,21 +164,16 @@ async fn setup(
     let protocol = MempoolSyncProtocol::new(
         Default::default(),
         protocol_notif_rx,
-        mempool.clone(),
+        mempool,
         connectivity,
+        PeerBanPeriods::default(),
         block_receiver,
         shutdown.to_signal(),
     );
 
     task::spawn(protocol.run());
     connectivity_manager_mock_state.wait_until_event_receivers_ready().await;
-    (
-        protocol_notif_tx,
-        connectivity_manager_mock_state,
-        mempool,
-        transactions,
-        shutdown,
-    )
+    (protocol_notif_tx, connectivity_manager_mock_state, shutdown)
 }
 
 #[tokio::test]
@@ -534,6 +558,220 @@ async fn initiator_receiving_frames(num_frames: usize, terminate: bool) -> Resul
         .unwrap()
 }
 
+/// A mempool whose validator rejects every transaction in internal validation, with a ban reason (which sync does not
+/// act on), under rules for which `txn` is a maximum weight transaction
+fn failing_mempool(txn: &Transaction) -> Mempool {
+    mempool_failing_with(txn, || AggregatedBodyValidationError::InvalidAccountingBalance.into())
+}
+
+/// A mempool whose validator rejects every transaction in internal validation with `error`, under rules for which `txn`
+/// is a maximum weight transaction
+fn mempool_failing_with(txn: &Transaction, error: fn() -> ValidationError) -> Mempool {
+    let constants = ConsensusConstantsBuilder::new(Network::LocalNet).build();
+    let weight = txn.calculate_weight(constants.transaction_weight_params()).unwrap();
+    let rules = BaseNodeConsensusManager::builder(Network::LocalNet)
+        .add_consensus_constants(
+            ConsensusConstantsBuilder::new(Network::LocalNet)
+                .with_max_block_transaction_weight(weight)
+                .build(),
+        )
+        .build()
+        .unwrap();
+    let mut config = MempoolConfig::default();
+    config.unconfirmed_pool.min_fee = 0;
+    Mempool::new(config, rules, Box::new(InternalFailureValidator(error)))
+}
+
+/// A peer that syncs from us is charged for the transactions it sends that internal validation rejects too. Once over
+/// its budget it is banned, and the responder ends the session.
+#[tokio::test]
+async fn a_peer_syncing_from_us_over_its_failure_budget_is_banned() {
+    let txn = create_transactions(1).remove(0);
+    let (protocol_notif, connectivity_state, _shutdown) = setup_with_mempool(failing_mempool(&txn)).await;
+    let peer = build_node_identity(PeerFeatures::COMMUNICATION_NODE);
+    let (sock_in, sock_out) = MemorySocket::new_pair();
+    protocol_notif
+        .send(ProtocolNotification::new(
+            MEMPOOL_SYNC_PROTOCOL.clone(),
+            ProtocolEvent::NewInboundSubstream(peer.node_id().clone(), sock_in),
+        ))
+        .await
+        .unwrap();
+    let mut framed = framing::canonical(sock_out, MAX_FRAME_SIZE);
+
+    // Announce transactions the responder does not have, so that it asks for all of them
+    let count = FAILURE_BUDGET_MAX_WEIGHT_TXS + 1;
+    let inventory = proto::TransactionInventory {
+        items: (0..count).map(|i| vec![u8::try_from(i).unwrap(); 32]).collect(),
+    };
+    write_message(&mut framed, inventory).await;
+    let stop: proto::TransactionItem = read_message(&mut framed).await;
+    assert!(stop.transaction.is_none());
+    let indexes: proto::InventoryIndexes = read_message(&mut framed).await;
+    assert_eq!(indexes.indexes.len(), usize::try_from(count).unwrap());
+    for _ in 0..count {
+        write_message(&mut framed, transaction_item(&txn)).await;
+    }
+
+    // The responder bans us before it ends the session
+    let end = tokio::time::timeout(Duration::from_secs(60), framed.next())
+        .await
+        .expect("responder never ended the session");
+    assert!(!matches!(end, Some(Ok(_))), "{end:?}");
+    assert_eq!(connectivity_state.take_banned_peers().await, vec![(
+        peer.node_id().clone(),
+        PeerBanPeriods::default().short,
+        "too many failed transactions".to_string()
+    )]);
+}
+
+/// Runs one initiator session against a peer that sends `txn` `count` times, then the terminator
+async fn initiator_receiving_failing_transactions(
+    mempool: Mempool,
+    connectivity: tari_comms::connectivity::ConnectivityRequester,
+    peer_node_id: tari_comms::peer_manager::NodeId,
+    txn: &Transaction,
+    count: u64,
+) -> Result<(), MempoolProtocolError> {
+    initiator_receiving_failing_transactions_with_status(
+        mempool,
+        connectivity,
+        peer_node_id,
+        txn,
+        count,
+        LocalSyncStatus::default(),
+    )
+    .await
+}
+
+async fn initiator_receiving_failing_transactions_with_status(
+    mempool: Mempool,
+    connectivity: tari_comms::connectivity::ConnectivityRequester,
+    peer_node_id: tari_comms::peer_manager::NodeId,
+    txn: &Transaction,
+    count: u64,
+    sync_status: LocalSyncStatus,
+) -> Result<(), MempoolProtocolError> {
+    let (sock_in, sock_out) = MemorySocket::new_pair();
+    let mut peer = framing::canonical(sock_in, MAX_FRAME_SIZE);
+    let framed = framing::canonical(sock_out, MAX_FRAME_SIZE);
+    let initiator = task::spawn(
+        MempoolPeerProtocol::new(Default::default(), framed, MAX_FRAME_SIZE, peer_node_id, mempool)
+            .with_peer_bans(connectivity, PeerBanPeriods::default().short)
+            .with_sync_status(sync_status)
+            .start_initiator(),
+    );
+    let _inventory: proto::TransactionInventory = read_message(&mut peer).await;
+    for _ in 0..count {
+        peer.feed(transaction_item(txn).to_encoded_bytes().into())
+            .await
+            .unwrap();
+    }
+    peer.feed(Bytes::new()).await.unwrap();
+    peer.flush().await.unwrap();
+    // Sending may fail once the initiator has closed the substream
+    peer.send(proto::InventoryIndexes::default().to_encoded_bytes().into())
+        .await
+        .ok();
+    tokio::time::timeout(Duration::from_secs(60), initiator)
+        .await
+        .expect("initiator never returned")
+        .unwrap()
+}
+
+/// Transactions a peer sends over mempool sync that internal validation rejects are charged to its failure budget,
+/// across sessions. Once over it, the peer is banned and the session ends.
+#[tokio::test]
+async fn a_sync_peer_over_its_failure_budget_is_banned() {
+    let txn = create_transactions(1).remove(0);
+    let mempool = failing_mempool(&txn);
+    let (mut connectivity, connectivity_mock) = create_connectivity_mock();
+    let connectivity_state = connectivity_mock.spawn();
+    let peer_node_id = build_node_identity(PeerFeatures::COMMUNICATION_NODE).node_id().clone();
+
+    initiator_receiving_failing_transactions(
+        mempool.clone(),
+        connectivity.clone(),
+        peer_node_id.clone(),
+        &txn,
+        FAILURE_BUDGET_MAX_WEIGHT_TXS,
+    )
+    .await
+    .unwrap();
+    connectivity.get_connectivity_status().await.unwrap();
+    assert!(connectivity_state.take_banned_peers().await.is_empty());
+
+    let result =
+        initiator_receiving_failing_transactions(mempool, connectivity.clone(), peer_node_id.clone(), &txn, 1).await;
+    assert!(
+        matches!(&result, Err(MempoolProtocolError::TooManyFailedTransactions(peer)) if *peer == peer_node_id),
+        "got {result:?}"
+    );
+    // The mock handles requests in order, so once this is answered the ban is recorded
+    connectivity.get_connectivity_status().await.unwrap();
+    assert_eq!(connectivity_state.take_banned_peers().await, vec![(
+        peer_node_id,
+        PeerBanPeriods::default().short,
+        "too many failed transactions".to_string()
+    )]);
+}
+
+/// While the local node is not synced, a sync peer is not charged for the transactions it sends
+#[tokio::test]
+async fn a_sync_peer_is_not_charged_while_we_are_not_synced() {
+    let txn = create_transactions(1).remove(0);
+    let mempool = failing_mempool(&txn);
+    let (mut connectivity, connectivity_mock) = create_connectivity_mock();
+    let connectivity_state = connectivity_mock.spawn();
+    let peer_node_id = build_node_identity(PeerFeatures::COMMUNICATION_NODE).node_id().clone();
+    let (_status_tx, status_rx) = watch::channel(StatusInfo::new());
+
+    initiator_receiving_failing_transactions_with_status(
+        mempool,
+        connectivity.clone(),
+        peer_node_id,
+        &txn,
+        FAILURE_BUDGET_MAX_WEIGHT_TXS + 1,
+        LocalSyncStatus::new(status_rx),
+    )
+    .await
+    .unwrap();
+    connectivity.get_connectivity_status().await.unwrap();
+    assert!(connectivity_state.take_banned_peers().await.is_empty());
+}
+
+/// Tip-dependent failures are not charged over mempool sync, as an honest peer's pool can hold transactions that
+/// stopped passing height checks many blocks ago. The lock height is far beyond the tip, so gossip would charge these.
+#[tokio::test]
+async fn a_sync_peer_sending_tip_dependent_failures_is_not_banned() {
+    let txn = create_transactions(1).remove(0);
+    let mut kernels = txn.body.kernels().clone();
+    kernels.iter_mut().for_each(|kernel| kernel.lock_height = u64::MAX);
+    let txn = Transaction::new(
+        txn.body.inputs().clone(),
+        txn.body.outputs().clone(),
+        kernels,
+        txn.offset.clone(),
+        txn.script_offset.clone(),
+    );
+    let mempool = mempool_failing_with(&txn, || AggregatedBodyValidationError::MaturityError.into());
+    let (mut connectivity, connectivity_mock) = create_connectivity_mock();
+    let connectivity_state = connectivity_mock.spawn();
+    let peer_node_id = build_node_identity(PeerFeatures::COMMUNICATION_NODE).node_id().clone();
+
+    initiator_receiving_failing_transactions(
+        mempool,
+        connectivity.clone(),
+        peer_node_id,
+        &txn,
+        FAILURE_BUDGET_MAX_WEIGHT_TXS + 1,
+    )
+    .await
+    .unwrap();
+    connectivity.get_connectivity_status().await.unwrap();
+    assert!(connectivity_state.take_banned_peers().await.is_empty());
+}
+
 fn is_frame_ceiling_error(result: &Result<(), MempoolProtocolError>) -> bool {
     matches!(
         result,
@@ -627,6 +865,7 @@ async fn run_returns_when_shutdown_is_triggered() {
         protocol_notif_rx,
         mempool,
         connectivity,
+        PeerBanPeriods::default(),
         block_receiver,
         shutdown.to_signal(),
     );
@@ -796,6 +1035,7 @@ async fn peer_tasks_are_gone_by_the_time_run_returns() {
         protocol_notif_rx,
         mempool,
         connectivity,
+        PeerBanPeriods::default(),
         block_receiver,
         shutdown.to_signal(),
     );

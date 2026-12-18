@@ -24,13 +24,17 @@ use std::{
     collections::HashSet,
     sync::{
         Arc,
+        Mutex,
+        PoisonError,
         RwLock,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
 
 use log::{debug, info};
 use tari_common_types::types::{CompressedSignature, FixedHash, HashOutput, PrivateKey};
+use tari_comms::peer_manager::NodeId;
 use tari_node_components::blocks::Block;
 use tari_transaction_components::{
     BanReason,
@@ -46,11 +50,13 @@ use tokio::{
 use crate::{
     consensus::BaseNodeConsensusManager,
     mempool::{
+        Charge,
         MempoolConfig,
         StateResponse,
         StatsResponse,
         TxStorageResponse,
         error::MempoolError,
+        failure_budget::{FAILURE_BUDGET_MAX_WEIGHT_TXS, FailureBudget},
         mempool_storage::{HeightCheck, MempoolStorage, height_check},
         unconfirmed_pool::{HeightValidation, TemplateFilter, TransactionKey},
     },
@@ -137,6 +143,7 @@ pub struct Mempool {
     // re-check the same transactions: a request waiting for it sees the results of the one before. Never taken while
     // holding the storage lock.
     template_checks: Arc<tokio::sync::Mutex<()>>,
+    failure_budget: Arc<Mutex<FailureBudget>>,
     // The number of height-reading transactions block template requests re-checked
     #[cfg(test)]
     height_checks_run: Arc<std::sync::atomic::AtomicUsize>,
@@ -185,6 +192,7 @@ impl Mempool {
             reconciliation_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_RECONCILIATIONS)),
             sweep_running: Arc::new(AtomicBool::new(false)),
             template_checks: Arc::new(tokio::sync::Mutex::new(())),
+            failure_budget: Default::default(),
             #[cfg(test)]
             height_checks_run: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -211,7 +219,7 @@ impl Mempool {
     /// (see [`MempoolStorage::insert_unlocked`]), with at most a bounded number of transactions being validated at
     /// once.
     pub async fn insert(&self, tx: Arc<Transaction>) -> Result<TxStorageResponse, MempoolError> {
-        let (response, _) = self.insert_with_ban_reason(tx, None).await?;
+        let (response, ..) = self.insert_with_ban_reason(tx, None, Charge::Never).await?;
         Ok(response)
     }
 
@@ -222,23 +230,25 @@ impl Mempool {
         tx: Arc<Transaction>,
         permit: ValidationPermit,
     ) -> Result<TxStorageResponse, MempoolError> {
-        let (response, _) = self.insert_with_ban_reason(tx, Some(permit)).await?;
+        let (response, ..) = self.insert_with_ban_reason(tx, Some(permit), Charge::Never).await?;
         Ok(response)
     }
 
     /// As [Mempool::insert] (or [Mempool::insert_with_permit] if a permit is given), also returning a ban reason if
-    /// the transaction failed a final internal consistency check.
+    /// the transaction failed a final internal consistency check, and whether the rejection is charged to the
+    /// sender's failure budget under `charge` (see [MempoolStorage::insert_unlocked_with_ban_reason]).
     pub async fn insert_with_ban_reason(
         &self,
         tx: Arc<Transaction>,
         permit: Option<ValidationPermit>,
-    ) -> Result<(TxStorageResponse, Option<BanReason>), MempoolError> {
+        charge: Charge,
+    ) -> Result<(TxStorageResponse, Option<BanReason>, bool), MempoolError> {
         let tx_clone = tx.clone();
-        if let Some(rejection) = self
+        if let Some((response, ban_reason)) = self
             .with_read_access(move |storage| Ok(storage.pre_check(&tx_clone)))
             .await?
         {
-            return Ok(rejection);
+            return Ok((response, ban_reason, false));
         }
         let permit = match permit {
             Some(permit) => permit,
@@ -249,7 +259,22 @@ impl Mempool {
             // The permit is held by the blocking task, so that it is only released once validation is done, even if
             // the caller stops waiting for it
             let _permit = permit;
-            MempoolStorage::insert_unlocked_with_ban_reason(&storage, tx)
+            MempoolStorage::insert_unlocked_with_ban_reason(&storage, tx, charge)
+        })
+        .await?
+    }
+
+    /// Whether `tx`, a pool transaction, is still valid for the block after the current tip; if not, it is dropped (see
+    /// [MempoolStorage::recheck_unlocked]). Runs internal validation under a validation permit, `permit` if given.
+    pub async fn recheck(&self, tx: Arc<Transaction>, permit: Option<ValidationPermit>) -> Result<bool, MempoolError> {
+        let permit = match permit {
+            Some(permit) => permit,
+            None => self.acquire_validation_permit().await?,
+        };
+        let storage = self.pool_storage.clone();
+        task::spawn_blocking(move || {
+            let _permit = permit;
+            MempoolStorage::recheck_unlocked(&storage, &tx)
         })
         .await?
     }
@@ -559,6 +584,38 @@ impl Mempool {
     /// Check if the specified transaction is stored in the Mempool.
     pub async fn has_transaction(&self, tx: Arc<Transaction>) -> Result<TxStorageResponse, MempoolError> {
         self.with_read_access(move |storage| storage.has_transaction(&tx)).await
+    }
+
+    /// Charges the weight of `tx`, which internal consistency validation rejected over `path`, to the [FailureBudget]
+    /// of `peer`. Returns true if the peer is over its budget; the caller then bans the peer.
+    pub async fn charge_failure(&self, peer: &NodeId, tx: Arc<Transaction>, path: &str) -> Result<bool, MempoolError> {
+        let excess_sig = tx
+            .first_kernel_excess_sig()
+            .map(|sig| sig.get_signature().to_hex().chars().take(16).collect::<String>())
+            .unwrap_or_default();
+        let (weight, max_weight) = self
+            .with_read_access(move |storage| {
+                let constants = storage.rules.consensus_constants(storage.last_seen_height);
+                let weight = tx
+                    .calculate_weight(constants.transaction_weight_params())
+                    .map_err(|e| MempoolError::InternalError(e.to_string()))?;
+                Ok((weight, constants.max_block_transaction_weight()))
+            })
+            .await?;
+        let budget = max_weight.saturating_mul(FAILURE_BUDGET_MAX_WEIGHT_TXS);
+        let mut failure_budget = self.failure_budget.lock().unwrap_or_else(PoisonError::into_inner);
+        let over_budget = failure_budget.charge(peer, weight, budget, Instant::now());
+        debug!(
+            target: LOG_TARGET,
+            "Charged peer {} {}g over {} for failed transaction {}: {}/{}g of its failure budget spent",
+            peer.short_str(),
+            weight,
+            path,
+            excess_sig,
+            failure_budget.spent(peer),
+            budget
+        );
+        Ok(over_budget)
     }
 
     /// Gathers and returns the stats of the Mempool.

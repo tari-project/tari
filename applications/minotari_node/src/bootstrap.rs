@@ -136,7 +136,11 @@ where B: BlockchainBackend + 'static
 
         debug!(target: LOG_TARGET, "{} sync peer(s) configured", force_sync_node_ids.len());
 
-        let mempool_sync = MempoolSyncInitializer::new(mempool_config, self.mempool.clone());
+        let mempool_sync = MempoolSyncInitializer::new(
+            mempool_config,
+            self.mempool.clone(),
+            PeerBanPeriods::from(&base_node_config.state_machine.blockchain_sync_config),
+        );
         let mempool_protocol = mempool_sync.get_protocol_extension();
 
         let tor_identity = load_tor_identity(&base_node_config.tor_identity_file)?;

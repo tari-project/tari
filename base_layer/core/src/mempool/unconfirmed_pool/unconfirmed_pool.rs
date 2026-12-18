@@ -1352,6 +1352,16 @@ impl UnconfirmedPool {
     }
 
     /// Check if a transaction is available in the UnconfirmedPool
+    /// The key of the pool transaction equal to `tx`, if there is one
+    pub fn key_of(&self, tx: &Transaction) -> Option<TransactionKey> {
+        let excess_sig = tx.first_kernel_excess_sig()?;
+        self.txs_by_signature
+            .get(excess_sig.get_signature())?
+            .iter()
+            .copied()
+            .find(|key| self.tx_by_key.get(key).is_some_and(|e| *e.transaction == *tx))
+    }
+
     pub fn has_tx_with_excess_sig(&self, excess_sig: &CompressedSignature) -> bool {
         self.txs_by_signature
             .get(excess_sig.get_signature())

@@ -129,9 +129,8 @@ impl AggregateBodyInternalConsistencyValidator {
 
         validate_versions(body, constants)?;
 
-        let network = self.consensus_manager.network().as_network();
         for output in body.outputs() {
-            validate_individual_output(output, constants, network)?;
+            check_output_structure(output, constants)?;
         }
         // Every spent output had its script size checked when it was created, so this only rejects inputs that can
         // never be valid. It runs before any input script is executed, to bound the cost of executing them.
@@ -140,20 +139,30 @@ impl AggregateBodyInternalConsistencyValidator {
         // Check that inputs are allowed to be spent
         check_maturity(height, body.inputs())?;
         check_kernel_lock_height(height, body.kernels())?;
-        // Covenants need no crypto and their evaluation cost is bounded, so they run before the kernel sum, range
-        // proofs and scripts.
+        // Covenants need no crypto and their evaluation cost is bounded, so they run before the kernel sum, scripts,
+        // output signatures and range proofs.
         validate_covenants(body, height)?;
 
+        // The kernel sum stays before the scripts, so that reaching a script failure needs a balanced body with valid
+        // kernel signatures. It does not prove knowledge of the spent outputs' openings, and scripts run before the
+        // output signatures and range proofs, so any peer can reach a failing script that reads the height (which the
+        // mempool never bans) by spending any such output on chain; the mempool's per-peer failure budget bounds it.
         let total_offset =
             CompressedCommitment::from_commitment(self.factories.commitment.commit_value(tx_offset, total_reward.0));
         validate_kernel_sum(body, total_offset, &self.factories.commitment)?;
 
+        // Scripts run before the output signatures and range proofs, so that a script failure costs the node little.
+        let script_offset_g = CompressedPublicKey::from_secret_key(script_offset);
+        validate_script_and_script_offset(body, script_offset_g, &self.factories.commitment, prev_header, height)?;
+
+        let network = self.consensus_manager.network().as_network();
+        for output in body.outputs() {
+            verify_output_signatures(output, constants, network)?;
+        }
+
         if !self.bypass_range_proof_verification {
             validate_range_proofs(body, &self.factories.range_proof)?;
         }
-
-        let script_offset_g = CompressedPublicKey::from_secret_key(script_offset);
-        validate_script_and_script_offset(body, script_offset_g, &self.factories.commitment, prev_header, height)?;
 
         check_total_burned(body)?;
 
@@ -188,6 +197,15 @@ pub fn validate_individual_output(
     consensus_constants: &ConsensusConstants,
     network: Network,
 ) -> Result<(), AggregatedBodyValidationError> {
+    check_output_structure(output, consensus_constants)?;
+    verify_output_signatures(output, consensus_constants, network)
+}
+
+/// The checks of [validate_individual_output] that do no crypto: types, sizes, lengths and feature rules
+fn check_output_structure(
+    output: &TransactionOutput,
+    consensus_constants: &ConsensusConstants,
+) -> Result<(), AggregatedBodyValidationError> {
     check_permitted_output_types(consensus_constants, output)?;
     AggregateBody::check_output_coinbase_extra(
         output,
@@ -199,11 +217,18 @@ pub fn validate_individual_output(
     check_permitted_range_proof_types(consensus_constants, output)?;
     check_range_proof_presence(output)?;
     check_sidechain_data_rules(output)?;
-    check_burn_claim_script(output)?;
-    output.verify_metadata_signature()?;
-    check_sidechain_features(consensus_constants, output, network)?;
+    check_burn_claim_script(output)
+}
 
-    Ok(())
+/// The checks of [validate_individual_output] that verify signatures: the metadata signature, and the proofs and
+/// signatures of sidechain features
+fn verify_output_signatures(
+    output: &TransactionOutput,
+    consensus_constants: &ConsensusConstants,
+    network: Network,
+) -> Result<(), AggregatedBodyValidationError> {
+    output.verify_metadata_signature()?;
+    check_sidechain_features(consensus_constants, output, network)
 }
 
 /// Verify the signatures in all kernels contained in this aggregate body. Clients must provide an offset that
@@ -379,7 +404,7 @@ fn validate_script_and_script_offset(
     // lets count up the input script public keys
     let mut input_keys = UncompressedPublicKey::default();
     let prev_hash: [u8; 32] = prev_header.unwrap_or_default().as_slice().try_into().unwrap_or([0; 32]);
-    for input in body.inputs() {
+    for (index, input) in body.inputs().iter().enumerate() {
         let height_dependent = input.script().is_ok_and(|s| s.is_context_sensitive());
         let context = ScriptContext::new(height, &prev_hash, input.commitment()?);
         let key = input
@@ -388,6 +413,7 @@ fn validate_script_and_script_offset(
             .map_err(|error| AggregatedBodyValidationError::InputScript {
                 error,
                 height_dependent,
+                input: index,
             })?;
         input_keys = input_keys + key;
     }
@@ -425,6 +451,33 @@ pub fn run_height_reading_scripts(
         }
     }
     Ok(keys)
+}
+
+/// Runs the input scripts that read the block height for the block at `height` on top of `prev_hash`, and verifies
+/// their script signatures against the keys they return. The other inputs and the script offset are not checked. The
+/// input at index `first`, if given, is checked before the others, so that a body it still fails costs one script.
+pub fn verify_height_reading_scripts(
+    body: &AggregateBody,
+    height: u64,
+    prev_hash: &HashOutput,
+    factory: &CommitmentFactory,
+    first: Option<usize>,
+) -> Result<(), TransactionError> {
+    let prev_hash: [u8; 32] = prev_hash.as_slice().try_into().unwrap_or([0; 32]);
+    let first_input = first.and_then(|index| body.inputs().get(index));
+    let others = body
+        .inputs()
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| Some(*index) != first)
+        .map(|(_, input)| input);
+    for input in first_input.into_iter().chain(others) {
+        if input.script()?.is_context_sensitive() {
+            let context = ScriptContext::new(height, &prev_hash, input.commitment()?);
+            input.run_and_verify_script(factory, Some(context))?;
+        }
+    }
+    Ok(())
 }
 
 /// Evaluates the input covenants of `body` for the block at `height`, within [`MAX_COVENANT_WORK_PER_BODY`]
@@ -1423,7 +1476,7 @@ mod test {
         use super::*;
         use crate::{
             test_helpers::{TestParams, UtxoTestParams, spend_utxos},
-            transaction_components::WalletOutput,
+            transaction_components::{Transaction, WalletOutput},
             txn_schema,
         };
 
@@ -1462,14 +1515,16 @@ mod test {
             let err = check(vec![input(&key_manager, script!(Return).unwrap())], Default::default());
             assert!(matches!(err, AggregatedBodyValidationError::InputScript {
                 error: TransactionError::ScriptError(_),
-                height_dependent: false
+                height_dependent: false,
+                ..
             }));
 
             let not_yet = input(&key_manager, script!(CheckHeightVerify(HEIGHT + 1)).unwrap());
             let err = check(vec![not_yet], Default::default());
             assert!(matches!(err, AggregatedBodyValidationError::InputScript {
                 error: TransactionError::ScriptError(_),
-                height_dependent: true
+                height_dependent: true,
+                ..
             }));
         }
 
@@ -1480,6 +1535,7 @@ mod test {
             let err = check(vec![height_reading(&key_manager), failing], Default::default());
             assert!(matches!(err, AggregatedBodyValidationError::InputScript {
                 height_dependent: false,
+                input: 1,
                 ..
             }));
         }
@@ -1495,7 +1551,8 @@ mod test {
                         err,
                         AggregatedBodyValidationError::InputScript {
                             error: TransactionError::InvalidSignatureError(_),
-                            height_dependent
+                            height_dependent,
+                            ..
                         } if height_dependent == expected
                     ),
                     "{err:?}"
@@ -1534,11 +1591,10 @@ mod test {
             ));
         }
 
-        /// A script that returns a different key below height 100 is only valid at or above it
-        #[test]
-        fn height_branching_script_fails_only_below_its_height() {
-            let key_manager = KeyManager::new_random().unwrap();
-            let params = TestParams::new(&key_manager);
+        /// A transaction with two outputs spending an output whose script returns a different key below height 100,
+        /// so it is only valid at or above it
+        fn height_branching_tx(key_manager: &KeyManager) -> Transaction {
+            let params = TestParams::new(key_manager);
             let other = Box::new(test_helpers::new_public_key());
             let signed = Box::new(params.script_key_pk.clone());
             let script =
@@ -1550,10 +1606,32 @@ mod test {
                     input_data: Some(ExecutionStack::default()),
                     ..Default::default()
                 },
-                &key_manager,
+                key_manager,
             );
-            let (tx, _) = spend_utxos(txn_schema!(from: vec![utxo], to: vec![50_000.into()]), &key_manager);
+            let schema = txn_schema!(from: vec![utxo], to: vec![30_000.into(), 30_000.into()]);
+            spend_utxos(schema, key_manager).0
+        }
 
+        fn validator(bypass_range_proof_verification: bool) -> AggregateBodyInternalConsistencyValidator {
+            AggregateBodyInternalConsistencyValidator::new(
+                bypass_range_proof_verification,
+                ConsensusManager::builder(Network::LocalNet).build(),
+                CryptoFactories::default(),
+            )
+        }
+
+        fn is_height_script_failure(err: &AggregatedBodyValidationError) -> bool {
+            matches!(err, AggregatedBodyValidationError::InputScript {
+                error: TransactionError::InvalidSignatureError(_),
+                height_dependent: true,
+                ..
+            })
+        }
+
+        #[test]
+        fn height_branching_script_fails_only_below_its_height() {
+            let key_manager = KeyManager::new_random().unwrap();
+            let tx = height_branching_tx(&key_manager);
             let validator = AggregateBodyInternalConsistencyValidator::new(
                 true,
                 ConsensusManager::builder(Network::LocalNet).build(),
@@ -1561,14 +1639,86 @@ mod test {
             );
             let validate = |height| validator.validate(&tx.body, &tx.offset, &tx.script_offset, None, None, height);
             let err = validate(99).unwrap_err();
+            assert!(is_height_script_failure(&err), "{err:?}");
+            validate(100).unwrap();
+        }
+
+        #[test]
+        fn height_reading_scripts_are_verified_at_the_given_height() {
+            let key_manager = KeyManager::new_random().unwrap();
+            let tx = height_branching_tx(&key_manager);
+            let verify = |height| {
+                verify_height_reading_scripts(
+                    &tx.body,
+                    height,
+                    &Default::default(),
+                    &CommitmentFactory::default(),
+                    Some(0),
+                )
+            };
+            assert!(matches!(verify(99), Err(TransactionError::InvalidSignatureError(_))));
+            verify(100).unwrap();
+        }
+
+        #[test]
+        fn kernel_sum_is_checked_before_scripts() {
+            let key_manager = KeyManager::new_random().unwrap();
+            let tx = height_branching_tx(&key_manager);
+            let offset = PrivateKey::random(&mut rand::rng());
+            let err = validator(true)
+                .validate(&tx.body, &offset, &tx.script_offset, None, None, 99)
+                .unwrap_err();
             assert!(
-                matches!(err, AggregatedBodyValidationError::InputScript {
-                    error: TransactionError::InvalidSignatureError(_),
-                    height_dependent: true
-                }),
+                matches!(err, AggregatedBodyValidationError::InvalidAccountingBalance),
                 "{err:?}"
             );
-            validate(100).unwrap();
+        }
+
+        #[test]
+        fn scripts_are_checked_before_range_proofs() {
+            let key_manager = KeyManager::new_random().unwrap();
+            let tx = height_branching_tx(&key_manager);
+            let mut outputs = tx.body.outputs().clone();
+            // A proof for a different commitment does not verify, but the metadata signature does not cover it
+            outputs[0].proof = outputs[1].proof.clone();
+            let body =
+                AggregateBody::new_sorted_unchecked(tx.body.inputs().clone(), outputs, tx.body.kernels().clone());
+            let validate = |height| validator(false).validate(&body, &tx.offset, &tx.script_offset, None, None, height);
+
+            let err = validate(99).unwrap_err();
+            assert!(is_height_script_failure(&err), "{err:?}");
+            // Once the script passes, the range proofs are verified and fail
+            let err = validate(100).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    AggregatedBodyValidationError::TransactionError(TransactionError::RangeProofError(_))
+                ),
+                "{err:?}"
+            );
+        }
+
+        #[test]
+        fn scripts_are_checked_before_output_signatures() {
+            let key_manager = KeyManager::new_random().unwrap();
+            let tx = height_branching_tx(&key_manager);
+            let mut outputs = tx.body.outputs().clone();
+            outputs[0].metadata_signature = outputs[1].metadata_signature.clone();
+            let body =
+                AggregateBody::new_sorted_unchecked(tx.body.inputs().clone(), outputs, tx.body.kernels().clone());
+            let validate = |height| validator(true).validate(&body, &tx.offset, &tx.script_offset, None, None, height);
+
+            let err = validate(99).unwrap_err();
+            assert!(is_height_script_failure(&err), "{err:?}");
+            // Once the script passes, the metadata signatures are verified and fail
+            let err = validate(100).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    AggregatedBodyValidationError::TransactionError(TransactionError::InvalidSignatureError(_))
+                ),
+                "{err:?}"
+            );
         }
     }
 }

@@ -45,6 +45,8 @@ pub enum MempoolProtocolError {
     SendTimeout,
     #[error("Receive timeout occurred")]
     RecvTimeout,
+    #[error("Peer `{0}` sent too many transactions that failed validation")]
+    TooManyFailedTransactions(NodeId),
     #[error("Peer `{peer}` sent more than the agreed maximum of {max} transaction(s)")]
     TooManyTransactions { peer: NodeId, max: usize },
     #[error("Peer `{peer}` asked for {count} inventory index(es), but only {max} inventory item(s) were sent")]

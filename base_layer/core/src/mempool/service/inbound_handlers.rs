@@ -20,7 +20,10 @@
 // WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 // USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use std::sync::Arc;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use log::*;
 use tari_comms::{connectivity::ConnectivityRequester, peer_manager::NodeId};
@@ -35,10 +38,12 @@ use crate::{
     base_node::comms_interface::{BlockEvent, BlockEvent::AddBlockErrored},
     chain_storage::BlockAddResult,
     mempool::{
+        Charge,
         Mempool,
         MempoolError,
         TxStorageResponse,
         ValidationPermit,
+        failure_budget::FAILURE_BUDGET_BAN_REASON,
         service::{
             MempoolRequest,
             MempoolResponse,
@@ -47,10 +52,15 @@ use crate::{
             PeerBanPeriods,
             initializer::{ExtractTransactionError, extract_transaction},
         },
+        sync_status::LocalSyncStatus,
     },
 };
 
 pub const LOG_TARGET: &str = "c::mp::service::inbound_handlers";
+
+/// The most transactions remembered as stored but not propagated while the node was not synced; the oldest are
+/// forgotten first, and are then only offered to peers through mempool sync
+const MAX_HELD_BACK_TXS: usize = 1_024;
 
 /// The MempoolInboundHandlers is used to handle all received inbound mempool requests and transactions from remote
 /// nodes.
@@ -59,6 +69,10 @@ pub struct MempoolInboundHandlers {
     mempool: Mempool,
     outbound_service: OutboundMempoolServiceInterface,
     peer_bans: Option<(ConnectivityRequester, PeerBanPeriods)>,
+    sync_status: LocalSyncStatus,
+    /// First kernel excess signatures (hex) of transactions stored but not propagated because the node was not synced,
+    /// oldest first. Shared by every clone, as each request is handled by its own clone.
+    held_back: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl MempoolInboundHandlers {
@@ -68,7 +82,15 @@ impl MempoolInboundHandlers {
             mempool,
             outbound_service,
             peer_bans: None,
+            sync_status: LocalSyncStatus::default(),
+            held_back: Arc::default(),
         }
+    }
+
+    /// While the local node is not synced, accepted transactions are not propagated and peers are not charged
+    pub(crate) fn with_sync_status(mut self, sync_status: LocalSyncStatus) -> Self {
+        self.sync_status = sync_status;
+        self
     }
 
     /// Ban peers that send transactions which are never valid on the gossip path.
@@ -106,7 +128,7 @@ impl MempoolInboundHandlers {
                     "Transaction ({first_tx_kernel_excess_sig}) submitted using request."
                 );
                 Ok(MempoolResponse::TxStorage(
-                    self.submit_transaction(tx, None, None).await?.0,
+                    self.submit_transaction(tx, None, None, false).await?.0,
                 ))
             },
             SubmitTransactionFromPeer { tx, source_peer } => {
@@ -120,7 +142,7 @@ impl MempoolInboundHandlers {
                     "Transaction ({first_tx_kernel_excess_sig}) submitted using request from peer {source_peer}."
                 );
                 Ok(MempoolResponse::TxStorage(
-                    self.submit_transaction(tx, Some(source_peer), None).await?.0,
+                    self.submit_transaction(tx, Some(source_peer), None, false).await?.0,
                 ))
             },
             GetFeePerGramStats { count, tip_height } => {
@@ -156,7 +178,7 @@ impl MempoolInboundHandlers {
             "Transaction ({first_tx_kernel_excess_sig}) submitted using request."
         );
         Ok(MempoolResponse::TxStorage(
-            self.submit_transaction(tx, source_peer, Some(permit)).await?.0,
+            self.submit_transaction(tx, source_peer, Some(permit), false).await?.0,
         ))
     }
 
@@ -212,7 +234,7 @@ impl MempoolInboundHandlers {
             source_peer.public_key
         );
         let ban_reason = self
-            .handle_transaction_inner(inner, Some(source_peer.node_id.clone()), Some(permit))
+            .handle_transaction_inner(inner, Some(source_peer.node_id.clone()), Some(permit), true)
             .await?;
         let Some(reason) = ban_reason else {
             return Ok(());
@@ -227,7 +249,7 @@ impl MempoolInboundHandlers {
         tx: Transaction,
         source_peer: Option<NodeId>,
     ) -> Result<(), MempoolServiceError> {
-        self.handle_transaction_inner(tx, source_peer, None).await?;
+        self.handle_transaction_inner(tx, source_peer, None, false).await?;
         Ok(())
     }
 
@@ -237,6 +259,7 @@ impl MempoolInboundHandlers {
         tx: Transaction,
         source_peer: Option<NodeId>,
         permit: Option<ValidationPermit>,
+        bans_source: bool,
     ) -> Result<Option<BanReason>, MempoolServiceError> {
         let first_tx_kernel_excess_sig = tx
             .first_kernel_excess_sig()
@@ -252,18 +275,21 @@ impl MempoolInboundHandlers {
                 .map(|p| format!("remote peer: {p}"))
                 .unwrap_or_else(|| "local services".to_string())
         );
-        let (_, ban_reason) = self.submit_transaction(tx, source_peer, permit).await?;
+        let (_, ban_reason) = self.submit_transaction(tx, source_peer, permit, bans_source).await?;
         Ok(ban_reason)
     }
 
     /// Submits a transaction to the mempool and propagate valid transactions. If a validation `permit` is given, it
     /// is used for validation instead of acquiring a new one. Also returns a ban reason if the transaction failed a
-    /// final internal consistency check; only the gossip path acts on it.
+    /// final internal consistency check; only the gossip path acts on it, and sets `bans_source`. A transaction from
+    /// a peer that internal consistency validation rejected is charged to the peer's failure budget (see
+    /// [Mempool::charge_failure]), unless the caller bans the peer for it instead.
     async fn submit_transaction(
         &mut self,
         tx: Transaction,
         source_peer: Option<NodeId>,
         permit: Option<ValidationPermit>,
+        bans_source: bool,
     ) -> Result<(TxStorageResponse, Option<BanReason>), MempoolServiceError> {
         trace!(target: LOG_TARGET, "submit_transaction: {tx}");
 
@@ -275,15 +301,66 @@ impl MempoolInboundHandlers {
             .get_signature()
             .to_hex();
         if tx_storage.is_stored() {
-            debug!(
-                target: LOG_TARGET,
-                "Mempool already has transaction: {kernel_excess_sig}"
-            );
+            // Only a transaction held back while not synced is propagated again, so that duplicates are not amplified.
+            // A transaction counts as stored if its kernels are, so the pool's validated copy is propagated, and only
+            // if it is exactly the one submitted; never the submitted body.
+            let held_back = if matches!(tx_storage, TxStorageResponse::UnconfirmedPool) &&
+                self.sync_status.is_synced() &&
+                self.is_held_back(&kernel_excess_sig)
+            {
+                self.stored_copy(&tx).await?
+            } else {
+                None
+            };
+            if let Some(stored) = held_back {
+                self.take_held_back(&kernel_excess_sig);
+                // It was last checked when it was stored or the node synced, so it may no longer be valid at the tip
+                if self.mempool.recheck(stored.clone(), permit).await? {
+                    debug!(
+                        target: LOG_TARGET,
+                        "Propagate transaction ({kernel_excess_sig}), held back while the node was not synced, to \
+                         network."
+                    );
+                    self.outbound_service
+                        .propagate_tx(stored, source_peer.into_iter().collect())
+                        .await?;
+                } else {
+                    debug!(
+                        target: LOG_TARGET,
+                        "Not propagating transaction ({kernel_excess_sig}), held back while the node was not synced, \
+                         as it is no longer valid at the tip"
+                    );
+                }
+            } else {
+                debug!(
+                    target: LOG_TARGET,
+                    "Mempool already has transaction: {kernel_excess_sig}"
+                );
+            }
             return Ok((tx_storage, None));
         }
-        let result = self.mempool.insert_with_ban_reason(tx.clone(), permit).await;
+        let synced = self.sync_status.is_synced();
+        let result = self
+            .mempool
+            .insert_with_ban_reason(
+                tx.clone(),
+                permit,
+                if source_peer.is_some() && synced {
+                    Charge::UnlessNearTip
+                } else {
+                    Charge::Never
+                },
+            )
+            .await;
         match result {
-            Ok((tx_storage, ban_reason)) => {
+            Ok((tx_storage, ban_reason, chargeable)) => {
+                if let Some(peer) = &source_peer &&
+                    chargeable &&
+                    !(bans_source && ban_reason.is_some())
+                {
+                    self.charge_failure(peer, tx.clone(), if bans_source { "gossip" } else { "peer RPC" })
+                        .await?;
+                }
                 #[cfg(feature = "metrics")]
                 if tx_storage.is_stored() {
                     metrics::inbound_transactions().inc();
@@ -296,20 +373,82 @@ impl MempoolInboundHandlers {
                     target: LOG_TARGET,
                     "Transaction inserted into mempool: {kernel_excess_sig}, pool: {tx_storage}"
                 );
-                // propagate the tx if it was accepted to the unconfirmed pool
+                // propagate the tx if it was accepted to the unconfirmed pool, and only if it was validated at the
+                // network tip; otherwise it is propagated if it is submitted again once the node is synced
                 if matches!(tx_storage, TxStorageResponse::UnconfirmedPool) {
-                    debug!(
-                        target: LOG_TARGET,
-                        "Propagate transaction ({kernel_excess_sig}) to network."
-                    );
-                    self.outbound_service
-                        .propagate_tx(tx, source_peer.into_iter().collect())
-                        .await?;
+                    if synced {
+                        debug!(
+                            target: LOG_TARGET,
+                            "Propagate transaction ({kernel_excess_sig}) to network."
+                        );
+                        self.outbound_service
+                            .propagate_tx(tx, source_peer.into_iter().collect())
+                            .await?;
+                    } else {
+                        debug!(
+                            target: LOG_TARGET,
+                            "Not propagating transaction ({kernel_excess_sig}) while the node is not synced"
+                        );
+                        self.hold_back(kernel_excess_sig);
+                    }
                 }
                 Ok((tx_storage, ban_reason))
             },
             Err(e) => Err(MempoolServiceError::MempoolError(e)),
         }
+    }
+
+    /// Remembers a transaction stored but not propagated because the node was not synced
+    fn hold_back(&self, excess_sig: String) {
+        let mut held_back = self.held_back.lock().unwrap_or_else(PoisonError::into_inner);
+        if held_back.len() >= MAX_HELD_BACK_TXS {
+            held_back.pop_front();
+        }
+        held_back.push_back(excess_sig);
+    }
+
+    fn is_held_back(&self, excess_sig: &str) -> bool {
+        self.held_back
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|held| held == excess_sig)
+    }
+
+    fn take_held_back(&self, excess_sig: &str) {
+        let mut held_back = self.held_back.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(index) = held_back.iter().position(|held| held == excess_sig) {
+            held_back.remove(index);
+        }
+    }
+
+    /// The pool's copy of `tx`, if a single pool transaction equals it
+    async fn stored_copy(&self, tx: &Transaction) -> Result<Option<Arc<Transaction>>, MempoolServiceError> {
+        let excess_sigs = tx
+            .body
+            .kernels()
+            .iter()
+            .map(|kernel| kernel.excess_sig.get_signature().clone())
+            .collect();
+        let (stored, _) = self.mempool.retrieve_by_excess_sigs(excess_sigs).await?;
+        Ok(stored.into_iter().find(|stored| **stored == *tx))
+    }
+
+    /// Charges the weight of `tx` to the failure budget of `peer`, and bans the peer if that takes it over budget
+    async fn charge_failure(
+        &mut self,
+        peer: &NodeId,
+        tx: Arc<Transaction>,
+        path: &str,
+    ) -> Result<(), MempoolServiceError> {
+        if self.mempool.charge_failure(peer, tx, path).await? {
+            let reason = BanReason {
+                reason: FAILURE_BUDGET_BAN_REASON.to_string(),
+                ban_duration: BanPeriod::Short,
+            };
+            self.ban_peer(peer, reason).await;
+        }
+        Ok(())
     }
 
     async fn ban_peer(&mut self, node_id: &NodeId, reason: BanReason) {
@@ -391,29 +530,75 @@ impl MempoolInboundHandlers {
 #[cfg(test)]
 mod test {
     use prost::Message;
-    use tari_common_types::types::FixedHash;
+    use tari_common_types::{chain_metadata::ChainMetadata, types::FixedHash};
     use tari_p2p::tari_message::TariMessageType;
-    use tari_transaction_components::{MicroMinotari, key_manager::KeyManager, tx};
-    use tokio::sync::mpsc;
+    use tari_transaction_components::{
+        MicroMinotari,
+        key_manager::KeyManager,
+        tx,
+        validation::AggregatedBodyValidationError,
+    };
+    use tokio::sync::{mpsc, watch};
 
     use super::*;
     use crate::{
+        base_node::state_machine_service::states::{StateInfo, StatusInfo, events_and_states::ListeningInfo},
         mempool::MempoolConfig,
         proto,
         test_helpers::{create_consensus_rules, create_peer_message},
-        validation::mocks::MockValidator,
+        validation::{TransactionValidator, ValidationError, mocks::MockValidator},
     };
 
     /// Receives the transactions the handlers propagate, with the peers they are not sent to
     type PropagatedTxs = mpsc::UnboundedReceiver<(Arc<Transaction>, Vec<NodeId>)>;
 
     fn create_handlers() -> (MempoolInboundHandlers, Mempool, PropagatedTxs) {
+        create_handlers_with_validator(Box::new(MockValidator::new(true)))
+    }
+
+    fn create_handlers_with_validator(
+        validator: Box<dyn TransactionValidator>,
+    ) -> (MempoolInboundHandlers, Mempool, PropagatedTxs) {
         let mut config = MempoolConfig::default();
         config.unconfirmed_pool.min_fee = 0;
-        let mempool = Mempool::new(config, create_consensus_rules(), Box::new(MockValidator::new(true)));
+        let mempool = Mempool::new(config, create_consensus_rules(), validator);
         let (tx_sender, tx_receiver) = mpsc::unbounded_channel();
         let handlers = MempoolInboundHandlers::new(mempool.clone(), OutboundMempoolServiceInterface::new(tx_sender));
         (handlers, mempool, tx_receiver)
+    }
+
+    /// Validates every transaction, against a tip at height 0, until internal validation is set to fail
+    #[derive(Clone, Default)]
+    struct TipValidator {
+        internal_fails: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl TransactionValidator for TipValidator {
+        fn validate_full(&self, _tx: &Transaction) -> Result<(), ValidationError> {
+            unreachable!("the mempool validates in stages")
+        }
+
+        fn validate_chain_linked(&self, _tx: &Transaction) -> Result<(), ValidationError> {
+            Ok(())
+        }
+
+        fn validate_internal_consistency(
+            &self,
+            _tx: &Transaction,
+            _tip: Option<&ChainMetadata>,
+        ) -> Result<(), ValidationError> {
+            if self.internal_fails.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(AggregatedBodyValidationError::MaturityError.into())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn chain_metadata(&self) -> Result<Option<ChainMetadata>, ValidationError> {
+            Ok(Some(
+                ChainMetadata::new(0, Default::default(), 0, 0, 1u64.into(), 0).expect("valid chain metadata"),
+            ))
+        }
     }
 
     #[tokio::test]
@@ -495,6 +680,167 @@ mod test {
         let (propagated_tx, excluded) = propagated.try_recv().unwrap();
         assert_eq!(propagated_tx, tx);
         assert_eq!(excluded, vec![source]);
+    }
+
+    /// A status the state machine publishes once the node is synced
+    fn synced_status() -> StatusInfo {
+        StatusInfo {
+            bootstrapped: true,
+            state_info: StateInfo::Listening(ListeningInfo::new(true, 0, 0, false)),
+            ..StatusInfo::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_transactions_are_only_propagated_while_synced() {
+        let (handlers, mempool, mut propagated) = create_handlers();
+        let (status_tx, status_rx) = watch::channel(StatusInfo::new());
+        let mut handlers = handlers.with_sync_status(LocalSyncStatus::new(status_rx));
+        let key_manager = KeyManager::new_random().unwrap();
+        let tx = || {
+            tx!(MicroMinotari(100_000), fee: MicroMinotari(5), inputs: 1, outputs: 1, &key_manager)
+                .expect("Failed to get tx")
+                .0
+        };
+
+        // Validated and stored, but not propagated
+        let response = handlers
+            .handle_request(MempoolRequest::SubmitTransaction(tx()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            response,
+            MempoolResponse::TxStorage(TxStorageResponse::UnconfirmedPool)
+        ));
+        assert_eq!(mempool.stats().await.unwrap().unconfirmed_txs, 1);
+        assert!(propagated.try_recv().is_err());
+
+        status_tx.send(synced_status()).unwrap();
+        let synced_tx = tx();
+        handlers
+            .handle_request(MempoolRequest::SubmitTransaction(synced_tx.clone()))
+            .await
+            .unwrap();
+        assert_eq!(*propagated.try_recv().unwrap().0, synced_tx);
+        // A duplicate of a transaction propagated when it was stored is not propagated again
+        handlers
+            .handle_request(MempoolRequest::SubmitTransaction(synced_tx))
+            .await
+            .unwrap();
+        assert!(propagated.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_transaction_held_back_while_not_synced_is_propagated_once_when_submitted_again() {
+        let (handlers, _mempool, mut propagated) = create_handlers_with_validator(Box::new(TipValidator::default()));
+        let (status_tx, status_rx) = watch::channel(StatusInfo::new());
+        let mut handlers = handlers.with_sync_status(LocalSyncStatus::new(status_rx));
+        let key_manager = KeyManager::new_random().unwrap();
+        let tx = tx!(MicroMinotari(100_000), fee: MicroMinotari(5), inputs: 1, outputs: 1, &key_manager)
+            .expect("Failed to get tx")
+            .0;
+        let peer = NodeId::default();
+        let submit = async |handlers: &mut MempoolInboundHandlers| {
+            handlers
+                .handle_request(MempoolRequest::SubmitTransactionFromPeer {
+                    tx: tx.clone(),
+                    source_peer: peer.clone(),
+                })
+                .await
+                .unwrap();
+        };
+
+        submit(&mut handlers).await;
+        assert!(propagated.try_recv().is_err());
+        // Still not synced, so still held back
+        submit(&mut handlers).await;
+        assert!(propagated.try_recv().is_err());
+
+        status_tx.send(synced_status()).unwrap();
+        submit(&mut handlers).await;
+        let (propagated_tx, excluded) = propagated.try_recv().unwrap();
+        assert_eq!(*propagated_tx, tx);
+        assert_eq!(excluded, vec![peer.clone()]);
+        submit(&mut handlers).await;
+        assert!(propagated.try_recv().is_err());
+    }
+
+    /// A held back transaction that is no longer valid at the tip when it is submitted again is dropped, not propagated
+    #[tokio::test]
+    async fn a_held_back_transaction_no_longer_valid_at_the_tip_is_not_propagated() {
+        let validator = TipValidator::default();
+        let (handlers, mempool, mut propagated) = create_handlers_with_validator(Box::new(validator.clone()));
+        let (status_tx, status_rx) = watch::channel(StatusInfo::new());
+        let mut handlers = handlers.with_sync_status(LocalSyncStatus::new(status_rx));
+        let key_manager = KeyManager::new_random().unwrap();
+        let tx = tx!(MicroMinotari(100_000), fee: MicroMinotari(5), inputs: 1, outputs: 1, &key_manager)
+            .expect("Failed to get tx")
+            .0;
+        handlers
+            .handle_request(MempoolRequest::SubmitTransaction(tx.clone()))
+            .await
+            .unwrap();
+        assert!(propagated.try_recv().is_err());
+
+        status_tx.send(synced_status()).unwrap();
+        validator
+            .internal_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        handlers
+            .handle_request(MempoolRequest::SubmitTransaction(tx))
+            .await
+            .unwrap();
+        assert!(propagated.try_recv().is_err());
+        assert_eq!(mempool.stats().await.unwrap().unconfirmed_txs, 0);
+    }
+
+    /// Only the pool's copy of a held back transaction is propagated, and only for an exact resubmission
+    #[tokio::test]
+    async fn a_held_back_transaction_is_only_propagated_for_an_exact_resubmission() {
+        let (handlers, _mempool, mut propagated) = create_handlers_with_validator(Box::new(TipValidator::default()));
+        let (status_tx, status_rx) = watch::channel(StatusInfo::new());
+        let mut handlers = handlers.with_sync_status(LocalSyncStatus::new(status_rx));
+        let key_manager = KeyManager::new_random().unwrap();
+        let [t1, t2, other] = [(); 3].map(|_| {
+            tx!(MicroMinotari(100_000), fee: MicroMinotari(5), inputs: 1, outputs: 1, &key_manager)
+                .expect("Failed to get tx")
+                .0
+        });
+        let submit = async |handlers: &mut MempoolInboundHandlers, tx: Transaction| {
+            handlers
+                .handle_request(MempoolRequest::SubmitTransaction(tx))
+                .await
+                .unwrap();
+        };
+        submit(&mut handlers, t1.clone()).await;
+        submit(&mut handlers, t2.clone()).await;
+        assert!(propagated.try_recv().is_err());
+        status_tx.send(synced_status()).unwrap();
+
+        // The same kernels with another body
+        let forged = Transaction::new(
+            t1.body.inputs().clone(),
+            other.body.outputs().clone(),
+            t1.body.kernels().clone(),
+            t1.offset.clone(),
+            t1.script_offset.clone(),
+        );
+        submit(&mut handlers, forged).await;
+        assert!(propagated.try_recv().is_err());
+
+        // A union of held back transactions
+        #[allow(clippy::arithmetic_side_effects)] // Transaction aggregation, not integer arithmetic
+        let mut union = t1.clone() + t2.clone();
+        union.body.sort();
+        submit(&mut handlers, union).await;
+        assert!(propagated.try_recv().is_err());
+
+        // Each is still propagated when resubmitted as it was stored
+        for tx in [t1, t2] {
+            submit(&mut handlers, tx.clone()).await;
+            assert_eq!(*propagated.try_recv().unwrap().0, tx);
+            assert!(propagated.try_recv().is_err());
+        }
     }
 
     #[tokio::test]
@@ -595,10 +941,7 @@ mod test {
         use std::time::Duration;
 
         use tari_common::configuration::Network;
-        use tari_common_types::{
-            chain_metadata::ChainMetadata,
-            types::{CompressedPublicKey, PrivateKey},
-        };
+        use tari_common_types::types::{CompressedPublicKey, PrivateKey};
         use tari_comms::test_utils::mocks::{ConnectivityManagerMockState, create_connectivity_mock};
         use tari_comms_dht::envelope::DhtMessageFlags;
         use tari_crypto::keys::SecretKey;
@@ -617,11 +960,17 @@ mod test {
         use crate::{
             consensus::BaseNodeConsensusManager,
             mempool::{
+                failure_budget::FAILURE_BUDGET_MAX_WEIGHT_TXS,
                 test_utils::{covenant_over_token_limit, transaction_proto_with_covenant},
                 unconfirmed_pool::MAX_SPENDS_PER_OUTPUT,
             },
             test_helpers::blockchain::{TestBlockchain, create_test_blockchain_db},
-            validation::{TransactionValidator, ValidationError, transaction::TransactionFullValidator},
+            validation::{
+                TransactionValidator,
+                ValidationError,
+                mocks::InternalFailureValidator,
+                transaction::TransactionFullValidator,
+            },
         };
 
         const LONG_BAN: Duration = Duration::from_secs(2 * 60 * 60);
@@ -639,33 +988,19 @@ mod test {
             }
         }
 
-        /// Chain-linked validation passes; internal consistency validation fails with the given error
-        struct InternalFailureValidator(fn() -> ValidationError);
-
-        impl TransactionValidator for InternalFailureValidator {
-            fn validate_full(&self, _tx: &Transaction) -> Result<(), ValidationError> {
-                Err((self.0)())
-            }
-
-            fn validate_chain_linked(&self, _tx: &Transaction) -> Result<(), ValidationError> {
-                Ok(())
-            }
-
-            fn validate_internal_consistency(
-                &self,
-                _tx: &Transaction,
-                _tip: Option<&ChainMetadata>,
-            ) -> Result<(), ValidationError> {
-                Err((self.0)())
-            }
-        }
-
         fn create_handlers_with_bans(
             validator: Box<dyn TransactionValidator>,
         ) -> (MempoolInboundHandlers, Mempool, PropagatedTxs, Bans) {
+            create_handlers_with_bans_and_rules(validator, create_consensus_rules())
+        }
+
+        fn create_handlers_with_bans_and_rules(
+            validator: Box<dyn TransactionValidator>,
+            rules: BaseNodeConsensusManager,
+        ) -> (MempoolInboundHandlers, Mempool, PropagatedTxs, Bans) {
             let mut config = MempoolConfig::default();
             config.unconfirmed_pool.min_fee = 0;
-            let mempool = Mempool::new(config, create_consensus_rules(), validator);
+            let mempool = Mempool::new(config, rules, validator);
             let (tx_sender, propagated) = mpsc::unbounded_channel();
             let (connectivity, mock) = create_connectivity_mock();
             let state = mock.spawn();
@@ -1059,6 +1394,7 @@ mod test {
                     AggregatedBodyValidationError::InputScript {
                         error: TransactionError::InvalidSignatureError("Verifying script signature".to_string()),
                         height_dependent: true,
+                        input: 0,
                     }
                     .into()
                 })));
@@ -1075,6 +1411,7 @@ mod test {
                     AggregatedBodyValidationError::InputScript {
                         error: TransactionError::InvalidSignatureError("Verifying script signature".to_string()),
                         height_dependent: false,
+                        input: 0,
                     }
                     .into()
                 })));
@@ -1083,6 +1420,190 @@ mod test {
                 .await
                 .unwrap();
             assert_eq!(bans.take().await.len(), 1);
+        }
+
+        /// Consensus rules under which `tx` is a maximum weight transaction
+        fn rules_with_max_weight_of(tx: &Transaction) -> BaseNodeConsensusManager {
+            let constants = ConsensusConstantsBuilder::new(Network::LocalNet).build();
+            let weight = tx.calculate_weight(constants.transaction_weight_params()).unwrap();
+            BaseNodeConsensusManager::builder(Network::LocalNet)
+                .add_consensus_constants(
+                    ConsensusConstantsBuilder::new(Network::LocalNet)
+                        .with_max_block_transaction_weight(weight)
+                        .build(),
+                )
+                .build()
+                .unwrap()
+        }
+
+        fn height_script_failure() -> ValidationError {
+            AggregatedBodyValidationError::InputScript {
+                error: TransactionError::InvalidSignatureError("Verifying script signature".to_string()),
+                height_dependent: true,
+                input: 0,
+            }
+            .into()
+        }
+
+        #[tokio::test]
+        async fn gossiped_unbanned_failures_are_budgeted_per_peer() {
+            let tx = height_reading_tx();
+            let (mut handlers, _mempool, _propagated, mut bans) = create_handlers_with_bans_and_rules(
+                Box::new(InternalFailureValidator(height_script_failure)),
+                rules_with_max_weight_of(&tx),
+            );
+            let first = transaction_message(tx.clone());
+            let source = first.source_peer.clone();
+            let from_source = || {
+                let mut msg = transaction_message(tx.clone());
+                msg.source_peer = source.clone();
+                Arc::new(msg)
+            };
+
+            handlers.handle_transaction_message(Arc::new(first)).await.unwrap();
+            for _ in 1..FAILURE_BUDGET_MAX_WEIGHT_TXS {
+                handlers.handle_transaction_message(from_source()).await.unwrap();
+            }
+            assert!(bans.take().await.is_empty());
+            // Another peer has its own budget
+            handlers
+                .handle_transaction_message(Arc::new(transaction_message(tx.clone())))
+                .await
+                .unwrap();
+            assert!(bans.take().await.is_empty());
+
+            handlers.handle_transaction_message(from_source()).await.unwrap();
+            let banned = bans.take().await;
+            assert_eq!(banned.len(), 1);
+            let (node_id, duration, reason) = banned.first().unwrap();
+            assert_eq!(*node_id, source.node_id);
+            assert_eq!(*duration, PeerBanPeriods::default().short);
+            assert_eq!(reason, "too many failed transactions");
+        }
+
+        #[tokio::test]
+        async fn chain_validation_failures_are_not_budgeted() {
+            // Spends outputs that are not in the chain
+            let key_manager = KeyManager::new_random().unwrap();
+            let orphan = tx!(MicroMinotari(100_000), fee: MicroMinotari(5), inputs: 1, outputs: 1, &key_manager)
+                .expect("Failed to get tx")
+                .0;
+            let (mut handlers, _mempool, _propagated, mut bans) =
+                create_handlers_with_bans_and_rules(chain_validator(), rules_with_max_weight_of(&orphan));
+            let first = transaction_message(orphan.clone());
+            let source = first.source_peer.clone();
+            handlers.handle_transaction_message(Arc::new(first)).await.unwrap();
+            for _ in 1..100 {
+                let mut msg = transaction_message(orphan.clone());
+                msg.source_peer = source.clone();
+                handlers.handle_transaction_message(Arc::new(msg)).await.unwrap();
+            }
+            assert!(bans.take().await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn peers_are_only_charged_while_synced() {
+            let tx = height_reading_tx();
+            let (handlers, _mempool, _propagated, mut bans) = create_handlers_with_bans_and_rules(
+                Box::new(InternalFailureValidator(height_script_failure)),
+                rules_with_max_weight_of(&tx),
+            );
+            let (status_tx, status_rx) = watch::channel(StatusInfo::new());
+            let mut handlers = handlers.with_sync_status(LocalSyncStatus::new(status_rx));
+            let peer = NodeId::default();
+            let submit = async |handlers: &mut MempoolInboundHandlers| {
+                handlers
+                    .handle_request(MempoolRequest::SubmitTransactionFromPeer {
+                        tx: tx.clone(),
+                        source_peer: peer.clone(),
+                    })
+                    .await
+                    .unwrap();
+            };
+
+            for _ in 0..=FAILURE_BUDGET_MAX_WEIGHT_TXS {
+                submit(&mut handlers).await;
+            }
+            assert!(bans.take().await.is_empty());
+
+            status_tx.send(synced_status()).unwrap();
+            for _ in 0..=FAILURE_BUDGET_MAX_WEIGHT_TXS {
+                submit(&mut handlers).await;
+            }
+            assert_eq!(bans.take().await.len(), 1);
+        }
+
+        #[tokio::test]
+        async fn submissions_from_a_peer_are_budgeted() {
+            let tx = height_reading_tx();
+            let (mut handlers, _mempool, _propagated, mut bans) = create_handlers_with_bans_and_rules(
+                Box::new(InternalFailureValidator(height_script_failure)),
+                rules_with_max_weight_of(&tx),
+            );
+            // Without a source peer, nothing is charged
+            for _ in 0..=FAILURE_BUDGET_MAX_WEIGHT_TXS {
+                handlers
+                    .handle_request(MempoolRequest::SubmitTransaction(tx.clone()))
+                    .await
+                    .unwrap();
+                let permit = handlers.acquire_validation_permit().await.unwrap();
+                handlers
+                    .submit_transaction_request(tx.clone(), None, permit)
+                    .await
+                    .unwrap();
+            }
+            assert!(bans.take().await.is_empty());
+
+            let peer = NodeId::default();
+            for _ in 0..FAILURE_BUDGET_MAX_WEIGHT_TXS {
+                handlers
+                    .handle_request(MempoolRequest::SubmitTransactionFromPeer {
+                        tx: tx.clone(),
+                        source_peer: peer.clone(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            assert!(bans.take().await.is_empty());
+            let permit = handlers.acquire_validation_permit().await.unwrap();
+            handlers
+                .submit_transaction_request(tx, Some(peer.clone()), permit)
+                .await
+                .unwrap();
+            let banned = bans.take().await;
+            assert_eq!(banned.len(), 1);
+            assert_eq!(banned.first().unwrap().0, peer);
+        }
+
+        /// The mempool RPC does not ban for a ban reason, so those failures are charged too
+        #[tokio::test]
+        async fn peer_submissions_with_a_ban_reason_are_budgeted() {
+            let tx = height_reading_tx();
+            let (mut handlers, _mempool, _propagated, mut bans) = create_handlers_with_bans_and_rules(
+                Box::new(InternalFailureValidator(|| {
+                    AggregatedBodyValidationError::TransactionError(TransactionError::RangeProofError(
+                        "bad".to_string(),
+                    ))
+                    .into()
+                })),
+                rules_with_max_weight_of(&tx),
+            );
+            let peer = NodeId::default();
+            let submit = || MempoolRequest::SubmitTransactionFromPeer {
+                tx: tx.clone(),
+                source_peer: peer.clone(),
+            };
+            for _ in 0..FAILURE_BUDGET_MAX_WEIGHT_TXS {
+                handlers.handle_request(submit()).await.unwrap();
+            }
+            assert!(bans.take().await.is_empty());
+
+            handlers.handle_request(submit()).await.unwrap();
+            let banned = bans.take().await;
+            assert_eq!(banned.len(), 1);
+            let (node_id, duration, _) = banned.first().unwrap();
+            assert_eq!(*node_id, peer);
+            assert_eq!(*duration, PeerBanPeriods::default().short);
         }
 
         #[tokio::test]

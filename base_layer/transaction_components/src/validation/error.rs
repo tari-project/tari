@@ -38,11 +38,13 @@ pub enum AggregatedBodyValidationError {
     #[error("The transaction is invalid: {0}")]
     TransactionError(#[from] TransactionError),
     /// An input script failed to run, or its script signature or returned key is invalid. `height_dependent` is set
-    /// if the failing input's script reads the block height, so that the outcome can depend on it.
+    /// if the failing input's script reads the block height, so that the outcome can depend on it. `input` is the
+    /// index of the failing input in the body.
     #[error("Input script validation failed: {error}")]
     InputScript {
         error: TransactionError,
         height_dependent: bool,
+        input: usize,
     },
     #[error(
         "The total expected supply plus the total accumulated (offset) excess does not equal the sum of all UTXO \

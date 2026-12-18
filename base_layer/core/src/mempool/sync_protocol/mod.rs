@@ -106,7 +106,16 @@ use crate::{
     base_node::comms_interface::{BlockEvent, BlockEventReceiver},
     chain_storage::BlockAddResult,
     common::inbound_backpressure::PendingByPeer,
-    mempool::{Mempool, MempoolServiceConfig, proto, unconfirmed_pool::MAX_BLOCK_TEMPLATE_BODY_BYTES},
+    mempool::{
+        Charge,
+        Mempool,
+        MempoolServiceConfig,
+        failure_budget::FAILURE_BUDGET_BAN_REASON,
+        proto,
+        service::PeerBanPeriods,
+        sync_status::LocalSyncStatus,
+        unconfirmed_pool::MAX_BLOCK_TEMPLATE_BODY_BYTES,
+    },
     proto as shared_proto,
 };
 
@@ -220,8 +229,10 @@ pub struct MempoolSyncProtocol<TSubstream> {
     permits: Arc<Semaphore>,
     inbound_syncs: PendingByPeer,
     connectivity: ConnectivityRequester,
+    ban_periods: PeerBanPeriods,
     block_event_stream: BlockEventReceiver,
     shutdown_signal: ShutdownSignal,
+    sync_status: LocalSyncStatus,
     /// Owns every spawned peer protocol task. Each one holds a `Mempool` clone, so they must die
     /// with this protocol: dropping the set aborts them and releases those clones. Detaching them
     /// (a bare `task::spawn`) left them alive after the node had shut down, pinning the mempool's
@@ -237,6 +248,7 @@ where TSubstream: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static
         protocol_notifier: ProtocolNotificationRx<TSubstream>,
         mempool: Mempool,
         connectivity: ConnectivityRequester,
+        ban_periods: PeerBanPeriods,
         block_event_stream: BlockEventReceiver,
         shutdown_signal: ShutdownSignal,
     ) -> Self {
@@ -253,10 +265,18 @@ where TSubstream: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static
                 LOG_TARGET,
             ),
             connectivity,
+            ban_periods,
             block_event_stream,
             shutdown_signal,
+            sync_status: LocalSyncStatus::default(),
             tasks: JoinSet::new(),
         }
+    }
+
+    /// While the local node is not synced, peers are not charged for the transactions they send
+    pub(crate) fn with_sync_status(mut self, sync_status: LocalSyncStatus) -> Self {
+        self.sync_status = sync_status;
+        self
     }
 
     pub async fn run(mut self) {
@@ -426,6 +446,9 @@ where TSubstream: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static
         let permits = self.permits.clone();
         let num_synched = self.num_synched.clone();
         let config = self.config.clone();
+        let connectivity = self.connectivity.clone();
+        let short_ban = self.ban_periods.short;
+        let sync_status = self.sync_status.clone();
         self.tasks.spawn(async move {
             // Only initiate this protocol with a single peer at a time, and don't queue behind the
             // peer that holds the permit. Queueing was unbounded in practice — every reorg and
@@ -467,6 +490,8 @@ where TSubstream: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static
                     },
                 };
                 match MempoolPeerProtocol::new(config, framed, MAX_FRAME_SIZE, peer.clone(), mempool)
+                    .with_peer_bans(connectivity, short_ban)
+                    .with_sync_status(sync_status)
                     .start_initiator()
                     .await
                 {
@@ -514,11 +539,16 @@ where TSubstream: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static
         };
         let mempool = self.mempool.clone();
         let config = self.config.clone();
+        let connectivity = self.connectivity.clone();
+        let short_ban = self.ban_periods.short;
+        let sync_status = self.sync_status.clone();
         self.tasks.spawn(async move {
             // Released when the task finishes, however it finishes
             let _guard = guard;
             let framed = framing::canonical(substream, MAX_FRAME_SIZE);
-            let mut protocol = MempoolPeerProtocol::new(config, framed, MAX_FRAME_SIZE, node_id.clone(), mempool);
+            let mut protocol = MempoolPeerProtocol::new(config, framed, MAX_FRAME_SIZE, node_id.clone(), mempool)
+                .with_peer_bans(connectivity, short_ban)
+                .with_sync_status(sync_status);
             // Aggregate deadline, as for the initiator: a responder holds no permit, but an
             // unbounded exchange still keeps a `Mempool` clone alive indefinitely.
             match time::timeout(PROTOCOL_TIMEOUT, protocol.start_responder()).await {
@@ -556,6 +586,9 @@ struct MempoolPeerProtocol<TSubstream> {
     max_frame_size: usize,
     mempool: Mempool,
     peer_node_id: NodeId,
+    /// Bans the peer, for this long, once it is over its failure budget (see [Mempool::charge_failure])
+    peer_bans: Option<(ConnectivityRequester, Duration)>,
+    sync_status: LocalSyncStatus,
 }
 
 impl<TSubstream> MempoolPeerProtocol<TSubstream>
@@ -574,7 +607,19 @@ where TSubstream: AsyncRead + AsyncWrite + Unpin
             max_frame_size,
             mempool,
             peer_node_id,
+            peer_bans: None,
+            sync_status: LocalSyncStatus::default(),
         }
+    }
+
+    fn with_peer_bans(mut self, connectivity: ConnectivityRequester, short_ban: Duration) -> Self {
+        self.peer_bans = Some((connectivity, short_ban));
+        self
+    }
+
+    fn with_sync_status(mut self, sync_status: LocalSyncStatus) -> Self {
+        self.sync_status = sync_status;
+        self
     }
 
     pub async fn start_initiator(mut self) -> Result<(), MempoolProtocolError> {
@@ -921,7 +966,35 @@ where TSubstream: AsyncRead + AsyncWrite + Unpin
             return Ok(());
         }
 
-        let stored_result = self.mempool.insert(txn).await?;
+        // Sync never bans for a ban reason, so every rejection by internal validation is charged, except tip-dependent
+        // ones: the whole pool is sent, and an honest peer's pool can hold transactions that stopped passing such
+        // checks many blocks ago. Nothing is charged while the local node is not synced.
+        let charge = if self.sync_status.is_synced() {
+            Charge::TipIndependentOnly
+        } else {
+            Charge::Never
+        };
+        let (stored_result, _, chargeable) = self.mempool.insert_with_ban_reason(txn.clone(), None, charge).await?;
+        if chargeable &&
+            self.mempool
+                .charge_failure(&self.peer_node_id, txn, "mempool sync")
+                .await?
+        {
+            if let Some((connectivity, duration)) = &mut self.peer_bans &&
+                let Err(e) = connectivity
+                    .ban_peer_until(
+                        self.peer_node_id.clone(),
+                        *duration,
+                        FAILURE_BUDGET_BAN_REASON.to_string(),
+                    )
+                    .await
+            {
+                error!(target: LOG_TARGET, "Failed to ban peer: {e:?}");
+            }
+            return Err(MempoolProtocolError::TooManyFailedTransactions(
+                self.peer_node_id.clone(),
+            ));
+        }
         if stored_result.is_stored() {
             #[cfg(feature = "metrics")]
             metrics::inbound_transactions().inc();

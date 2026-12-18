@@ -216,7 +216,7 @@ impl<B: BlockchainBackend + 'static> BaseNodeWalletService for BaseNodeWalletRpc
         &self,
         request: Request<TransactionProto>,
     ) -> Result<Response<TxSubmissionResponse>, RpcStatus> {
-        let message = request.into_message();
+        let (context, message) = request.into_parts();
         let transaction =
             Transaction::try_from(message).map_err(|_| RpcStatus::bad_request("Transaction was invalid"))?;
         let mut mempool = self.mempool();
@@ -224,16 +224,22 @@ impl<B: BlockchainBackend + 'static> BaseNodeWalletService for BaseNodeWalletRpc
 
         // Determine if we are synced
         let status_watch = state_machine.get_status_info_watch();
-        let is_synced = match (status_watch.borrow()).state_info {
+        let read_synced = || match (status_watch.borrow()).state_info {
             StateInfo::Listening(li) => li.is_synced(),
             _ => false,
         };
+        let synced_before = read_synced();
 
-        let response = match mempool
-            .submit_transaction(transaction.clone())
+        let storage = mempool
+            .submit_transaction_from_peer(transaction.clone(), context.peer_node_id().clone())
             .await
-            .rpc_status_internal_error(LOG_TARGET)?
-        {
+            .rpc_status_internal_error(LOG_TARGET)?;
+        // A transaction the mempool stored while not synced is only propagated if it is submitted again, so the wallet
+        // must not be told the node was synced if it was not when the mempool decided. shortcut: a node that drops out
+        // of sync and back during the submission still reports synced; return the mempool's own reading with the
+        // response if that matters.
+        let is_synced = synced_before && read_synced();
+        let response = match storage {
             TxStorageResponse::UnconfirmedPool => TxSubmissionResponse {
                 accepted: true,
                 rejection_reason: TxSubmissionRejectionReason::None.into(),
@@ -691,7 +697,7 @@ impl<B: BlockchainBackend + 'static> BaseNodeWalletService for BaseNodeWalletRpc
 #[cfg(test)]
 mod test {
     use tari_common::configuration::Network;
-    use tari_comms::protocol::rpc::RpcStatusCode;
+    use tari_comms::protocol::rpc::{RpcStatusCode, mock::RpcRequestMock};
     use tari_shutdown::Shutdown;
     use tari_utilities::ByteArray;
     use tokio::sync::{broadcast, watch};
@@ -705,11 +711,14 @@ mod test {
             mock::create_mempool_service_mock,
             transaction_proto_with_covenant,
         },
-        test_helpers::blockchain::{
-            create_chained_blocks,
-            create_main_chain,
-            create_new_blockchain,
-            create_new_blockchain_with_network,
+        test_helpers::{
+            blockchain::{
+                create_chained_blocks,
+                create_main_chain,
+                create_new_blockchain,
+                create_new_blockchain_with_network,
+            },
+            create_peer_manager,
         },
     };
 
@@ -723,10 +732,12 @@ mod test {
         let shutdown = Shutdown::new();
         let state_machine = StateMachineHandle::new(state_tx, status_rx, shutdown.to_signal());
         let service = BaseNodeWalletRpcService::new(db, mempool, state_machine, None);
+        let requests = RpcRequestMock::new(create_peer_manager());
+        let peer = NodeId::default();
 
         let err = service
-            .submit_transaction(Request::new(
-                0.into(),
+            .submit_transaction(requests.request_with_context(
+                peer.clone(),
                 transaction_proto_with_covenant(&covenant_over_token_limit()),
             ))
             .await
@@ -734,12 +745,58 @@ mod test {
         assert_eq!(err.as_status_code(), RpcStatusCode::BadRequest);
         assert!(mempool_state.submitted_transactions().await.is_empty());
 
-        // The same transaction with a covenant at the limit reaches the mempool
+        // The same transaction with a covenant at the limit reaches the mempool, from the calling peer
         service
-            .submit_transaction(Request::new(0.into(), transaction_proto_with_covenant(&[0x20; 128])))
+            .submit_transaction(
+                requests.request_with_context(peer.clone(), transaction_proto_with_covenant(&[0x20; 128])),
+            )
             .await
             .unwrap();
         assert_eq!(mempool_state.submitted_transactions().await.len(), 1);
+        assert_eq!(mempool_state.submitted_transaction_peers().await, vec![Some(peer)]);
+    }
+
+    /// A node that drops out of sync while a submission is in the mempool does not report itself synced
+    #[tokio::test]
+    async fn submit_transaction_reports_not_synced_if_sync_is_lost_during_the_submission() {
+        use crate::base_node::state_machine_service::states::{StateInfo, events_and_states::ListeningInfo};
+
+        let db = AsyncBlockchainDb::from(create_new_blockchain_with_network(Network::LocalNet));
+        let (mempool, mempool_state) = create_mempool_service_mock();
+        mempool_state
+            .set_submit_transaction_response(TxStorageResponse::UnconfirmedPool)
+            .await;
+        mempool_state
+            .set_submit_transaction_delay(std::time::Duration::from_millis(200))
+            .await;
+        let (state_tx, _state_rx) = broadcast::channel(10);
+        let synced = StatusInfo {
+            bootstrapped: true,
+            state_info: StateInfo::Listening(ListeningInfo::new(true, 0, 0, false)),
+            ..StatusInfo::new()
+        };
+        let (status_tx, status_rx) = watch::channel(synced);
+        let shutdown = Shutdown::new();
+        let state_machine = StateMachineHandle::new(state_tx, status_rx, shutdown.to_signal());
+        let service = BaseNodeWalletRpcService::new(db, mempool, state_machine, None);
+        let requests = RpcRequestMock::new(create_peer_manager());
+
+        let submission = tokio::spawn(async move {
+            service
+                .submit_transaction(
+                    requests.request_with_context(NodeId::default(), transaction_proto_with_covenant(&[0x20; 128])),
+                )
+                .await
+                .unwrap()
+                .into_message()
+        });
+        while mempool_state.submitted_transactions().await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        status_tx.send(StatusInfo::new()).unwrap();
+        let response = submission.await.unwrap();
+        assert!(response.accepted);
+        assert!(!response.is_synced);
     }
 
     #[tokio::test]

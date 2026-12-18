@@ -311,6 +311,52 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
 - **Where:** `base_layer/transaction_components` (`transaction_builder`, `multisig`), `base_layer/wallet`.
 - **Recorded:** 2026-11-25.
 
+### A-MEMPOOL-01: Unbanned tip-dependent validation failures from peers are bounded by a per-peer budget
+
+- **Assumption:** A transaction that fails internal consistency validation in a way that may depend on the chain tip
+  (an input script or covenant that reads the block height, input maturity or a kernel lock height) is never banned,
+  because it cannot be told apart from the tip having moved on. Input scripts run after the kernel sum but before the
+  output metadata signatures and range proofs, and the kernel sum does not prove knowledge of the spent outputs'
+  openings, so any peer can produce such a failure by spending any output on chain whose script reads the height. The
+  base node bounds this with a per-peer failure budget, not by who owns the spent outputs: each peer is charged the
+  weight of its transactions that internal validation rejected and that it was not banned for, over gossip, the
+  mempool RPC, the wallet RPC and mempool sync, from one budget of 10 times the maximum transaction weight per 10
+  minutes. Once over it, the peer gets the short ban. Mempool sync charges only failures that do not depend on the
+  tip, as it sends a peer's whole pool, and an honest peer's pool can hold transactions whose height-reading scripts
+  stopped passing many blocks ago.
+- **What that means:** A peer can make the node run internal validation, up to the scripts, on about 10 maximum weight
+  failing transactions per 10 minutes without being banned for it, and up to about twice that around the end of its
+  window, which starts at its first charge. Once over its budget, a peer stays over it for the rest of its window, so
+  every further charged failure (including those already in flight) bans it again. The charge is the transaction
+  weight, which prices every input the same whatever its script or input data, so a transaction with many
+  signature-heavy input scripts costs more CPU per gram charged. A tip-dependent failure that would pass one block
+  before or after the block the node validated for is not charged, so that honest relays a block ahead or behind are
+  not banned at block boundaries; a peer can send those uncharged, bounded only by the per-peer pending caps. The
+  check is only made for the final failure of a peer's submission. For a height-reading script failure it costs at
+  most two more runs of the failing input's script and script signature, plus the other height-reading inputs at a
+  height where the failing input passes. A tip-dependent failure whose attempt saw the chain change, or could not read
+  the tip, is not charged either; this is most reachable while the node is syncing blocks, as the tip moves often, and
+  is bounded only by the attempt cap, the per-peer pending caps and the validation permits. Failures within one block
+  of a consensus-constants change are not charged, on any path. Over mempool sync, nothing is charged for 720 blocks
+  after a consensus-constants change, since pools are not re-checked when the constants change; after that, an honest
+  peer whose pool still holds transactions that fail the new constants is charged for them. Tip-dependent failures
+  over mempool sync are not charged at all; they are bounded by one sync session per peer at a time,
+  `initial_sync_max_transactions` per session and the validation permits, but a peer can open sessions back to back.
+  Many peers (Sybil identities) each spend their own budget, and the budget tracks at most 1,024 peers, forgetting the
+  least recently charged. Submissions with no source peer, through the public HTTP `/json_rpc` (see A-HTTP-01) or the
+  local gRPC, are not charged to any budget, so failing submissions through them are bounded only by the mempool's
+  validation concurrency limits and A-HTTP-01's request bounds. An honest relay that forwards many large transactions
+  failing at a height boundary within 10 minutes can get a short ban. While the node is not synced (it validates
+  against a stale tip), it neither propagates the transactions it accepts, from any source, nor charges peers. A node
+  on a lower fork that believes it is synced is not covered by this gate.
+- **Not covered:** Through any peer-facing submission path (gossip, mempool RPC, wallet RPC, mempool sync), a single
+  peer must not be able to make the node verify the output signatures or range proofs of a transaction whose
+  height-reading script fails, nor get past its budget without a ban through the failures that path charges.
+- **Where:** `base_layer/core` (`mempool/failure_budget.rs`, `mempool/mempool.rs`, `mempool/mempool_storage.rs`,
+  `mempool/service/inbound_handlers.rs`, `mempool/sync_protocol`, `base_node/rpc/service.rs`),
+  `base_layer/transaction_components` (`aggregate_body_internal_validator.rs`).
+- **Recorded:** 2026-12-17.
+
 ## Withdrawn entries
 
 None.

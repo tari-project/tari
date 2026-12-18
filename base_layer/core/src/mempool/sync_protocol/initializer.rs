@@ -36,7 +36,9 @@ use crate::{
     mempool::{
         Mempool,
         MempoolServiceConfig,
+        service::PeerBanPeriods,
         sync_protocol::{MEMPOOL_SYNC_PROTOCOL, MempoolSyncProtocol},
+        sync_status::LocalSyncStatus,
     },
 };
 
@@ -45,16 +47,18 @@ const LOG_TARGET: &str = "c::mempool::sync_protocol";
 pub struct MempoolSyncInitializer {
     config: MempoolServiceConfig,
     mempool: Mempool,
+    ban_periods: PeerBanPeriods,
     notif_rx: Option<mpsc::Receiver<ProtocolNotification<Substream>>>,
     notif_tx: mpsc::Sender<ProtocolNotification<Substream>>,
 }
 
 impl MempoolSyncInitializer {
-    pub fn new(config: MempoolServiceConfig, mempool: Mempool) -> Self {
+    pub fn new(config: MempoolServiceConfig, mempool: Mempool, ban_periods: PeerBanPeriods) -> Self {
         let (notif_tx, notif_rx) = mpsc::channel(3);
         Self {
             mempool,
             config,
+            ban_periods,
             notif_tx,
             notif_rx: Some(notif_rx),
         }
@@ -75,6 +79,7 @@ impl ServiceInitializer for MempoolSyncInitializer {
         trace!(target: LOG_TARGET, "Initializing Mempool Sync Service");
         let config = self.config.clone();
         let mempool = self.mempool.clone();
+        let ban_periods = self.ban_periods;
         let notif_rx = self.notif_rx.take().unwrap();
 
         // `spawn_when_ready`, not `spawn_until_shutdown`: the latter races this whole future against
@@ -141,9 +146,11 @@ impl ServiceInitializer for MempoolSyncInitializer {
                 notif_rx,
                 mempool,
                 connectivity,
+                ban_periods,
                 base_node_events,
                 shutdown_signal,
             )
+            .with_sync_status(LocalSyncStatus::new(status_watch))
             .run()
             .await;
         });
