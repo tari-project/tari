@@ -2514,6 +2514,73 @@ async fn test_htlc_send_uses_cached_chain_metadata_and_clears_on_outage() {
 }
 
 #[tokio::test]
+async fn new_base_node_tip_moves_locked_transactions_to_confirmed() {
+    let mut ts_interface = setup_transaction_service_no_comms(
+        CryptoFactories::default(),
+        make_wallet_database_memory_connection(),
+        None,
+    )
+    .await;
+    let mut tx = create_mock_completed_transaction(
+        TariAddress::default(),
+        TariAddress::default(),
+        MicroMinotari::from(100),
+        TransactionDirection::Inbound,
+        "locked",
+    );
+    let tx_id = tx.tx_id;
+    tx.status = LegacyTransactionStatus::MinedConfirmedLocked;
+    tx.mined_height = Some(10);
+    tx.lock_height = 100;
+    ts_interface
+        .ts_db
+        .write(WriteOperation::Insert(DbKeyValuePair::CompletedTransaction(
+            tx_id,
+            Box::new(tx),
+        )))
+        .unwrap();
+    // The round trip also waits for the service to subscribe to base node events.
+    let tx = ts_interface
+        .transaction_service_handle
+        .get_completed_transaction(tx_id)
+        .await
+        .unwrap();
+    assert_eq!(tx.status, LegacyTransactionStatus::MinedConfirmedLocked);
+
+    let mut event_stream = ts_interface.transaction_service_handle.get_event_stream();
+    ts_interface
+        .base_node_service_event_publisher
+        .send(Arc::new(BaseNodeEvent::BaseNodeStateChanged(BaseNodeState {
+            chain_metadata: Some(
+                ChainMetadata::new(100, HashOutput::zero(), 0, 0, 1.into(), EpochTime::now().as_u64()).unwrap(),
+            ),
+            is_synced: Some(true),
+            updated: None,
+            latency: None,
+        })))
+        .unwrap();
+
+    let delay = sleep(Duration::from_secs(30));
+    tokio::pin!(delay);
+    loop {
+        tokio::select! {
+            event = event_stream.recv() => {
+                if matches!(*event.unwrap(), TransactionEvent::TransactionValidationStateChanged { faux: false, .. }) {
+                    break;
+                }
+            },
+            () = &mut delay => panic!("no state change event after the new tip"),
+        }
+    }
+    let tx = ts_interface
+        .transaction_service_handle
+        .get_completed_transaction(tx_id)
+        .await
+        .unwrap();
+    assert_eq!(tx.status, LegacyTransactionStatus::MinedConfirmed);
+}
+
+#[tokio::test]
 async fn test_set_num_confirmations() {
     let factories = CryptoFactories::default();
 

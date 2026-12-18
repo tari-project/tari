@@ -762,9 +762,9 @@ impl OutputSql {
                  'time_locked_balance' as category FROM outputs WHERE status = ? AND (maturity > ? OR maturity < 0 OR \
                  script_lock_height > ? OR script_lock_height < 0) AND output_type IN (?, ?) AND {CREDITABLE} UNION \
                  ALL SELECT coalesce(sum(value), 0) as amount, 'pending_incoming_balance' as category FROM outputs \
-                 WHERE (source != ? AND status = ? OR status = ? OR status = ?) AND output_type IN (?, ?) AND \
-                 {CREDITABLE} UNION ALL SELECT coalesce(sum(value), 0) as amount, 'pending_outgoing_balance' as \
-                 category FROM outputs WHERE status = ? OR status = ? OR status = ?"
+                 WHERE ((source != ? AND status = ?) OR status IN (?, ?)) AND output_type IN (?, ?) AND {CREDITABLE} \
+                 UNION ALL SELECT coalesce(sum(value), 0) as amount, 'pending_outgoing_balance' as category FROM \
+                 outputs WHERE status IN (?, ?, ?) AND output_type IN (?, ?)"
             ))
             // available_balance
             .bind::<diesel::sql_types::Integer, _>(OutputStatus::Unspent as i32)
@@ -789,15 +789,17 @@ impl OutputSql {
             .bind::<diesel::sql_types::Integer, _>(OutputStatus::EncumberedToBeSpent as i32)
             .bind::<diesel::sql_types::Integer, _>(OutputStatus::ShortTermEncumberedToBeSpent as i32)
             .bind::<diesel::sql_types::Integer, _>(OutputStatus::SpentMinedUnconfirmed as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Standard as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Coinbase as i32)
             .load::<BalanceQueryResult>(conn)?
         } else {
             sql_query(format!(
                 "SELECT coalesce(sum(value), 0) as amount, 'available_balance' as category FROM outputs WHERE status \
                  = ? AND output_type IN (?, ?) AND {CREDITABLE} UNION ALL SELECT coalesce(sum(value), 0) as amount, \
-                 'pending_incoming_balance' as category FROM outputs WHERE (source != ? AND status = ? OR status = ? \
-                 OR status = ?) AND output_type IN (?, ?) AND {CREDITABLE} UNION ALL SELECT coalesce(sum(value), 0) \
-                 as amount, 'pending_outgoing_balance' as category FROM outputs WHERE status = ? OR status = ? OR \
-                 status = ?"
+                 'pending_incoming_balance' as category FROM outputs WHERE ((source != ? AND status = ?) OR status IN \
+                 (?, ?)) AND output_type IN (?, ?) AND {CREDITABLE} UNION ALL SELECT coalesce(sum(value), 0) as \
+                 amount, 'pending_outgoing_balance' as category FROM outputs WHERE status IN (?, ?, ?) AND \
+                 output_type IN (?, ?)"
             ))
             // available_balance
             .bind::<diesel::sql_types::Integer, _>(OutputStatus::Unspent as i32)
@@ -814,6 +816,8 @@ impl OutputSql {
             .bind::<diesel::sql_types::Integer, _>(OutputStatus::EncumberedToBeSpent as i32)
             .bind::<diesel::sql_types::Integer, _>(OutputStatus::ShortTermEncumberedToBeSpent as i32)
             .bind::<diesel::sql_types::Integer, _>(OutputStatus::SpentMinedUnconfirmed as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Standard as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Coinbase as i32)
             .load::<BalanceQueryResult>(conn)?
         };
         let mut available_balance = None;
@@ -881,10 +885,10 @@ impl OutputSql {
                  0) as amount, 'time_locked_balance' as category FROM outputs WHERE status = ? AND ((maturity > ? OR \
                  maturity < 0 OR script_lock_height > ? OR script_lock_height < 0) AND user_payment_id = ?) AND \
                  output_type IN (?, ?) AND {CREDITABLE} UNION ALL SELECT coalesce(sum(value), 0) as amount, \
-                 'pending_incoming_balance' as category FROM outputs WHERE source != ? AND (status = ? OR status = ? \
-                 OR status = ?) AND user_payment_id = ? AND output_type IN (?, ?) AND {CREDITABLE} UNION ALL SELECT \
-                 coalesce(sum(value), 0) as amount, 'pending_outgoing_balance' as category FROM outputs WHERE (status \
-                 = ? OR status = ? OR status = ?) AND user_payment_id = ?"
+                 'pending_incoming_balance' as category FROM outputs WHERE ((source != ? AND status = ?) OR status IN \
+                 (?, ?)) AND user_payment_id = ? AND output_type IN (?, ?) AND {CREDITABLE} UNION ALL SELECT \
+                 coalesce(sum(value), 0) as amount, 'pending_outgoing_balance' as category FROM outputs WHERE status \
+                 IN (?, ?, ?) AND user_payment_id = ? AND output_type IN (?, ?)"
             ))
             // available_balance
             .bind::<diesel::sql_types::Integer, _>(OutputStatus::Unspent as i32)
@@ -912,16 +916,18 @@ impl OutputSql {
             .bind::<diesel::sql_types::Integer, _>(OutputStatus::EncumberedToBeSpent as i32)
             .bind::<diesel::sql_types::Integer, _>(OutputStatus::ShortTermEncumberedToBeSpent as i32)
             .bind::<diesel::sql_types::Integer, _>(OutputStatus::SpentMinedUnconfirmed as i32)
-            .bind::<diesel::sql_types::Binary, _>(payment_id);
+            .bind::<diesel::sql_types::Binary, _>(payment_id)
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Standard as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Coinbase as i32);
             balance_query.load::<BalanceQueryResult>(conn)?
         } else {
             let balance_query = sql_query(format!(
                 "SELECT coalesce(sum(value), 0) as amount, 'available_balance' as category FROM outputs WHERE status \
                  = ? AND user_payment_id = ? AND output_type IN (?, ?) AND {CREDITABLE} UNION ALL SELECT \
-                 coalesce(sum(value), 0) as amount, 'pending_incoming_balance' as category FROM outputs WHERE source \
-                 != ? AND (status = ? OR status = ? OR status = ?) AND user_payment_id = ? AND output_type IN (?, ?) \
+                 coalesce(sum(value), 0) as amount, 'pending_incoming_balance' as category FROM outputs WHERE \
+                 ((source != ? AND status = ?) OR status IN (?, ?)) AND user_payment_id = ? AND output_type IN (?, ?) \
                  AND {CREDITABLE} UNION ALL SELECT coalesce(sum(value), 0) as amount, 'pending_outgoing_balance' as \
-                 category FROM outputs WHERE (status = ? OR status = ? OR status = ?) AND user_payment_id = ?"
+                 category FROM outputs WHERE status IN (?, ?, ?) AND user_payment_id = ? AND output_type IN (?, ?)"
             ))
             // available_balance
             .bind::<diesel::sql_types::Integer, _>(OutputStatus::Unspent as i32)
@@ -940,7 +946,9 @@ impl OutputSql {
             .bind::<diesel::sql_types::Integer, _>(OutputStatus::EncumberedToBeSpent as i32)
             .bind::<diesel::sql_types::Integer, _>(OutputStatus::ShortTermEncumberedToBeSpent as i32)
             .bind::<diesel::sql_types::Integer, _>(OutputStatus::SpentMinedUnconfirmed as i32)
-            .bind::<diesel::sql_types::Binary, _>(payment_id);
+            .bind::<diesel::sql_types::Binary, _>(payment_id)
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Standard as i32)
+            .bind::<diesel::sql_types::Integer, _>(OutputType::Coinbase as i32);
             balance_query.load::<BalanceQueryResult>(conn)?
         };
         let mut available_balance = None;

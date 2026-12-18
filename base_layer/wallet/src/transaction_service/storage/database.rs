@@ -230,9 +230,9 @@ pub trait TransactionBackend: Send + Sync + Clone {
 
     fn process_reorg(&self, reorg_height: u64) -> Result<(), TransactionStorageError>;
 
-    /// Check confirmed transactions whose lock_height has not been reached yet and
-    /// transition their status to the locked variant.
-    fn check_lock_height_status(&self, tip_height: u64) -> Result<(), TransactionStorageError>;
+    /// Move confirmed transactions whose lock_height is above the tip to the locked variant, and locked ones whose
+    /// lock_height has been reached back to confirmed. Returns the number of transactions changed.
+    fn check_lock_height_status(&self, tip_height: u64) -> Result<usize, TransactionStorageError>;
 }
 
 #[derive(Clone, PartialEq)]
@@ -1003,7 +1003,7 @@ where T: TransactionBackend + 'static
         self.db.process_reorg(reorg_height)
     }
 
-    pub fn check_lock_height_status(&self, tip_height: u64) -> Result<(), TransactionStorageError> {
+    pub fn check_lock_height_status(&self, tip_height: u64) -> Result<usize, TransactionStorageError> {
         self.db.check_lock_height_status(tip_height)
     }
 }

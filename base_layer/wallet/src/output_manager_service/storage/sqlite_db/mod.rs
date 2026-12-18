@@ -2008,7 +2008,7 @@ mod test {
         MicroMinotari,
         key_manager::KeyManager,
         test_helpers::{TestParams, create_wallet_output_with_data},
-        transaction_components::{OutputFeatures, TransactionInput, WalletOutput},
+        transaction_components::{OutputFeatures, OutputType, TransactionInput, WalletOutput},
     };
     use tari_utilities::ByteArray;
     use tempfile::tempdir;
@@ -2101,6 +2101,68 @@ mod test {
         assert_eq!(received.len(), 1);
         assert_eq!(received[0].received_in_tx_id, Some(42));
         assert_eq!(OutputSql::index(&mut conn).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn balance_queries_skip_burns_and_unmined_coinbases() {
+        let connection = run_migration_and_create_sqlite_memory_connection().unwrap();
+        let mut conn = connection.get_pooled_connection().unwrap();
+        let key_manager = KeyManager::new_random().unwrap();
+        let payment_id = vec![7u8; 4];
+        let mut insert = |value: u64, status, source, output_type: OutputType, maturity: i64| {
+            let (_, uo) = make_input(MicroMinotari::from(value), &key_manager);
+            let uo = DbWalletOutput::from_wallet_output(uo, None, source, None, None);
+            let mut o = NewOutputSql::new(uo, Some(status), None).unwrap();
+            o.output_type = i32::from(output_type.as_byte());
+            o.maturity = maturity;
+            // A lone `Nop` script is only creditable on imports
+            o.script = script!(Nop Nop).unwrap().to_bytes();
+            o.user_payment_id = Some(payment_id.clone());
+            o.commit(&mut conn).unwrap();
+        };
+        let standard = (OutputSource::Standard, OutputType::Standard);
+        let coinbase = (OutputSource::Coinbase, OutputType::Coinbase);
+        for (value, status, (source, output_type), maturity) in [
+            (1_000, OutputStatus::Unspent, standard, 0),
+            (7, OutputStatus::Unspent, standard, 100),
+            (50, OutputStatus::EncumberedToBeReceived, standard, 0),
+            // A miner's template coinbase is not pending until it is mined
+            (20_000, OutputStatus::EncumberedToBeReceived, coinbase, 0),
+            (300, OutputStatus::UnspentMinedUnconfirmed, coinbase, 0),
+            (4_000, OutputStatus::EncumberedToBeSpent, standard, 0),
+        ] {
+            insert(value, status, source, output_type, maturity);
+        }
+        for status in [
+            OutputStatus::Unspent,
+            OutputStatus::EncumberedToBeReceived,
+            OutputStatus::ShortTermEncumberedToBeReceived,
+            OutputStatus::UnspentMinedUnconfirmed,
+            OutputStatus::EncumberedToBeSpent,
+            OutputStatus::ShortTermEncumberedToBeSpent,
+            OutputStatus::SpentMinedUnconfirmed,
+        ] {
+            insert(1_000_000, status, OutputSource::Standard, OutputType::Burn, 0);
+            insert(1_000_000, status, OutputSource::Standard, OutputType::Burn, 100);
+        }
+
+        let with_tip = OutputSql::get_balance(Some(10), &mut conn).unwrap();
+        assert_eq!(with_tip.available_balance, MicroMinotari::from(1_000));
+        assert_eq!(with_tip.time_locked_balance, Some(MicroMinotari::from(7)));
+        assert_eq!(with_tip.pending_incoming_balance, MicroMinotari::from(350));
+        assert_eq!(with_tip.pending_outgoing_balance, MicroMinotari::from(4_000));
+        let without_tip = OutputSql::get_balance(None, &mut conn).unwrap();
+        assert_eq!(without_tip.available_balance, MicroMinotari::from(1_007));
+        assert_eq!(without_tip.time_locked_balance, None);
+        assert_eq!(without_tip.pending_incoming_balance, MicroMinotari::from(350));
+        assert_eq!(without_tip.pending_outgoing_balance, MicroMinotari::from(4_000));
+
+        for (tip, expected) in [(Some(10), with_tip), (None, without_tip)] {
+            assert_eq!(
+                OutputSql::get_balance_payment_id(tip, payment_id.clone(), &mut conn).unwrap(),
+                expected
+            );
+        }
     }
 
     /// Inserts `inputs` and locks them, with a change output, to `tx_id`, as a confirmed send does.
