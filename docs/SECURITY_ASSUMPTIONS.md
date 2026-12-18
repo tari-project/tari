@@ -472,6 +472,34 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   `applications/minotari_peer_sync`.
 - **Recorded:** 2026-12-14.
 
+### A-IDENTITY-02: Rotating an identity is local, and nothing revokes the old key or onion on the network
+
+- **Assumption:** Rotating an identity means moving its file aside so the node creates a new one on its next start. When
+  a key may have leaked (for example a file that was readable by other users, which the node refuses with an error that
+  leads with this advice; the Tor identity is only loaded, and so only refused, on a Tor hidden-service transport), the
+  operator is trusted to rotate it and to tell anyone who pinned the old address or key.
+- **What that means:** A leaked node secret key cannot be revoked across the network: moving the file aside gives the
+  node a new key, but operators who pinned the old public key (in seed, forced-sync or monitored-peer lists) must be
+  told separately. After a Tor rotation, seed, forced-sync and monitored-peer entries configured with the old onion keep
+  pointing at it until they are updated; the Noise handshake still rejects anyone without the node key. Under a Tor
+  hidden-service transport the node replaces every onion address in its claim with the one its hidden service hosts once
+  the service is up, and configured onion addresses are ignored. If the node identity file is read-only (0400 or on a
+  read-only filesystem) or mounted as a single file in a writable directory, the new onion address is advertised from
+  memory only, with a warning, and is not persisted; a directory the node cannot write is a persist failure and the node
+  exits. Under SOCKS5 the Tor identity file is unused and stored onion addresses are never removed, so a stale or leaked
+  onion must be removed from the node identity file by hand.
+- **Not covered:** Once its hidden service is up, the node must not advertise an onion other than the one it hosts.
+  `minotari_peer_sync` with `--use-node-identity` must not advertise a wrong or stripped onion, and never rewrites the
+  node's onion: over a Tor hidden-service transport it refuses to start unless the node's Tor identity file exists and
+  the node identity's onion addresses are exactly the one Tor will host (the Tor identity's service id on the configured
+  onion port); over plain TCP it refuses to start if the stored node identity holds an onion address, because loading it
+  for TCP strips the onion and re-signs. If the node identity file is read-only or mounted as a single file in a
+  writable directory, a Tor rotation leaves its stored onion stale, so that `minotari_peer_sync` setup stays refused
+  until the file is made writable and the base node saves the new onion.
+- **Where:** `applications/minotari_app_utilities` (`identity_management`), `applications/minotari_node` (`bootstrap`),
+  `applications/minotari_peer_sync`.
+- **Recorded:** 2026-12-18, PR #8501.
+
 ### A-TOR-01: The Tor control port the node is configured with is the operator's Tor
 
 - **Assumption:** The Tor control server at `tor.control_address` is the operator's own Tor, normally reached over
