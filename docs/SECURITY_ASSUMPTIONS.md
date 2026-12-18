@@ -188,11 +188,14 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   A frame whose length prefix exceeds the codec's hard frame limit is a framing error: nothing is allocated for it, it
   ends the session, and it does not count.
 - **Not covered:** A handler's own `BadRequest` (a semantically invalid request) and an admission refusal (`Busy`, see
-  A-P2PRPC-01) must not count, and one peer must not be able to get another banned. A peer that sends a valid request between
-  its bad ones (for example 9 bad to 1 valid) is never banned; each bad request still costs the server only a bounded
-  decode-budget scan. The count is kept per RPC server: a base node runs more than one (the base node RPC server and
-  the DHT one in `base_layer/p2p`), so a peer can reach one short of the limit on each without a ban.
-  The limits are only set in code: node and wallet configuration cannot tune or disable the ban without a rebuild.
+  A-P2PRPC-01) must not count, and one peer must not be able to get another banned. A peer that sends a valid request
+  between its bad ones (for example 9 bad to 1 valid) is never banned; each bad request still costs the server only a
+  bounded decode-budget scan. The count is kept per RPC server: a base node runs more than one (the base node RPC server
+  and the DHT one in `base_layer/p2p`), so a peer can reach one short of the limit on each without a ban. The limits are
+  only set in code: node and wallet configuration cannot tune or disable the ban without a rebuild. The ban is keyed on
+  the peer's node id, so a peer that rotates fresh identities (each under the limit) is never banned; the server keeps
+  an entry for each such identity for up to one window, with no hard cap (each identity costs the peer a full Noise
+  handshake).
 - **Where:** `comms/core` (`protocol/rpc/server`, `protocol/rpc/status.rs`, `protocol/rpc/message.rs`).
 - **Recorded:** 2026-12-17.
 
