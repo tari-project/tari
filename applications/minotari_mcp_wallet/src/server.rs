@@ -765,20 +765,21 @@ mod tests {
 
     #[test]
     fn test_auto_launch_ignores_configured_grpc_auth() {
+        const CONFIGURED_GRPC_AUTH: &str = "test_grpc_auth";
         let cli = Cli::try_parse_from(["minotari_mcp_wallet", "--wallet-grpc-username", "custom_admin"]).unwrap();
-        let env_fn = |key: &str| (key == GRPC_PASSWORD_ENV).then(|| "test_grpc_auth".to_string());
+        let env_fn = |key: &str| (key == GRPC_PASSWORD_ENV).then(|| CONFIGURED_GRPC_AUTH.to_string());
         let mut config = WalletMcpConfig::load_with_env(&cli, env_fn).unwrap();
         let (args, env_vars) = WalletMcpServer::prepare_auto_launch_params(&mut config, &cli);
 
         for arg in &args {
-            assert!(!arg.contains("test_grpc_auth"));
+            assert!(!arg.contains(CONFIGURED_GRPC_AUTH));
             assert!(!arg.contains("custom_admin"));
             assert_ne!(arg, "-p");
         }
 
         // The launched wallet and the endpoint pinned to it use a per-run credential, not the configured one
-        let password = env_vars.get("TARI_WALLET__GRPC_AUTHENTICATION__PASSWORD").unwrap();
-        assert_ne!(password, "test_grpc_auth");
+        let launched_credential = env_vars.get("TARI_WALLET__GRPC_AUTHENTICATION__PASSWORD").unwrap();
+        assert_ne!(launched_credential, CONFIGURED_GRPC_AUTH);
         assert_eq!(
             env_vars
                 .get("TARI_WALLET__GRPC_AUTHENTICATION__USERNAME")
@@ -794,7 +795,7 @@ mod tests {
                 password: endpoint_password,
             } => {
                 assert_eq!(username, "mcp_wallet");
-                assert_eq!(endpoint_password.reveal().as_slice(), password.as_bytes());
+                assert_eq!(endpoint_password.reveal().as_slice(), launched_credential.as_bytes());
             },
             GrpcAuthentication::None => panic!("the launched endpoint must authenticate"),
         }
