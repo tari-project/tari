@@ -22,6 +22,10 @@
 
 /// The maximum number of orphans that can be stored in the Orphan block pool.
 pub const BLOCKCHAIN_DATABASE_ORPHAN_STORAGE_CAPACITY: usize = 720;
+/// The depth below the best block within which linked orphans keep eviction priority over unlinked near-tip orphans.
+/// Linked orphans older than this age out ahead of near-tip blocks so stale forks on archival nodes cannot fill the
+/// orphan pool and starve incoming blocks at the tip.
+pub const BLOCKCHAIN_DATABASE_ORPHAN_TIP_WINDOW: u64 = 360;
 /// The pruning horizon that is set for a default configuration of the blockchain db.
 pub const BLOCKCHAIN_DATABASE_PRUNING_HORIZON: u64 = 0;
 /// The chain height interval used to determine when a pruned node should perform pruning.
