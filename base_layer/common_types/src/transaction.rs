@@ -57,6 +57,27 @@ pub enum LegacyTransactionStatus {
 }
 
 impl LegacyTransactionStatus {
+    /// Every variant, in discriminant order.
+    pub const ALL: [LegacyTransactionStatus; 17] = [
+        LegacyTransactionStatus::Completed,
+        LegacyTransactionStatus::Broadcast,
+        LegacyTransactionStatus::MinedUnconfirmed,
+        LegacyTransactionStatus::Imported,
+        LegacyTransactionStatus::Pending,
+        LegacyTransactionStatus::Coinbase,
+        LegacyTransactionStatus::MinedConfirmed,
+        LegacyTransactionStatus::Rejected,
+        LegacyTransactionStatus::OneSidedUnconfirmed,
+        LegacyTransactionStatus::OneSidedConfirmed,
+        LegacyTransactionStatus::Queued,
+        LegacyTransactionStatus::CoinbaseUnconfirmed,
+        LegacyTransactionStatus::CoinbaseConfirmed,
+        LegacyTransactionStatus::CoinbaseNotInBlockChain,
+        LegacyTransactionStatus::MinedConfirmedLocked,
+        LegacyTransactionStatus::OneSidedConfirmedLocked,
+        LegacyTransactionStatus::CoinbaseConfirmedLocked,
+    ];
+
     pub fn is_imported_from_chain(&self) -> bool {
         matches!(
             self,
@@ -427,6 +448,14 @@ impl Display for TransactionDirection {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn all_lists_every_legacy_status() {
+        let decodable: Vec<_> = (0..=i32::from(u8::MAX))
+            .filter_map(|code| LegacyTransactionStatus::try_from(code).ok())
+            .collect();
+        assert_eq!(decodable, LegacyTransactionStatus::ALL);
+    }
 
     #[test]
     fn legacy_import_status_accepts_locked_confirmed_variants() {

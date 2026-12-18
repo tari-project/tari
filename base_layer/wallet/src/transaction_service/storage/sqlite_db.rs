@@ -1208,10 +1208,13 @@ impl TransactionBackend for TransactionServiceSqliteDatabase {
         let start = Instant::now();
         let mut conn = self.database_connection.get_pooled_connection()?;
         let acquire_lock = start.elapsed();
+        let coinbase_statuses: Vec<i32> = LegacyTransactionStatus::ALL
+            .iter()
+            .filter(|s| s.is_coinbase())
+            .map(|s| *s as i32)
+            .collect();
         let result = diesel::update(completed_transactions::table)
-            .filter(completed_transactions::status.ne(LegacyTransactionStatus::CoinbaseNotInBlockChain as i32))
-            .filter(completed_transactions::status.ne(LegacyTransactionStatus::CoinbaseUnconfirmed as i32))
-            .filter(completed_transactions::status.ne(LegacyTransactionStatus::CoinbaseConfirmed as i32))
+            .filter(completed_transactions::status.ne_all(coinbase_statuses))
             .filter(
                 completed_transactions::cancelled
                     .is_null()
@@ -1731,58 +1734,81 @@ impl TransactionBackend for TransactionServiceSqliteDatabase {
         Ok(())
     }
 
-    fn check_lock_height_status(&self, tip_height: u64) -> Result<(), TransactionStorageError> {
+    fn check_lock_height_status(&self, tip_height: u64) -> Result<(usize, Vec<(TxId, u64)>), TransactionStorageError> {
+        let tip = i64::try_from(tip_height).map_err(|_| {
+            TransactionStorageError::UnexpectedResult(format!("Tip height {tip_height} exceeds i64::MAX"))
+        })?;
         let start = Instant::now();
         let mut conn = self.database_connection.get_pooled_connection()?;
         let acquire_lock = start.elapsed();
 
-        // Find confirmed transactions where lock_height > 0 and tip hasn't passed lock_height yet
-        let confirmed_statuses = [
-            LegacyTransactionStatus::MinedConfirmed as i32,
-            LegacyTransactionStatus::OneSidedConfirmed as i32,
-            LegacyTransactionStatus::CoinbaseConfirmed as i32,
-        ];
+        let (locked, unlocked, unlocked_detected) = conn.transaction::<_, TransactionStorageError, _>(|conn| {
+            let mut locked = 0usize;
+            let mut unlocked = 0usize;
+            let mut unlocked_detected = Vec::new();
+            for confirmed in [
+                LegacyTransactionStatus::MinedConfirmed,
+                LegacyTransactionStatus::OneSidedConfirmed,
+                LegacyTransactionStatus::CoinbaseConfirmed,
+            ] {
+                let confirmed_locked = confirmed.mined_confirm_locked();
+                let newly_locked = diesel::update(completed_transactions::table)
+                    .filter(completed_transactions::status.eq(confirmed as i32))
+                    .filter(completed_transactions::cancelled.is_null())
+                    .filter(
+                        completed_transactions::lock_height
+                            .gt(tip)
+                            .or(completed_transactions::lock_height.lt(0)),
+                    )
+                    .set(completed_transactions::status.eq(confirmed_locked as i32))
+                    .execute(conn)?;
+                // A NULL lock_height means no lock. Rows whose mined data was cleared for revalidation wait for the
+                // validation protocols to set their status.
+                let to_unlock = || {
+                    completed_transactions::status
+                        .eq(confirmed_locked as i32)
+                        .and(completed_transactions::cancelled.is_null())
+                        .and(completed_transactions::mined_height.is_not_null())
+                        .and(
+                            completed_transactions::lock_height
+                                .is_null()
+                                .or(completed_transactions::lock_height
+                                    .ge(0)
+                                    .and(completed_transactions::lock_height.le(tip))),
+                        )
+                };
+                if confirmed != LegacyTransactionStatus::MinedConfirmed {
+                    let rows: Vec<(i64, Option<i64>)> = completed_transactions::table
+                        .select((completed_transactions::tx_id, completed_transactions::lock_height))
+                        .filter(to_unlock())
+                        .load(conn)?;
+                    unlocked_detected.extend(
+                        rows.into_iter()
+                            .map(|(id, lock_height)| (TxId::from(id as u64), lock_height.unwrap_or(0) as u64)),
+                    );
+                }
+                // Filtered like the select rather than by id, as the id list can exceed SQLite's bind limit.
+                let newly_unlocked = diesel::update(completed_transactions::table)
+                    .filter(to_unlock())
+                    .set(completed_transactions::status.eq(confirmed as i32))
+                    .execute(conn)?;
+                locked = locked.saturating_add(newly_locked);
+                unlocked = unlocked.saturating_add(newly_unlocked);
+            }
+            Ok((locked, unlocked, unlocked_detected))
+        })?;
 
-        let txs: Vec<CompletedTransactionSql> = completed_transactions::table
-            .filter(completed_transactions::status.eq_any(&confirmed_statuses))
-            .filter(completed_transactions::cancelled.is_null())
-            .filter(
-                completed_transactions::lock_height
-                    .gt(Some(tip_height as i64))
-                    .or(completed_transactions::lock_height.lt(Some(0))),
-            )
-            .load::<CompletedTransactionSql>(&mut conn)?;
-
-        info!(
-            target: LOG_TARGET,
-            "check_lock_height_status: Found {} confirmed transactions with lock_height > tip ({}), updating to locked",
-            txs.len(),
-            tip_height
-        );
-
-        if txs.is_empty() {
-            return Ok(());
-        }
-
-        for tx in txs {
-            let status =
-                LegacyTransactionStatus::try_from(tx.status).unwrap_or(LegacyTransactionStatus::MinedConfirmed);
-            let locked_status = status.mined_confirm_locked();
+        if locked > 0 {
             info!(
                 target: LOG_TARGET,
-                "check_lock_height_status: tx {} lock_height={:?}, tip={}, status {:?} -> {:?}",
-                tx.tx_id,
-                tx.lock_height,
-                tip_height,
-                status,
-                locked_status
+                "check_lock_height_status: {locked} confirmed transactions locked at tip {tip_height}"
             );
-            diesel::update(completed_transactions::table.filter(completed_transactions::tx_id.eq(tx.tx_id)))
-                .set(UpdateCompletedTransactionSql {
-                    status: Some(locked_status as i32),
-                    ..Default::default()
-                })
-                .execute(&mut conn)?;
+        }
+        if unlocked > 0 {
+            info!(
+                target: LOG_TARGET,
+                "check_lock_height_status: {unlocked} locked transactions confirmed at tip {tip_height}"
+            );
         }
 
         if start.elapsed().as_millis() > 0 {
@@ -1794,7 +1820,7 @@ impl TransactionBackend for TransactionServiceSqliteDatabase {
                 start.elapsed().as_millis()
             );
         }
-        Ok(())
+        Ok((locked.saturating_add(unlocked), unlocked_detected))
     }
 }
 
@@ -5011,5 +5037,171 @@ mod test {
         let info_list = db1.get_pending_inbound_transaction_sender_info().unwrap();
         assert_eq!(info_list.len(), 941);
         assert_eq!(info_list, info_list_reference);
+    }
+
+    fn fetch_completed(db: &TransactionServiceSqliteDatabase, tx_id: u64) -> CompletedTransaction {
+        let Some(DbValue::CompletedTransaction(tx)) = db.fetch(&DbKey::CompletedTransaction(tx_id.into())).unwrap()
+        else {
+            panic!("expected completed transaction {tx_id}");
+        };
+        *tx
+    }
+
+    #[test]
+    fn revalidation_keeps_mined_data_on_every_coinbase_status() {
+        let temp_dir = tempdir().unwrap();
+        let connection = single_connection_wallet_db(temp_dir.path());
+        let cipher = random_cipher();
+        for status in LegacyTransactionStatus::ALL {
+            let mut tx = mined_tx(status as u64, 100);
+            tx.status = status;
+            commit_completed(&connection, &cipher, tx);
+        }
+        let db = TransactionServiceSqliteDatabase::new(connection, cipher);
+
+        db.mark_all_non_coinbases_transactions_as_unvalidated().unwrap();
+
+        for status in LegacyTransactionStatus::ALL {
+            let tx = fetch_completed(&db, status as u64);
+            if status.is_coinbase() {
+                assert_eq!(tx.mined_height, Some(100), "{status}");
+                assert_eq!(tx.mined_in_block, Some(FixedHash::from([1u8; 32])), "{status}");
+            } else {
+                assert_eq!(tx.mined_height, None, "{status}");
+                assert_eq!(tx.mined_in_block, None, "{status}");
+            }
+        }
+    }
+
+    #[test]
+    fn check_lock_height_status_locks_and_unlocks_with_the_tip() {
+        let temp_dir = tempdir().unwrap();
+        let connection = single_connection_wallet_db(temp_dir.path());
+        let cipher = random_cipher();
+        let families = [
+            (1u64, LegacyTransactionStatus::MinedConfirmed),
+            (2, LegacyTransactionStatus::OneSidedConfirmed),
+            (3, LegacyTransactionStatus::CoinbaseConfirmed),
+        ];
+        for (tx_id, status) in families {
+            let mut tx = mined_tx(tx_id, 10);
+            tx.status = status;
+            tx.lock_height = 100;
+            commit_completed(&connection, &cipher, tx);
+        }
+        let db = TransactionServiceSqliteDatabase::new(connection, cipher);
+        let assert_statuses = |locked: bool| {
+            for (tx_id, status) in families {
+                let expected = if locked { status.mined_confirm_locked() } else { status };
+                assert_eq!(fetch_completed(&db, tx_id).status, expected);
+            }
+        };
+
+        assert_eq!(db.check_lock_height_status(50).unwrap(), (3, vec![]));
+        assert_statuses(true);
+        assert_eq!(
+            db.check_lock_height_status(100).unwrap(),
+            (3, vec![(2u64.into(), 100), (3u64.into(), 100)])
+        );
+        assert_statuses(false);
+        assert_eq!(db.check_lock_height_status(100).unwrap(), (0, vec![]));
+        // A tip that does not fit the column type is refused rather than wrapped, which would relock every row
+        assert!(db.check_lock_height_status(u64::MAX).is_err());
+        assert_statuses(false);
+
+        db.check_lock_height_status(99).unwrap();
+        assert_statuses(true);
+        db.check_lock_height_status(101).unwrap();
+        assert_statuses(false);
+        db.check_lock_height_status(99).unwrap();
+        assert_statuses(true);
+    }
+
+    #[test]
+    fn check_lock_height_status_unlocks_more_rows_than_the_bind_limit() {
+        // Above SQLite's historic 999 bound variable limit
+        const ROWS: u64 = 1_100;
+        let temp_dir = tempdir().unwrap();
+        let connection = single_connection_wallet_db(temp_dir.path());
+        let cipher = random_cipher();
+        {
+            let mut conn = connection.get_pooled_connection().unwrap();
+            conn.transaction::<_, TransactionStorageError, _>(|conn| {
+                for tx_id in 1..=ROWS {
+                    let mut tx = mined_tx(tx_id, 10);
+                    tx.status = LegacyTransactionStatus::CoinbaseConfirmedLocked;
+                    tx.lock_height = 100;
+                    CompletedTransactionSql::try_from(tx, &cipher)?.commit(conn)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        let db = TransactionServiceSqliteDatabase::new(connection, cipher);
+        let (changed, mut unlocked_detected) = db.check_lock_height_status(100).unwrap();
+        unlocked_detected.sort_by_key(|(id, _)| id.as_u64());
+        assert_eq!(
+            unlocked_detected,
+            (1..=ROWS).map(|id| (TxId::from(id), 100)).collect::<Vec<_>>()
+        );
+        assert_eq!(changed, unlocked_detected.len());
+    }
+
+    #[test]
+    fn check_lock_height_status_skips_cancelled_and_unmined_and_keeps_negative_lock_height_locked() {
+        let temp_dir = tempdir().unwrap();
+        let connection = single_connection_wallet_db(temp_dir.path());
+        let cipher = random_cipher();
+
+        let mut negative = mined_tx(1, 10);
+        negative.status = LegacyTransactionStatus::MinedConfirmedLocked;
+        commit_completed(&connection, &cipher, negative);
+        corrupt_completed(&connection, 1, "lock_height = -1");
+
+        let mut no_lock = mined_tx(2, 10);
+        no_lock.status = LegacyTransactionStatus::CoinbaseConfirmedLocked;
+        commit_completed(&connection, &cipher, no_lock);
+        corrupt_completed(&connection, 2, "lock_height = NULL");
+
+        let mut cancelled_locked = mined_tx(3, 10);
+        cancelled_locked.status = LegacyTransactionStatus::MinedConfirmedLocked;
+        cancelled_locked.cancelled = Some(TxCancellationReason::UserCancelled);
+        commit_completed(&connection, &cipher, cancelled_locked);
+
+        let mut cancelled_confirmed = mined_tx(4, 10);
+        cancelled_confirmed.status = LegacyTransactionStatus::MinedConfirmed;
+        cancelled_confirmed.lock_height = 100;
+        cancelled_confirmed.cancelled = Some(TxCancellationReason::UserCancelled);
+        commit_completed(&connection, &cipher, cancelled_confirmed);
+
+        let mut unverified = mined_tx(5, 10);
+        unverified.status = LegacyTransactionStatus::OneSidedConfirmedLocked;
+        unverified.mined_height = None;
+        unverified.mined_in_block = None;
+        commit_completed(&connection, &cipher, unverified);
+
+        let db = TransactionServiceSqliteDatabase::new(connection, cipher);
+        // A NULL lock_height counts as no lock, so the first pass confirms it.
+        assert_eq!(db.check_lock_height_status(0).unwrap(), (1, vec![(2u64.into(), 0)]));
+        for tip in [0, 50, 1_000_000] {
+            assert_eq!(db.check_lock_height_status(tip).unwrap(), (0, vec![]), "tip {tip}");
+            assert_eq!(
+                fetch_completed(&db, 1).status,
+                LegacyTransactionStatus::MinedConfirmedLocked
+            );
+            assert_eq!(
+                fetch_completed(&db, 3).status,
+                LegacyTransactionStatus::MinedConfirmedLocked
+            );
+            assert_eq!(fetch_completed(&db, 4).status, LegacyTransactionStatus::MinedConfirmed);
+            assert_eq!(
+                fetch_completed(&db, 5).status,
+                LegacyTransactionStatus::OneSidedConfirmedLocked
+            );
+            assert_eq!(
+                fetch_completed(&db, 2).status,
+                LegacyTransactionStatus::CoinbaseConfirmed
+            );
+        }
     }
 }
