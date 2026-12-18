@@ -1761,27 +1761,32 @@ impl TransactionBackend for TransactionServiceSqliteDatabase {
                     .set(completed_transactions::status.eq(confirmed_locked as i32))
                     .execute(conn)?;
                 // A NULL lock_height means no lock.
-                let to_unlock: Vec<i64> = completed_transactions::table
-                    .select(completed_transactions::tx_id)
-                    .filter(completed_transactions::status.eq(confirmed_locked as i32))
-                    .filter(completed_transactions::cancelled.is_null())
-                    .filter(
-                        completed_transactions::lock_height
-                            .is_null()
-                            .or(completed_transactions::lock_height
-                                .ge(0)
-                                .and(completed_transactions::lock_height.le(tip))),
-                    )
-                    .load(conn)?;
-                diesel::update(completed_transactions::table)
-                    .filter(completed_transactions::tx_id.eq_any(&to_unlock))
+                let to_unlock = || {
+                    completed_transactions::status
+                        .eq(confirmed_locked as i32)
+                        .and(completed_transactions::cancelled.is_null())
+                        .and(
+                            completed_transactions::lock_height
+                                .is_null()
+                                .or(completed_transactions::lock_height
+                                    .ge(0)
+                                    .and(completed_transactions::lock_height.le(tip))),
+                        )
+                };
+                if confirmed != LegacyTransactionStatus::MinedConfirmed {
+                    let ids: Vec<i64> = completed_transactions::table
+                        .select(completed_transactions::tx_id)
+                        .filter(to_unlock())
+                        .load(conn)?;
+                    unlocked_detected.extend(ids.into_iter().map(|id| TxId::from(id as u64)));
+                }
+                // Filtered like the select rather than by id, as the id list can exceed SQLite's bind limit.
+                let newly_unlocked = diesel::update(completed_transactions::table)
+                    .filter(to_unlock())
                     .set(completed_transactions::status.eq(confirmed as i32))
                     .execute(conn)?;
                 locked = locked.saturating_add(newly_locked);
-                unlocked = unlocked.saturating_add(to_unlock.len());
-                if confirmed != LegacyTransactionStatus::MinedConfirmed {
-                    unlocked_detected.extend(to_unlock.into_iter().map(|id| TxId::from(id as u64)));
-                }
+                unlocked = unlocked.saturating_add(newly_unlocked);
             }
             Ok((locked, unlocked, unlocked_detected))
         })?;
@@ -5100,6 +5105,33 @@ mod test {
         assert_statuses(false);
         db.check_lock_height_status(99).unwrap();
         assert_statuses(true);
+    }
+
+    #[test]
+    fn check_lock_height_status_unlocks_more_rows_than_the_bind_limit() {
+        // Above SQLite's historic 999 bound variable limit
+        const ROWS: u64 = 1_100;
+        let temp_dir = tempdir().unwrap();
+        let connection = single_connection_wallet_db(temp_dir.path());
+        let cipher = random_cipher();
+        {
+            let mut conn = connection.get_pooled_connection().unwrap();
+            conn.transaction::<_, TransactionStorageError, _>(|conn| {
+                for tx_id in 1..=ROWS {
+                    let mut tx = mined_tx(tx_id, 10);
+                    tx.status = LegacyTransactionStatus::CoinbaseConfirmedLocked;
+                    tx.lock_height = 100;
+                    CompletedTransactionSql::try_from(tx, &cipher)?.commit(conn)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        let db = TransactionServiceSqliteDatabase::new(connection, cipher);
+        let (changed, mut unlocked_detected) = db.check_lock_height_status(100).unwrap();
+        unlocked_detected.sort_by_key(|id| id.as_u64());
+        assert_eq!(unlocked_detected, (1..=ROWS).map(TxId::from).collect::<Vec<_>>());
+        assert_eq!(changed, unlocked_detected.len());
     }
 
     #[test]
