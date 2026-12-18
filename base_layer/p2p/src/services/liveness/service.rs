@@ -20,7 +20,7 @@
 // WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 // USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use std::{iter, sync::Arc, time::Instant};
+use std::{collections::HashSet, iter, sync::Arc, time::Instant};
 
 use futures::{Stream, future::Either, pin_mut, stream::StreamExt};
 use log::*;
@@ -28,7 +28,7 @@ use tari_comms::{
     Minimized,
     PeerManager,
     RefKind,
-    connectivity::{ConnectivityRequester, ConnectivitySelection},
+    connectivity::{ConnectivityEvent, ConnectivityEventRx, ConnectivityRequester, ConnectivitySelection},
     peer_manager::NodeId,
     types::CommsPublicKey,
 };
@@ -60,6 +60,7 @@ pub struct LivenessService<THandleStream, TPingStream> {
     ping_stream: Option<TPingStream>,
     state: LivenessState,
     connectivity: ConnectivityRequester,
+    connectivity_events: ConnectivityEventRx,
     outbound_messaging: OutboundMessageRequester,
     event_publisher: LivenessEventSender,
     shutdown_signal: ShutdownSignal,
@@ -88,6 +89,7 @@ where
             request_rx: Some(request_rx),
             ping_stream: Some(ping_stream),
             state,
+            connectivity_events: connectivity.get_event_subscription(),
             connectivity,
             outbound_messaging,
             event_publisher,
@@ -155,6 +157,18 @@ where
                     }
                 },
 
+                // Never `Closed`: `self.connectivity` holds a sender for this channel
+                event = self.connectivity_events.recv() => {
+                    match event {
+                        Ok(event) => self.handle_connectivity_event(&event),
+                        Err(err) => {
+                            debug!(target: LOG_TARGET, "Liveness connectivity event stream error: {err}");
+                            // Disconnect events may have been missed
+                            self.retain_connected_peers().await;
+                        },
+                    }
+                },
+
                 _ = self.shutdown_signal.wait() => {
                     info!(target: LOG_TARGET, "Liveness service shutting down because the shutdown signal was received");
                     break;
@@ -200,7 +214,7 @@ where
 
                 trace!(
                     target: LOG_TARGET,
-                    "Received ping from peer '{}' with useragent '{}' (Trace: {})",
+                    "Received ping from peer '{}' with useragent {:?} (Trace: {})",
                     node_id.short_str(),
                     source_peer.user_agent,
                     message_tag,
@@ -213,7 +227,7 @@ where
                 if !self.state.is_inflight(ping_pong_msg.nonce) {
                     debug!(
                         target: LOG_TARGET,
-                        "Received Pong that was not requested from '{}' with useragent {}. Ignoring it. (Trace: {})",
+                        "Received Pong that was not requested from '{}' with useragent {:?}. Ignoring it. (Trace: {})",
                         node_id.short_str(),
                         source_peer.user_agent,
                         message_tag,
@@ -221,21 +235,21 @@ where
                     return Ok(());
                 }
 
-                let maybe_latency = self.state.record_pong(ping_pong_msg.nonce, &node_id);
+                // `record_pong` logs a pong from a peer other than the one pinged
+                let Some(latency) = self.state.record_pong(ping_pong_msg.nonce, &node_id) else {
+                    return Ok(());
+                };
                 trace!(
                     target: LOG_TARGET,
-                    "Received pong from peer '{}' with useragent '{}'. {} (Trace: {})",
+                    "Received pong from peer '{}' with useragent {:?}. Latency: {latency:.2?} (Trace: {})",
                     node_id.short_str(),
                     source_peer.user_agent,
-                    maybe_latency
-                        .map(|latency| format!("Latency: {latency:.2?}"))
-                        .unwrap_or_default(),
                     message_tag,
                 );
 
                 let pong_event = PingPongEvent::new(
                     node_id.clone(),
-                    maybe_latency,
+                    Some(latency),
                     ping_pong_msg.metadata.into(),
                     ping_pong_msg.nonce,
                 );
@@ -248,13 +262,14 @@ where
                 if let Ok(Some(conn)) = conn &&
                     conn.direction().is_outbound()
                 {
+                    // Reload so changes made to the peer since this message arrived are not overwritten
+                    let Some(mut peer) = self.peer_manager.find_by_node_id(&node_id).await? else {
+                        return Ok(());
+                    };
                     let address = conn.address().clone();
-                    let mut peer_to_update = source_peer.clone();
-                    if let Some(val) = maybe_latency {
-                        peer_to_update.addresses.update_latency(&address, val);
-                    }
-                    peer_to_update.addresses.mark_last_seen_now(&address);
-                    self.peer_manager.add_or_update_peer(peer_to_update).await?;
+                    peer.addresses.update_latency(&address, latency);
+                    peer.addresses.mark_last_seen_now(&address);
+                    self.peer_manager.add_or_update_peer(peer).await?;
                 }
             },
         }
@@ -458,6 +473,28 @@ where
         self.state.clear_failed_pings(&node_ids);
     }
 
+    fn handle_connectivity_event(&mut self, event: &ConnectivityEvent) {
+        if let ConnectivityEvent::PeerDisconnected(node_id, _) | ConnectivityEvent::PeerBanned(node_id) = event {
+            self.state.remove_peer(node_id);
+        }
+    }
+
+    async fn retain_connected_peers(&mut self) {
+        match self.connectivity.get_active_connections().await {
+            Ok(conns) => {
+                // Monitored peers are pinged before they are connected, and their state is bounded by the config
+                let monitored_peers = self.monitored_peers.read().await;
+                let keep = conns
+                    .iter()
+                    .map(|c| c.peer_node_id())
+                    .chain(monitored_peers.iter())
+                    .collect::<HashSet<_>>();
+                self.state.retain_peers(&keep);
+            },
+            Err(err) => warn!(target: LOG_TARGET, "Failed to get active connections to prune liveness state: {err}"),
+        }
+    }
+
     fn publish_event(&mut self, event: LivenessEvent) {
         let _ = self.event_publisher.send(Arc::new(event)).map_err(|_| {
             trace!(
@@ -478,7 +515,7 @@ where
 
 #[cfg(test)]
 mod test {
-    use std::time::Duration;
+    use std::{collections::HashMap, time::Duration};
 
     use futures::stream;
     use tari_common_sqlite::connection::DbConnection;
@@ -893,6 +930,229 @@ mod test {
         drop(publisher);
         let msg = subscriber.recv().await;
         assert!(msg.is_err());
+    }
+
+    type EmptyRequestStream = stream::Empty<RequestContext<LivenessRequest, Result<LivenessResponse, LivenessError>>>;
+    type EmptyPingStream = stream::Empty<DomainMessage<Result<PingPongMessage, PingPongDecodeError>>>;
+
+    fn service_with_state(
+        state: LivenessState,
+        connectivity: ConnectivityRequester,
+        publisher: LivenessEventSender,
+        peer_manager: Arc<PeerManager>,
+    ) -> LivenessService<EmptyRequestStream, EmptyPingStream> {
+        let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
+        spawn_outbound_ack(outbound_rx);
+        LivenessService::new(
+            Default::default(),
+            stream::empty(),
+            stream::empty(),
+            state,
+            connectivity,
+            OutboundMessageRequester::new(outbound_tx),
+            publisher,
+            Shutdown::new().to_signal(),
+            peer_manager,
+        )
+    }
+
+    #[tokio::test]
+    async fn unknown_metadata_keys_are_dropped() {
+        let (connectivity, mock) = create_connectivity_mock();
+        mock.spawn();
+        let (publisher, mut subscriber) = broadcast::channel(200);
+        let mut service = service_with_state(LivenessState::new(), connectivity, publisher, build_peer_manager());
+
+        let mut msg = create_dummy_message(PingPongMessage::ping_with_metadata(Metadata::new()));
+        msg.inner.as_mut().unwrap().metadata = [(1, b"chain".to_vec()), (2, Vec::new()), (99, vec![0u8; 100])].into();
+        service.handle_incoming_message(msg).await.unwrap();
+
+        match &*subscriber.try_recv().unwrap() {
+            LivenessEvent::ReceivedPing(event) => {
+                assert_eq!(event.metadata.get(MetadataKey::ChainMetadata).unwrap(), b"chain");
+                assert!(event.metadata.has(MetadataKey::ContactsLiveness));
+                assert_eq!(HashMap::from(event.metadata.clone()).len(), 2);
+            },
+            _ => panic!("Unexpected event"),
+        }
+    }
+
+    #[tokio::test]
+    async fn pong_from_wrong_peer_does_not_publish() {
+        let (connectivity, mock) = create_connectivity_mock();
+        let mock_state = mock.spawn();
+        let peer_manager = build_peer_manager();
+        let msg = create_dummy_message(PingPongMessage::pong_with_metadata(123, Metadata::new()));
+        // The pong arrives from C over an outbound connection, but nonce 123 was sent to B
+        let (conn, _requests) =
+            create_dummy_peer_connection_with_direction(msg.source_peer.node_id.clone(), ConnectionDirection::Outbound);
+        mock_state.add_active_connection(conn).await;
+        peer_manager.add_or_update_peer(msg.source_peer.clone()).await.unwrap();
+        let mut state = LivenessState::new();
+        state.add_inflight_ping(123, random_node_id(), MAX_INFLIGHT_TTL);
+        let (publisher, mut subscriber) = broadcast::channel(200);
+        let mut service = service_with_state(state, connectivity, publisher, peer_manager.clone());
+
+        let node_id = msg.source_peer.node_id.clone();
+        service.handle_incoming_message(msg).await.unwrap();
+
+        assert!(subscriber.try_recv().is_err());
+        let stored = peer_manager.find_by_node_id(&node_id).await.unwrap().unwrap();
+        assert!(stored.last_seen().is_none());
+    }
+
+    #[tokio::test]
+    async fn pong_update_uses_fresh_peer_record() {
+        let (connectivity, mock) = create_connectivity_mock();
+        let mock_state = mock.spawn();
+        let peer = peer_at_dummy_address();
+        let (conn, _requests) =
+            create_dummy_peer_connection_with_direction(peer.node_id.clone(), ConnectionDirection::Outbound);
+        mock_state.add_active_connection(conn).await;
+        let peer_manager = build_peer_manager();
+        peer_manager.add_or_update_peer(peer.clone()).await.unwrap();
+
+        let mut msg = create_dummy_message(PingPongMessage::pong_with_metadata(123, Metadata::new()));
+        msg.source_peer = peer.clone();
+        // The stored peer changes after the message arrived
+        let mut updated = peer.clone();
+        updated.flags = PeerFlags::SEED;
+        peer_manager.add_or_update_peer(updated).await.unwrap();
+
+        let mut state = LivenessState::new();
+        state.add_inflight_ping(123, peer.node_id.clone(), MAX_INFLIGHT_TTL);
+        let (publisher, _subscriber) = broadcast::channel(200);
+        let mut service = service_with_state(state, connectivity, publisher, peer_manager.clone());
+        service.handle_incoming_message(msg).await.unwrap();
+
+        let stored = peer_manager.find_by_node_id(&peer.node_id).await.unwrap().unwrap();
+        assert_eq!(stored.flags, PeerFlags::SEED);
+        assert!(stored.last_seen().is_some());
+    }
+
+    #[tokio::test]
+    async fn peer_disconnect_prunes_liveness_state() {
+        let (connectivity, mock) = create_connectivity_mock();
+        mock.spawn();
+        let disconnected = random_node_id();
+        let banned = random_node_id();
+        let mut state = LivenessState::new();
+        for (nonce, node_id) in [(1, &disconnected), (2, &banned)] {
+            state.add_inflight_ping(nonce, node_id.clone(), MAX_INFLIGHT_TTL);
+            state.record_pong(nonce, node_id).unwrap();
+        }
+        let (publisher, _) = broadcast::channel(200);
+        let mut service = service_with_state(state, connectivity, publisher, build_peer_manager());
+
+        service.handle_connectivity_event(&ConnectivityEvent::PeerConnectFailed(banned.clone()));
+        assert!(service.state.get_avg_latency(&banned).is_some());
+        service.handle_connectivity_event(&ConnectivityEvent::PeerDisconnected(
+            disconnected.clone(),
+            Minimized::No,
+        ));
+        service.handle_connectivity_event(&ConnectivityEvent::PeerBanned(banned.clone()));
+        assert!(service.state.get_avg_latency(&disconnected).is_none());
+        assert!(service.state.get_avg_latency(&banned).is_none());
+    }
+
+    #[tokio::test]
+    async fn lagged_connectivity_events_prune_to_connected_peers() {
+        let (connectivity, mock) = create_connectivity_mock();
+        let mock_state = mock.spawn();
+        let (sender, receiver) = reply_channel::unbounded();
+        let (publisher, _) = broadcast::channel(200);
+        let mut handle = LivenessHandle::new(sender, publisher.clone());
+        let connected = random_node_id();
+        let gone = random_node_id();
+        let (conn, _requests) = create_dummy_peer_connection(connected.clone());
+        mock_state.add_active_connection(conn).await;
+        // A monitored peer that is not connected (yet) keeps its in-flight ping
+        let monitored_pong = create_dummy_message(PingPongMessage::pong_with_metadata(3, Metadata::new()));
+        let monitored = monitored_pong.source_peer.node_id.clone();
+        let mut state = LivenessState::new();
+        for (nonce, node_id) in [(1, &connected), (2, &gone)] {
+            state.add_inflight_ping(nonce, node_id.clone(), MAX_INFLIGHT_TTL);
+            state.record_pong(nonce, node_id).unwrap();
+        }
+        state.add_inflight_ping(3, monitored.clone(), MAX_INFLIGHT_TTL);
+        let (ping_tx, ping_rx) = mpsc::unbounded_channel();
+        let mut subscriber = publisher.subscribe();
+        let shutdown = Shutdown::new();
+        let (outbound_tx, _) = mpsc::unbounded_channel();
+        let service = LivenessService::new(
+            LivenessConfig {
+                monitored_peers: vec![monitored],
+                ..Default::default()
+            },
+            receiver,
+            wrappers::UnboundedReceiverStream::new(ping_rx),
+            state,
+            connectivity,
+            OutboundMessageRequester::new(outbound_tx),
+            publisher,
+            shutdown.to_signal(),
+            build_peer_manager(),
+        );
+        // Overflow the mock's event channel (capacity 10, rounded up to 16) before the service reads it, so its first
+        // read is `Lagged`
+        for _ in 0..32 {
+            mock_state.publish_event(ConnectivityEvent::PeerConnectFailed(random_node_id()));
+        }
+        task::spawn(service.run());
+
+        time::timeout(Duration::from_secs(5), async {
+            while handle.get_avg_latency(gone.clone()).await.unwrap().is_some() {
+                time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(handle.get_avg_latency(connected).await.unwrap().is_some());
+
+        ping_tx.send(monitored_pong).unwrap();
+        let event = time::timeout(Duration::from_secs(5), subscriber.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(&*event, LivenessEvent::ReceivedPong(pong) if pong.nonce == 3));
+    }
+
+    #[tokio::test]
+    async fn connectivity_events_reach_the_running_service() {
+        let (connectivity, mock) = create_connectivity_mock();
+        let mock_state = mock.spawn();
+        let (sender, receiver) = reply_channel::unbounded();
+        let (publisher, _) = broadcast::channel(200);
+        let mut handle = LivenessHandle::new(sender, publisher.clone());
+        let node_id = random_node_id();
+        let mut state = LivenessState::new();
+        state.add_inflight_ping(1, node_id.clone(), MAX_INFLIGHT_TTL);
+        state.record_pong(1, &node_id).unwrap();
+        let shutdown = Shutdown::new();
+        let (outbound_tx, _) = mpsc::unbounded_channel();
+        let service = LivenessService::new(
+            Default::default(),
+            receiver,
+            stream::empty(),
+            state,
+            connectivity,
+            OutboundMessageRequester::new(outbound_tx),
+            publisher,
+            shutdown.to_signal(),
+            build_peer_manager(),
+        );
+        task::spawn(service.run());
+        assert!(handle.get_avg_latency(node_id.clone()).await.unwrap().is_some());
+
+        mock_state.publish_event(ConnectivityEvent::PeerDisconnected(node_id.clone(), Minimized::No));
+        // The service handles requests and events in order of arrival, so poll until the event is processed
+        time::timeout(Duration::from_secs(5), async {
+            while handle.get_avg_latency(node_id.clone()).await.unwrap().is_some() {
+                time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     /// Replies `Queued` to every outbound send request so that ping rounds complete without an

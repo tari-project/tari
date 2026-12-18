@@ -20,7 +20,12 @@
 // WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 // USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use std::{fmt::Debug, sync::Arc};
+use std::{
+    collections::HashSet,
+    fmt::Debug,
+    hash::Hash,
+    sync::{Arc, RwLock},
+};
 
 use futures::{Stream, StreamExt, future};
 use log::*;
@@ -43,6 +48,7 @@ pub type SubscriptionFactory = TopicSubscriptionFactory<TariMessageType, Arc<Pee
 pub fn pubsub_connector(buf_size: usize) -> (PubsubDomainConnector, SubscriptionFactory) {
     let (publisher, subscription_factory) = pubsub_channel(buf_size);
     let (sender, receiver) = mpsc::channel(buf_size);
+    let subscribed = subscription_factory.subscribed.clone();
 
     // Spawn a task which forwards messages from the pubsub service to the TopicPublisher
     task::spawn(async move {
@@ -50,6 +56,11 @@ pub fn pubsub_connector(buf_size: usize) -> (PubsubDomainConnector, Subscription
             // Map DomainMessage into a TopicPayload
             .filter_map(move |msg: Arc<PeerMessage>| {
                 let opt = match TariMessageType::try_from(msg.message_header.message_type).ok() {
+                    // Unsubscribed topics would only take up space in the shared ring and lag real subscribers
+                    Some(msg_type) if !subscribed.read().expect("subscribed lock poisoned").contains(&msg_type) => {
+                        trace!(target: LOG_TARGET, "Dropping message for topic {msg_type:?} with no subscriber");
+                        None
+                    }
                     Some(msg_type) => {
                         let message_tag_trace = msg.dht_header.message_tag;
                         let payload = TopicPayload::new(msg_type, msg);
@@ -86,7 +97,7 @@ pub fn pubsub_connector(buf_size: usize) -> (PubsubDomainConnector, Subscription
 /// Create a topic-based pub-sub channel
 fn pubsub_channel<T, M>(size: usize) -> (TopicPublisher<T, M>, TopicSubscriptionFactory<T, M>)
 where
-    T: Clone + Debug + Send + Eq + 'static,
+    T: Clone + Debug + Send + Sync + Eq + Hash + 'static,
     M: Send + Clone + 'static,
 {
     let (publisher, _) = broadcast::channel(size);
@@ -119,23 +130,33 @@ pub type TopicPublisher<T, M> = broadcast::Sender<TopicPayload<T, M>>;
 
 /// This structure is used to create subscriptions to particular topics.
 /// Note that subscriptions obtained after messages are published will miss messages.
+/// `subscribed` records every topic a subscription was ever requested for; it only grows, so a topic stays
+/// subscribed after its subscription stream is dropped.
 #[derive(Clone)]
 pub struct TopicSubscriptionFactory<T, M> {
     sender: broadcast::Sender<TopicPayload<T, M>>,
+    subscribed: Arc<RwLock<HashSet<T>>>,
 }
 
 impl<T, M> TopicSubscriptionFactory<T, M>
 where
-    T: Clone + Eq + Debug + Send + 'static,
+    T: Clone + Eq + Hash + Debug + Send + Sync + 'static,
     M: Clone + Send + 'static,
 {
     pub fn new(sender: broadcast::Sender<TopicPayload<T, M>>) -> Self {
-        TopicSubscriptionFactory { sender }
+        TopicSubscriptionFactory {
+            sender,
+            subscribed: Default::default(),
+        }
     }
 
     /// Create a subscription stream to a particular topic. The provided label is used to identify which consumer is
     /// lagging.
     pub fn get_subscription(&self, topic: T, label: &'static str) -> impl Stream<Item = M> + use<T, M> {
+        self.subscribed
+            .write()
+            .expect("subscribed lock poisoned")
+            .insert(topic.clone());
         wrappers::BroadcastStream::new(self.sender.subscribe()).filter_map({
             move |result| {
                 let opt = match result {
@@ -164,6 +185,59 @@ mod test {
     use tari_test_utils::collect_stream;
 
     use super::*;
+
+    async fn send_message(connector: &mut PubsubDomainConnector, msg_type: TariMessageType) {
+        use tari_comms::{message::MessageExt, wrap_in_envelope_body};
+        use tari_comms_dht::{domain_message::MessageHeader, inbound::DecryptedDhtMessage};
+        use tower::Service;
+
+        use crate::test_utils::{make_dht_inbound_message, make_node_identity};
+
+        let mut envelope = wrap_in_envelope_body!(MessageHeader::new(msg_type as i32));
+        envelope.push_part(Vec::new());
+        let inbound = make_dht_inbound_message(&make_node_identity(), envelope.to_encoded_bytes());
+        connector
+            .call(DecryptedDhtMessage::succeeded(envelope, None, inbound))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pubsub_drops_topics_without_subscriber() {
+        let buf_size = 4;
+        let (mut connector, factory) = pubsub_connector(buf_size);
+        let mut ping_pong = Box::pin(factory.get_subscription(TariMessageType::PingPong, "Test"));
+        let mut ring = factory.sender.subscribe();
+
+        for _ in 0..buf_size * 2 {
+            send_message(&mut connector, TariMessageType::Text).await;
+        }
+        send_message(&mut connector, TariMessageType::PingPong).await;
+
+        // Without the filter, the ring would have overflowed and this receiver would see `Lagged` first
+        let payload = tokio::time::timeout(Duration::from_secs(5), ring.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*payload.topic(), TariMessageType::PingPong);
+        let msg = tokio::time::timeout(Duration::from_secs(5), ping_pong.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg.message_header.message_type, TariMessageType::PingPong as i32);
+    }
+
+    #[tokio::test]
+    async fn pubsub_delivers_topics_with_subscriber() {
+        let (mut connector, factory) = pubsub_connector(4);
+        let mut text = Box::pin(factory.get_subscription(TariMessageType::Text, "Test"));
+        send_message(&mut connector, TariMessageType::Text).await;
+        let msg = tokio::time::timeout(Duration::from_secs(5), text.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg.message_header.message_type, TariMessageType::Text as i32);
+    }
 
     #[tokio::test]
     #[allow(clippy::similar_names)]

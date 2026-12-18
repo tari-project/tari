@@ -4547,6 +4547,7 @@ dependencies = [
  "chrono",
  "clap",
  "hex",
+ "libc",
  "log",
  "minotari_app_grpc",
  "minotari_app_utilities",

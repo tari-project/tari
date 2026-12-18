@@ -100,6 +100,18 @@ pub struct Cli {
     #[clap(long, env = "MINOTARI_WALLET_GRPC_PASSWORD_FILE")]
     pub wallet_grpc_password_file: Option<PathBuf>,
 
+    /// PEM CA certificate to pin for an externally run wallet's gRPC TLS (connects over https://). With
+    /// auto-launch, the launched wallet must already have a matching server.pem/server.key in its config dir, and
+    /// server.pem must list 127.0.0.1 as a subject alternative name (the wallet's create-tls-certs does unless --san
+    /// replaces the defaults). The pin is only as strong as the wallet's server.key is private: older create-tls-certs
+    /// releases wrote it world-readable, so chmod 600 an older key and keep config/wallet 0700.
+    #[clap(long, env = "MINOTARI_WALLET_GRPC_TLS_CA_PATH")]
+    pub wallet_grpc_tls_ca_path: Option<PathBuf>,
+
+    /// Allow plaintext http:// (and Basic credentials over it) to a non-loopback wallet gRPC host
+    #[clap(long, env = "MINOTARI_WALLET_GRPC_ALLOW_INSECURE")]
+    pub wallet_grpc_allow_insecure: bool,
+
     // Wallet-specific flags for auto-launch (prefixed to avoid conflicts)
     /// Deprecated: supply the password via MINOTARI_MCP_WALLET_PASSWORD or --wallet-password-file instead
     #[clap(long, hide = true)]
@@ -307,7 +319,7 @@ impl CliConfigExtractor for Cli {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{cell::RefCell, sync::Once};
 
     use clap::CommandFactory;
@@ -339,7 +351,7 @@ mod tests {
     static LOGGER_INIT: Once = Once::new();
     static LOGGER: ThreadLocalLogger = ThreadLocalLogger;
 
-    fn with_captured_logs<F, R>(f: F) -> (R, Vec<(Level, String)>)
+    pub(crate) fn with_captured_logs<F, R>(f: F) -> (R, Vec<(Level, String)>)
     where F: FnOnce() -> R {
         LOGGER_INIT.call_once(|| {
             let _unused = log::set_logger(&LOGGER);

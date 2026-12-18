@@ -20,7 +20,7 @@
 //  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 //  USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use std::{fmt, sync::Arc};
+use std::{fmt, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 
@@ -39,6 +39,7 @@ pub trait RpcCommsProvider: Send + Sync {
     async fn fetch_peer(&self, node_id: &NodeId) -> Result<Peer, RpcError>;
     async fn dial_peer(&mut self, node_id: &NodeId) -> Result<PeerConnection, RpcError>;
     async fn select_connections(&mut self, selection: ConnectivitySelection) -> Result<Vec<PeerConnection>, RpcError>;
+    async fn ban_peer(&mut self, node_id: &NodeId, duration: Duration, reason: String) -> Result<(), RpcError>;
 }
 
 /// Provides access to the `PeerManager` and connectivity manager.
@@ -84,6 +85,13 @@ impl RpcCommsProvider for RpcCommsBackend {
     async fn select_connections(&mut self, selection: ConnectivitySelection) -> Result<Vec<PeerConnection>, RpcError> {
         self.connectivity
             .select_connections(selection)
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn ban_peer(&mut self, node_id: &NodeId, duration: Duration, reason: String) -> Result<(), RpcError> {
+        self.connectivity
+            .ban_peer_until(node_id.clone(), duration, reason)
             .await
             .map_err(Into::into)
     }

@@ -38,6 +38,9 @@ const MAX_PEER_DETAILS_BYTES: usize = 512;
 pub struct RpcStatus {
     code: RpcStatusCode,
     details: String,
+    /// Set only by [crate::protocol::rpc::Request::decode_with_max_items], so a handler's own `bad_request` never
+    /// counts as a pre-handler rejection. Never sent over the wire.
+    rejected_before_handler: bool,
 }
 
 impl RpcStatus {
@@ -45,6 +48,7 @@ impl RpcStatus {
         Self {
             code: RpcStatusCode::Ok,
             details: Default::default(),
+            rejected_before_handler: false,
         }
     }
 
@@ -52,6 +56,7 @@ impl RpcStatus {
         Self {
             code: RpcStatusCode::UnsupportedMethod,
             details: details.to_string(),
+            rejected_before_handler: false,
         }
     }
 
@@ -59,6 +64,7 @@ impl RpcStatus {
         Self {
             code: RpcStatusCode::NotImplemented,
             details: details.to_string(),
+            rejected_before_handler: false,
         }
     }
 
@@ -66,6 +72,7 @@ impl RpcStatus {
         Self {
             code: RpcStatusCode::BadRequest,
             details: details.to_string(),
+            rejected_before_handler: false,
         }
     }
 
@@ -75,6 +82,7 @@ impl RpcStatus {
         Self {
             code: RpcStatusCode::General,
             details: details.to_string(),
+            rejected_before_handler: false,
         }
     }
 
@@ -86,6 +94,7 @@ impl RpcStatus {
         Self {
             code: RpcStatusCode::Timeout,
             details: details.to_string(),
+            rejected_before_handler: false,
         }
     }
 
@@ -93,6 +102,7 @@ impl RpcStatus {
         Self {
             code: RpcStatusCode::NotFound,
             details: details.to_string(),
+            rejected_before_handler: false,
         }
     }
 
@@ -100,6 +110,7 @@ impl RpcStatus {
         Self {
             code: RpcStatusCode::Forbidden,
             details: details.to_string(),
+            rejected_before_handler: false,
         }
     }
 
@@ -107,6 +118,7 @@ impl RpcStatus {
         Self {
             code: RpcStatusCode::Conflict,
             details: details.to_string(),
+            rejected_before_handler: false,
         }
     }
 
@@ -116,6 +128,7 @@ impl RpcStatus {
         Self {
             code: RpcStatusCode::Busy,
             details: details.to_string(),
+            rejected_before_handler: false,
         }
     }
 
@@ -132,7 +145,20 @@ impl RpcStatus {
         Self {
             code: RpcStatusCode::ProtocolError,
             details: details.to_string(),
+            rejected_before_handler: false,
         }
+    }
+
+    /// A `BadRequest` for a request whose payload was rejected while decoding, before the handler ran
+    pub(super) fn request_decode_rejected(details: &str) -> Self {
+        Self {
+            rejected_before_handler: true,
+            ..Self::bad_request(details)
+        }
+    }
+
+    pub(super) fn is_rejected_before_handler(&self) -> bool {
+        self.rejected_before_handler
     }
 
     pub fn as_code(&self) -> u32 {
@@ -213,6 +239,7 @@ impl<'a> From<&'a proto::rpc::RpcResponse> for RpcStatus {
         RpcStatus {
             code: status_code,
             details,
+            rejected_before_handler: false,
         }
     }
 }

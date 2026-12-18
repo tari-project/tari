@@ -166,7 +166,8 @@ pub trait BaseNodeWalletQueryService: Send + Sync + 'static {
 // populated (hydrated) inputs plus 1,000 coinbases: ~160k instances on mainnet (~1.6x headroom), ~222k on the
 // 127,795-weight networks (~1.2x); see `proto::decode_budget_tests::per_network`. sync_blocks serves compact inputs (2
 // instances each), so a synced body has ~7x (mainnet) / ~5.7x headroom; hydrated inputs only reach submit_transaction,
-// which rejects an over-budget request without a ban. 65_536 covers the batched queries and streams. The default is
+// which rejects a single over-budget request without a ban (repeated ones count toward the RPC server's
+// pre-handler rejection ban, A-NET-02). 65_536 covers the batched queries and streams. The default is
 // 16_384. `max_request_items` bounds the request on its own where the handler accepts far less than the response may
 // carry: about twice the handler's own count limit (512 hashes or signatures; 1,000 chain-split hashes).
 #[tari_rpc(protocol_name = b"t/bnwallet/1", server_struct = BaseNodeWalletRpcServer, client_struct = BaseNodeWalletRpcClient)]
