@@ -122,6 +122,8 @@ pub trait OfflinePayload: sealed::Sealed + HasVersion + Clone + std::fmt::Debug 
     fn payload_key_id(&self) -> Option<&TariKeyId>;
     fn expires_at(&self) -> u64;
     fn payload_signature(&self) -> &PayloadIntegritySignature;
+    /// The outputs the payload specifies directly, rather than ones the signer builds.
+    fn payload_outputs(&self) -> &[WalletOutput];
 }
 
 macro_rules! impl_offline_payload {
@@ -152,6 +154,10 @@ macro_rules! impl_offline_payload {
 
             fn payload_signature(&self) -> &PayloadIntegritySignature {
                 &self.payload_signature
+            }
+
+            fn payload_outputs(&self) -> &[WalletOutput] {
+                &self.info.outputs
             }
         }
     };
@@ -199,6 +205,8 @@ pub struct RecipientSummary {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutputSummary {
     pub amount: MicroMinotari,
+    /// The minimum value the range proof proves, published on chain.
+    pub minimum_value_promise: MicroMinotari,
     pub script: TariScript,
     pub features: OutputFeatures,
     pub covenant: Covenant,
@@ -211,6 +219,15 @@ impl OutputSummary {
         let mut reasons = unusual_features(&self.features);
         if !self.covenant.is_empty() {
             reasons.push("carries a covenant: it restricts how this output can be spent later".to_string());
+        }
+        let floor = self.minimum_value_promise;
+        if floor > MicroMinotari::zero() {
+            // A floor above the amount is refused before review, so `>` only guards against a missed check
+            reasons.push(if floor >= self.amount {
+                "reveals the exact amount on chain (minimum value promise equals the amount)".to_string()
+            } else {
+                format!("reveals on chain that the amount is at least {floor}")
+            });
         }
         reasons
     }
@@ -244,7 +261,9 @@ pub fn unusual_features(features: &OutputFeatures) -> Vec<String> {
 /// spend key is used.
 ///
 /// Every field here is covered by the canonical Borsh bytes that the integrity signature commits to, so a summary that
-/// the operator approves is a summary of what will actually be signed.
+/// the operator approves is a summary of what will actually be signed. In the other direction, every signed field of a
+/// payload-specified output is either shown in its [`OutputSummary`] or listed, with the reason it is not shown, in
+/// `WalletOutput::output_summary`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PayloadDetails {
     pub kind: PayloadKind,
@@ -293,17 +312,7 @@ impl PayloadDetails {
                     payload_memo_differs: false,
                 })
                 .collect(),
-            outputs: info
-                .outputs
-                .iter()
-                .map(|o| OutputSummary {
-                    amount: o.value(),
-                    script: o.script().clone(),
-                    features: o.features().clone(),
-                    covenant: o.covenant().clone(),
-                    payment_id: o.payment_id().clone(),
-                })
-                .collect(),
+            outputs: info.outputs.iter().map(WalletOutput::output_summary).collect(),
             fee: info.fee,
             fee_per_gram: info.fee_per_gram,
             // Saturating: a payload is attacker-controlled, and a summary must never panic before it can be shown
@@ -668,6 +677,11 @@ impl Display for PayloadDetails {
             )?;
             for (i, output) in self.outputs.iter().enumerate() {
                 writeln!(f, "  [{}] amount  : {}", i.saturating_add(1), output.amount)?;
+                writeln!(
+                    f,
+                    "      floor   : {} (proven minimum, public on chain)",
+                    output.minimum_value_promise
+                )?;
                 // There is no address to show: whoever can satisfy this script owns the funds
                 writeln!(f, "      script  : {}", TerminalSafe(&output.script))?;
                 if !output.covenant.is_empty() {
@@ -1543,6 +1557,93 @@ mod test {
         assert!(!rendered.contains("Covenant"), "{rendered}");
         assert!(!rendered.contains("WARNING :"), "{rendered}");
         assert!(!rendered.contains("unusual output features"), "{rendered}");
+    }
+
+    #[test]
+    fn payload_summary_shows_the_floor_of_every_output() {
+        let key_manager = KeyManager::new_random().unwrap();
+        let base = info(&[1000]);
+        let render = |floor: u64| {
+            let mut info = base.clone();
+            info.outputs = vec![
+                WalletOutput::new(
+                    Default::default(),
+                    MicroMinotari::from(300),
+                    key_manager.get_random_key(None, None).unwrap().key_id,
+                    OutputFeatures::default(),
+                    push_pubkey_script(&key_manager.get_spend_key().pub_key),
+                    ExecutionStack::default(),
+                    TariKeyId::Zero,
+                    Default::default(),
+                    Default::default(),
+                    0,
+                    Covenant::default(),
+                    EncryptedData::default(),
+                    MicroMinotari::from(floor),
+                    MemoField::new_empty(),
+                    &key_manager,
+                )
+                .unwrap(),
+            ];
+            PayloadDetails::one_sided(PayloadKind::OneSided, TxId::from(1u64), &info).to_string()
+        };
+        let recap_line = |rendered: &str| {
+            let recap = &rendered[rendered.find("---- Recap ----").unwrap()..];
+            recap
+                .lines()
+                .find(|l| l.starts_with("  output [1] "))
+                .unwrap()
+                .to_string()
+        };
+
+        // Shown even when zero, so the layout does not depend on the payload
+        let zero = render(0);
+        assert!(
+            zero.contains("\n  [1] amount  : 300 µT\n      floor   : 0 µT (proven minimum, public on chain)\n"),
+            "{zero}"
+        );
+        assert!(!zero.contains("WARNING :"), "{zero}");
+        assert!(!recap_line(&zero).contains("unusual output features"), "{zero}");
+
+        let at_least = render(100);
+        assert_ne!(zero, at_least);
+        assert!(
+            at_least.contains("      floor   : 100 µT (proven minimum, public on chain)\n"),
+            "{at_least}"
+        );
+        assert!(
+            at_least.contains("      WARNING : reveals on chain that the amount is at least 100 µT\n"),
+            "{at_least}"
+        );
+        assert!(
+            recap_line(&at_least).ends_with("(WARNING: unusual output features, see above)"),
+            "{at_least}"
+        );
+
+        let exact = render(300);
+        assert!(
+            exact.contains(
+                "      WARNING : reveals the exact amount on chain (minimum value promise equals the amount)\n"
+            ),
+            "{exact}"
+        );
+        assert!(
+            recap_line(&exact).ends_with("(WARNING: unusual output features, see above)"),
+            "{exact}"
+        );
+
+        // A floor above the amount never reaches review, but would still be warned about
+        let summary = OutputSummary {
+            amount: MicroMinotari::from(300),
+            minimum_value_promise: MicroMinotari::from(301),
+            script: TariScript::default(),
+            features: OutputFeatures::default(),
+            covenant: Covenant::default(),
+            payment_id: MemoField::new_empty(),
+        };
+        assert_eq!(summary.unusual(), vec![
+            "reveals the exact amount on chain (minimum value promise equals the amount)".to_string()
+        ]);
     }
 
     #[test]

@@ -249,7 +249,8 @@ pub fn verify_offline_payload<KM: TransactionKeyManagerInterface, P: OfflinePayl
     result
 }
 
-/// Verifies a `Prepare*` result's expiry, signing key and [`PayloadIntegritySignature`], at time `now`.
+/// Verifies a `Prepare*` result's expiry, signing key and [`PayloadIntegritySignature`], at time `now`, then refuses a
+/// payload-specified output whose minimum value promise exceeds its amount.
 ///
 /// The nonce public key R is recovered from the embedded signature. The signing public key P is derived by the
 /// offline signer itself: its view key when `payload_key_id` is `None`, otherwise the payload key it derives from its
@@ -293,6 +294,17 @@ pub(crate) fn verify_payload<KM: TransactionKeyManagerInterface, P: OfflinePaylo
              transit, is corrupt, or was signed with a different key than it claims."
                 .to_string(),
         ));
+    }
+    // The range proof of such an output cannot verify, so the transaction could never be valid
+    if let Some(i) = payload
+        .payload_outputs()
+        .iter()
+        .position(|o| o.minimum_value_promise() > o.value())
+    {
+        return Err(TransactionBuilderError::Other(format!(
+            "Payload refused: output [{}] has a minimum value promise above its amount",
+            i.saturating_add(1)
+        )));
     }
     Ok(())
 }

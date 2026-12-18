@@ -700,6 +700,8 @@ mod test {
                     value: custom_value,
                     script: push_pubkey_script(&bob_key_manager.get_spend_key().pub_key),
                     covenant: covenant.clone(),
+                    // A floor equal to the amount is shown and warned about, not refused
+                    minimum_value_promise: custom_value,
                     ..Default::default()
                 },
                 &alice_view_key_manager,
@@ -762,6 +764,8 @@ mod test {
         let written = String::from_utf8(out).unwrap();
         assert!(written.contains("      Covenant: "), "{written}");
         assert_eq!(written.matches("carries a covenant").count(), 1, "{written}");
+        assert!(written.contains("      floor   : 6000 µT"), "{written}");
+        assert!(written.contains("reveals the exact amount on chain"), "{written}");
         let recap = &written[written.find("---- Recap ----").unwrap()..];
         assert!(
             recap.contains("(WARNING: unusual output features, see above)"),
@@ -788,6 +792,18 @@ mod test {
                 .count(),
             1,
             "the signed custom output must keep its covenant"
+        );
+        assert_eq!(
+            signed
+                .signed_transaction
+                .transaction
+                .body
+                .outputs()
+                .iter()
+                .filter(|o| o.minimum_value_promise == custom_value)
+                .count(),
+            1,
+            "the signed custom output must keep its floor"
         );
 
         let tx = signed.signed_transaction.transaction.clone();
@@ -3539,6 +3555,43 @@ mod test {
         assert_payload_key_rules(&spend, prepare(&spend, &view), |payload, policy| {
             sign_one_sided(&spend, payload, policy).map(|_| ())
         });
+    }
+
+    /// `payload` with an output whose floor exceeds its amount is refused before review, but a tampered payload still
+    /// reports the integrity failure first.
+    fn assert_floor_above_amount_refused<P: OfflinePayload + AuthFields>(
+        spend: &KeyManager,
+        view: &KeyManager,
+        mut payload: P,
+        outputs: fn(&mut P) -> &mut Vec<crate::transaction_components::WalletOutput>,
+    ) {
+        let mut output = create_test_input(MicroMinotari(1000), 0, spend, vec![], None);
+        output.set_minimum_value_promise(MicroMinotari(1001));
+        outputs(&mut payload).push(output);
+        let err = verify_payload(spend, &require(&[1]), &payload, unix_now())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("integrity check failed"), "{err}");
+
+        let canonical = payload.canonical_bytes().unwrap();
+        *payload.version_and_signature().1 = sign_payload(view, &payload_key(1), &canonical).unwrap();
+        let err = verify_payload(spend, &require(&[1]), &payload, unix_now())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("output [1] has a minimum value promise above its amount"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_floor_above_the_amount_is_refused_for_every_payload_kind() {
+        let (spend, view) = wallets(Some(1));
+        assert_floor_above_amount_refused(&spend, &view, prepare(&spend, &view), |p| &mut p.info.outputs);
+        assert_floor_above_amount_refused(&spend, &view, deposit_payload(&spend, &view), |p| {
+            &mut p.info.base.outputs
+        });
+        assert_floor_above_amount_refused(&spend, &view, withdraw_payload(&spend, &view), |p| &mut p.info.outputs);
     }
 
     /// Logs reach places the summary screen does not, so the confirmation and signing records carry only the
