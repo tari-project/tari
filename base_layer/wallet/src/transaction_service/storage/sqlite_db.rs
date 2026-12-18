@@ -1735,10 +1735,12 @@ impl TransactionBackend for TransactionServiceSqliteDatabase {
     }
 
     fn check_lock_height_status(&self, tip_height: u64) -> Result<(usize, Vec<(TxId, u64)>), TransactionStorageError> {
+        let tip = i64::try_from(tip_height).map_err(|_| {
+            TransactionStorageError::UnexpectedResult(format!("Tip height {tip_height} exceeds i64::MAX"))
+        })?;
         let start = Instant::now();
         let mut conn = self.database_connection.get_pooled_connection()?;
         let acquire_lock = start.elapsed();
-        let tip = tip_height as i64;
 
         let (locked, unlocked, unlocked_detected) = conn.transaction::<_, TransactionStorageError, _>(|conn| {
             let mut locked = 0usize;
@@ -5103,6 +5105,9 @@ mod test {
         );
         assert_statuses(false);
         assert_eq!(db.check_lock_height_status(100).unwrap(), (0, vec![]));
+        // A tip that does not fit the column type is refused rather than wrapped, which would relock every row
+        assert!(db.check_lock_height_status(u64::MAX).is_err());
+        assert_statuses(false);
 
         db.check_lock_height_status(99).unwrap();
         assert_statuses(true);
