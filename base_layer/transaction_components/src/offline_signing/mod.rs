@@ -694,12 +694,16 @@ mod test {
         // replace
         let custom_value = MicroMinotari(6000);
         let covenant = crate::covenant!(identity()).unwrap();
-        let custom_output = TestParams::new(&alice_key_manager)
+        let custom_memo = MemoField::new_open(b"custom output".to_vec(), TxType::PaymentToOther).unwrap();
+        let mut custom_output = TestParams::new(&alice_key_manager)
             .create_output(
                 UtxoTestParams {
                     value: custom_value,
                     script: push_pubkey_script(&bob_key_manager.get_spend_key().pub_key),
                     covenant: covenant.clone(),
+                    // A floor equal to the amount is shown and warned about, not refused
+                    minimum_value_promise: custom_value,
+                    payment_id: custom_memo.clone(),
                     ..Default::default()
                 },
                 &alice_view_key_manager,
@@ -711,6 +715,23 @@ mod test {
             "the output must carry a real signature, or the builder takes its placeholder branch"
         );
         let custom_sender_offset = alice_view_key_manager.get_random_key(None, None).unwrap();
+        // Encrypted data that disagrees with the shown amount and memo, which the signer must not publish
+        let stale_encrypted_data = alice_view_key_manager
+            .encrypt_data_for_recovery(
+                custom_output.commitment_mask_key_id(),
+                None,
+                1,
+                MemoField::new_open(b"not shown".to_vec(), TxType::PaymentToOther).unwrap(),
+            )
+            .unwrap();
+        custom_output
+            .change_encrypted_data(
+                stale_encrypted_data.clone(),
+                &custom_sender_offset.key_id,
+                custom_memo.clone(),
+                &alice_view_key_manager,
+            )
+            .unwrap();
         tx_builder
             .with_output(custom_output, custom_sender_offset.key_id, None)
             .unwrap();
@@ -751,6 +772,7 @@ mod test {
         )
         .unwrap();
         assert_eq!(init.info.outputs.len(), 1);
+        assert_eq!(init.info.outputs[0].encrypted_data(), &stale_encrypted_data);
 
         // The summary the operator approves must account for the custom output and show its covenant
         let summary = PayloadSummary::from_one_sided(init.clone());
@@ -762,6 +784,8 @@ mod test {
         let written = String::from_utf8(out).unwrap();
         assert!(written.contains("      Covenant: "), "{written}");
         assert_eq!(written.matches("carries a covenant").count(), 1, "{written}");
+        assert!(written.contains("      floor   : 6000 µT"), "{written}");
+        assert!(written.contains("reveals the exact amount on chain"), "{written}");
         let recap = &written[written.find("---- Recap ----").unwrap()..];
         assert!(
             recap.contains("(WARNING: unusual output features, see above)"),
@@ -789,6 +813,42 @@ mod test {
             1,
             "the signed custom output must keep its covenant"
         );
+        assert_eq!(
+            signed
+                .signed_transaction
+                .transaction
+                .body
+                .outputs()
+                .iter()
+                .filter(|o| o.minimum_value_promise == custom_value)
+                .count(),
+            1,
+            "the signed custom output must keep its floor"
+        );
+
+        // The summary shows the payload output's memo, so the published output must carry that memo and the shown
+        // amount, not whatever the payload's own encrypted data said
+        let published = signed
+            .signed_transaction
+            .transaction
+            .body
+            .outputs()
+            .iter()
+            .find(|o| o.covenant == covenant)
+            .unwrap();
+        assert_ne!(published.encrypted_data(), &stale_encrypted_data);
+        let (_, value, memo, _) = alice_key_manager
+            .try_output_key_recovery(
+                published.commitment(),
+                published.encrypted_data(),
+                &published.sender_offset_public_key,
+            )
+            .unwrap()
+            .expect("the custom output must be recoverable");
+        assert_eq!(value, custom_value);
+        let mut expected_memo = custom_memo.clone();
+        expected_memo.set_fee(signed.signed_transaction.transaction.body.kernels()[0].fee);
+        assert_eq!(memo, expected_memo);
 
         let tx = signed.signed_transaction.transaction.clone();
         // recipient + custom output + change
@@ -3539,6 +3599,43 @@ mod test {
         assert_payload_key_rules(&spend, prepare(&spend, &view), |payload, policy| {
             sign_one_sided(&spend, payload, policy).map(|_| ())
         });
+    }
+
+    /// `payload` with an output whose floor exceeds its amount is refused before review, but a tampered payload still
+    /// reports the integrity failure first.
+    fn assert_floor_above_amount_refused<P: OfflinePayload + AuthFields>(
+        spend: &KeyManager,
+        view: &KeyManager,
+        mut payload: P,
+        outputs: fn(&mut P) -> &mut Vec<crate::transaction_components::WalletOutput>,
+    ) {
+        let mut output = create_test_input(MicroMinotari(1000), 0, spend, vec![], None);
+        output.set_minimum_value_promise(MicroMinotari(1001));
+        outputs(&mut payload).push(output);
+        let err = verify_payload(spend, &require(&[1]), &payload, unix_now())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("integrity check failed"), "{err}");
+
+        let canonical = payload.canonical_bytes().unwrap();
+        *payload.version_and_signature().1 = sign_payload(view, &payload_key(1), &canonical).unwrap();
+        let err = verify_payload(spend, &require(&[1]), &payload, unix_now())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("output [1] has a minimum value promise above its amount"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_floor_above_the_amount_is_refused_for_every_payload_kind() {
+        let (spend, view) = wallets(Some(1));
+        assert_floor_above_amount_refused(&spend, &view, prepare(&spend, &view), |p| &mut p.info.outputs);
+        assert_floor_above_amount_refused(&spend, &view, deposit_payload(&spend, &view), |p| {
+            &mut p.info.base.outputs
+        });
+        assert_floor_above_amount_refused(&spend, &view, withdraw_payload(&spend, &view), |p| &mut p.info.outputs);
     }
 
     /// Logs reach places the summary screen does not, so the confirmation and signing records carry only the

@@ -42,6 +42,7 @@ use crate::{
     MicroMinotari,
     helpers::borsh::SerializedSize,
     key_manager::{SerializedKeyString, TariKeyId, TransactionKeyManagerInterface},
+    offline_signing::OutputSummary,
     transaction_components,
     transaction_components::{
         EncryptedData,
@@ -835,6 +836,47 @@ impl WalletOutput {
 
     pub fn commitment(&self) -> &CompressedCommitment {
         &self.commitment
+    }
+
+    /// What an offline-signing summary shows of a payload-specified output. The destructure is exhaustive so that a
+    /// new field fails to compile here until someone decides whether the operator must see it.
+    pub(crate) fn output_summary(&self) -> OutputSummary {
+        let Self {
+            value,
+            minimum_value_promise,
+            script,
+            features,
+            covenant,
+            payment_id,
+            // Carried through unchanged; there is only one output version
+            version: _version,
+            // Private key ids, which say nothing about where the funds go
+            commitment_mask_key_id: _commitment_mask_key_id,
+            script_key_id: _script_key_id,
+            // Replaced by the signer before the output is signed
+            sender_offset_public_key: _sender_offset_public_key,
+            metadata_signature: _metadata_signature,
+            // Taken as supplied; one that doesn't match the shown amount and floor makes the transaction invalid
+            commitment: _commitment,
+            range_proof: _range_proof,
+            // Rebuilt by the signer from the shown amount and memo
+            encrypted_data: _encrypted_data,
+            // Only used when this output is later spent
+            input_data: _input_data,
+            script_lock_height: _script_lock_height,
+            // Derived values
+            output_hash: _output_hash,
+            input: _input,
+            output: _output,
+        } = self;
+        OutputSummary {
+            amount: *value,
+            minimum_value_promise: *minimum_value_promise,
+            script: script.clone(),
+            features: features.clone(),
+            covenant: covenant.clone(),
+            payment_id: payment_id.clone(),
+        }
     }
 }
 
