@@ -1643,9 +1643,16 @@ mod test {
         let (service, _db, mut connectivity, connectivity_state, _outbound) = service_recording_bans();
         let source_peer = build_node_identity(PeerFeatures::COMMUNICATION_NODE).to_peer();
         for (flags, origin) in relayed_cases(&source_peer) {
+            let (reply_tx, _reply_rx) = oneshot::channel();
+            service.waiting_requests.insert(123, reply_tx).await;
             service.spawn_handle_incoming_response(malformed_response(source_peer.clone(), flags, origin.clone()));
             let banned = banned_peers(&mut connectivity, &connectivity_state, 0).await;
             assert!(banned.is_empty(), "{flags:?} {origin:?}");
+            // Dropped before the request key was looked up
+            assert!(
+                service.waiting_requests.remove(123).await.is_some(),
+                "{flags:?} {origin:?}"
+            );
         }
     }
 
