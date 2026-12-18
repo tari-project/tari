@@ -110,6 +110,15 @@ impl RpcStatus {
         }
     }
 
+    /// The server refused the request for now (see `RpcAdmission`). Not misbehaviour: the client should back off and
+    /// retry later, or use another peer.
+    pub fn busy<T: ToString + ?Sized>(details: &T) -> Self {
+        Self {
+            code: RpcStatusCode::Busy,
+            details: details.to_string(),
+        }
+    }
+
     /// Returns a closure that logs the given error and returns a generic general error that does not leak any
     /// potentially sensitive error information. Use this function with map_err to catch "miscellaneous" errors.
     pub fn log_internal_error<'a, E: std::error::Error + 'a>(target: &'a str) -> impl Fn(E) -> Self + 'a {
@@ -148,6 +157,10 @@ impl RpcStatus {
 
     pub fn is_not_found(&self) -> bool {
         self.code.is_not_found()
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.code == RpcStatusCode::Busy
     }
 }
 
@@ -263,6 +276,8 @@ pub enum RpcStatusCode {
     Forbidden = 9,
     /// RPC conflict error
     Conflict = 10,
+    /// The server is refusing requests from this peer for now; not misbehaviour, retry later
+    Busy = 11,
     // The following status represents anything that is not recognised (i.e not one of the above codes).
     /// Unrecognised RPC status code
     InvalidRpcStatusCode,
@@ -306,6 +321,7 @@ impl From<u32> for RpcStatusCode {
             8 => ProtocolError,
             9 => Forbidden,
             10 => Conflict,
+            11 => Busy,
             _ => InvalidRpcStatusCode,
         }
     }
@@ -405,6 +421,7 @@ mod test {
         assert_eq!(RpcStatusCode::from(ProtocolError as u32), ProtocolError);
         assert_eq!(RpcStatusCode::from(Forbidden as u32), Forbidden);
         assert_eq!(RpcStatusCode::from(Conflict as u32), Conflict);
+        assert_eq!(RpcStatusCode::from(11), Busy);
         assert_eq!(RpcStatusCode::from(123), InvalidRpcStatusCode);
     }
 

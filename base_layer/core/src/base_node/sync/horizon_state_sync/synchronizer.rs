@@ -22,7 +22,7 @@
 
 use std::{
     cmp,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     convert::{TryFrom, TryInto},
     sync::Arc,
     time::{Duration, Instant},
@@ -60,7 +60,7 @@ use crate::{
     base_node::sync::{
         BlockchainSyncConfig,
         SyncPeer,
-        ban::PeerBanManager,
+        ban::{PeerBanManager, prune_recent_outcomes, record_recent_outcome},
         hooks::Hooks,
         horizon_state_sync::{HorizonSyncInfo, HorizonSyncStatus},
         rpc,
@@ -161,6 +161,8 @@ pub struct HorizonStateSynchronization<'a, B> {
     /// Set until the first request of an attempt succeeds, if the peer may still hold an earlier session
     session_may_be_busy: bool,
     attempted_peers: Vec<NodeId>,
+    /// When each peer recently answered Busy, kept across sync rounds. Only orders peers.
+    unavailable_peers: &'a mut HashMap<NodeId, Vec<Instant>>,
 }
 
 impl<'a, B: BlockchainBackend + 'static> HorizonStateSynchronization<'a, B> {
@@ -174,6 +176,7 @@ impl<'a, B: BlockchainBackend + 'static> HorizonStateSynchronization<'a, B> {
         horizon_sync_height: u64,
         prover: Arc<RangeProofService>,
         final_state_validator: Arc<dyn FinalHorizonStateValidation<B>>,
+        unavailable_peers: &'a mut HashMap<NodeId, Vec<Instant>>,
     ) -> Self {
         let peer_ban_manager = PeerBanManager::new(config.clone(), connectivity.clone());
         let max_items_per_block = max_streamed_items_per_block(&rules);
@@ -200,6 +203,7 @@ impl<'a, B: BlockchainBackend + 'static> HorizonStateSynchronization<'a, B> {
             carried_wait: Duration::ZERO,
             session_may_be_busy: false,
             attempted_peers: Vec::new(),
+            unavailable_peers,
         }
     }
 
@@ -298,7 +302,10 @@ impl<'a, B: BlockchainBackend + 'static> HorizonStateSynchronization<'a, B> {
     }
 
     async fn sync(&mut self, to_header: &BlockHeader) -> Result<(), HorizonSyncError> {
-        let sync_peer_node_ids = self.sync_peers.iter().map(|p| p.node_id()).cloned().collect::<Vec<_>>();
+        let mut sync_peer_node_ids = self.sync_peers.iter().map(|p| p.node_id()).cloned().collect::<Vec<_>>();
+        // Peers that recently answered Busy go last
+        prune_recent_outcomes(self.unavailable_peers);
+        sync_peer_node_ids.sort_by_key(|node_id| self.unavailable_peers.contains_key(node_id));
         info!(
             target: LOG_TARGET,
             "Attempting to sync horizon state ({} sync peers)",
@@ -310,12 +317,18 @@ impl<'a, B: BlockchainBackend + 'static> HorizonStateSynchronization<'a, B> {
         let mut last_err = None;
         for node_id in sync_peer_node_ids {
             match self.connect_and_attempt_sync(&node_id, to_header).await {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    self.unavailable_peers.remove(&node_id);
+                    return Ok(());
+                },
                 // Try another peer
                 Err(err) => {
                     // A fault in the local database fails every peer the same way
                     if err.is_local_failure() {
                         return Err(err);
+                    }
+                    if err.is_peer_busy() {
+                        record_recent_outcome(self.unavailable_peers, &node_id);
                     }
                     let ban_reason = HorizonSyncError::get_ban_reason(&err);
 
@@ -1901,6 +1914,8 @@ mod tests {
             horizon_sync_height,
             prover,
             validator,
+            // Kept for the length of the test
+            Box::leak(Box::default()),
         )
     }
 
@@ -4570,6 +4585,7 @@ mod tests {
             RandomXFactory::default(),
             db.get_chain_metadata().unwrap(),
             &mut chain_changes,
+            Box::leak(Box::default()),
         );
         header_sync.synchronize().await.map(|_| ())
     }
@@ -4603,6 +4619,7 @@ mod tests {
             fork[0].height(),
             CryptoFactories::default().range_proof,
             balance_validator,
+            Box::leak(Box::default()),
         );
         let err = horizon_sync.synchronize().await.unwrap_err();
         assert!(
@@ -4744,5 +4761,67 @@ mod tests {
             "{err}"
         );
         assert!(kept_two_tranches(&chain, &db));
+    }
+
+    /// A peer that answers Busy is recorded as unavailable without a ban, and a recorded peer is tried after the others
+    #[tokio::test]
+    async fn a_busy_peer_is_recorded_without_a_ban_and_a_recorded_peer_is_tried_last() {
+        use crate::{
+            base_node::sync::mock_sync_peer::{MockSyncPeer, banned_peers, connect_mock_peer},
+            test_helpers::blockchain::create_chained_blocks,
+        };
+
+        // Header "A" is ahead of our blocks, so its kernels are requested from the peer
+        let db = create_new_blockchain();
+        let genesis = Arc::new(db.fetch_block(0, true).unwrap().try_into_chain_block().unwrap());
+        let (_, chain) = create_chained_blocks(&db, block_specs!(["A->GB"]), genesis);
+        let block = chain.get("A").unwrap();
+        db.insert_valid_headers(vec![block.to_chain_header()]).unwrap();
+        let claim = ChainMetadata::new(
+            1,
+            *block.hash(),
+            0,
+            0,
+            block.accumulated_data().total_accumulated_difficulty,
+            0,
+        )
+        .unwrap();
+        let (connectivity, connectivity_mock) = create_connectivity_mock();
+        let connectivity_mock = connectivity_mock.spawn();
+        let busy = || {
+            let mut service = MockSyncPeer::new(&db, None);
+            service.busy = true;
+            service
+        };
+        let (recorded_peer, _recorded_server) = connect_mock_peer(&connectivity_mock, busy(), claim.clone()).await;
+        let (other_peer, _other_server) = connect_mock_peer(&connectivity_mock, busy(), claim).await;
+        let other_node_id = other_peer.node_id().clone();
+        let mut unavailable_peers = HashMap::new();
+        unavailable_peers.insert(recorded_peer.node_id().clone(), vec![Instant::now()]);
+        let mut sync_peers = vec![recorded_peer, other_peer];
+        let first_tried = Arc::new(std::sync::Mutex::new(None));
+        let hook_first_tried = first_tried.clone();
+
+        let mut horizon_sync = HorizonStateSynchronization::new(
+            BlockchainSyncConfig::default(),
+            db.clone().into(),
+            connectivity.clone(),
+            create_consensus_rules(),
+            &mut sync_peers,
+            1,
+            CryptoFactories::default().range_proof,
+            Arc::new(MockValidator::new(true)),
+            &mut unavailable_peers,
+        );
+        horizon_sync.on_starting(move |peer| {
+            *hook_first_tried.lock().unwrap() = Some(peer.node_id().clone());
+        });
+        let err = horizon_sync.synchronize().await.unwrap_err();
+        drop(horizon_sync);
+
+        assert!(matches!(err, HorizonSyncError::NoMoreSyncPeers(_)), "{err}");
+        assert_eq!(first_tried.lock().unwrap().as_ref(), Some(&other_node_id));
+        assert!(unavailable_peers.contains_key(&other_node_id), "{unavailable_peers:?}");
+        assert!(banned_peers(connectivity, &connectivity_mock).await.is_empty());
     }
 }

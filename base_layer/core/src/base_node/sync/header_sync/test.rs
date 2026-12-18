@@ -68,7 +68,16 @@ async fn sync_headers_with_history(
     sync_peers: Vec<SyncPeer>,
     chain_changes: &mut HashMap<NodeId, Vec<Instant>>,
 ) -> Result<(SyncPeer, AttemptSyncResult), BlockHeaderSyncError> {
-    sync_headers_with_hook(db, connectivity, config, sync_peers, chain_changes, |_| {}).await
+    sync_headers_with_hook(
+        db,
+        connectivity,
+        config,
+        sync_peers,
+        chain_changes,
+        &mut HashMap::new(),
+        |_| {},
+    )
+    .await
 }
 
 async fn sync_headers_with_hook<H>(
@@ -77,6 +86,7 @@ async fn sync_headers_with_hook<H>(
     config: BlockchainSyncConfig,
     mut sync_peers: Vec<SyncPeer>,
     chain_changes: &mut HashMap<NodeId, Vec<Instant>>,
+    unavailable_peers: &mut HashMap<NodeId, Vec<Instant>>,
     on_starting: H,
 ) -> Result<(SyncPeer, AttemptSyncResult), BlockHeaderSyncError>
 where
@@ -92,6 +102,7 @@ where
         RandomXFactory::default(),
         local_metadata,
         chain_changes,
+        unavailable_peers,
     );
     synchronizer.on_starting(on_starting);
     synchronizer.synchronize().await
@@ -1009,6 +1020,7 @@ async fn a_short_batch_below_the_claim_is_banned() {
             config,
             vec![peer.clone()],
             &mut chain_changes,
+            &mut HashMap::new(),
             move |_| {
                 if local_block_lands {
                     hook_db.add_block(local_block.to_arc_block()).unwrap();
@@ -1061,6 +1073,7 @@ async fn a_peer_our_chain_overtook_before_the_attempt_is_skipped() {
         BlockchainSyncConfig::default(),
         vec![peer],
         &mut chain_changes,
+        &mut HashMap::new(),
         move |_| {
             hook_db.add_block(landed.to_arc_block()).unwrap();
         },
@@ -1080,4 +1093,46 @@ async fn a_peer_our_chain_overtook_before_the_attempt_is_skipped() {
         .get_ban_reason()
         .is_none()
     );
+}
+
+/// A peer that answers Busy is recorded as unavailable without a ban, and a recorded peer is tried after the others
+#[tokio::test]
+async fn a_busy_peer_is_recorded_without_a_ban_and_a_recorded_peer_is_tried_last() {
+    let db = create_new_blockchain();
+    let (connectivity, connectivity_mock) = create_connectivity_mock();
+    let connectivity_mock = connectivity_mock.spawn();
+    let block = block_on_genesis(&db);
+    let busy = || {
+        let mut service = MockSyncPeer::new(&db, None);
+        service.busy = true;
+        service
+    };
+    let (recorded_peer, _recorded_server) = connect_mock_peer(&connectivity_mock, busy(), claim_for(&block)).await;
+    let (other_peer, _other_server) = connect_mock_peer(&connectivity_mock, busy(), claim_for(&block)).await;
+    let mut unavailable_peers = HashMap::new();
+    unavailable_peers.insert(recorded_peer.node_id().clone(), vec![Instant::now()]);
+    let first_tried = Arc::new(std::sync::Mutex::new(None));
+    let hook_first_tried = first_tried.clone();
+
+    let err = sync_headers_with_hook(
+        &db,
+        connectivity.clone(),
+        BlockchainSyncConfig::default(),
+        vec![recorded_peer.clone(), other_peer.clone()],
+        &mut HashMap::new(),
+        &mut unavailable_peers,
+        move |peer| {
+            *hook_first_tried.lock().unwrap() = Some(peer.node_id().clone());
+        },
+    )
+    .await
+    .unwrap_err();
+
+    assert!(matches!(err, BlockHeaderSyncError::NoMoreSyncPeers(_)), "{err}");
+    assert_eq!(first_tried.lock().unwrap().as_ref(), Some(other_peer.node_id()));
+    assert!(
+        unavailable_peers.contains_key(other_peer.node_id()),
+        "{unavailable_peers:?}"
+    );
+    assert!(banned_peers(connectivity, &connectivity_mock).await.is_empty());
 }

@@ -801,6 +801,7 @@ where TSubstream: AsyncRead + AsyncWrite + Unpin + Send + StreamId
         let mut buffered = ChannelByteBudget::new(RPC_CLIENT_MAX_BUFFERED_RESPONSE_BYTES);
         // Armed by the first read and cleared only when a response is accepted, so ignored frames share the deadline
         let mut deadline = None;
+        let mut received_any = false;
         loop {
             // Only an explicit `close()` cuts a stream short. When the last client handle is dropped
             // (`ShutdownReason::Dropped`) the stream is still being read by its `ClientStreaming` receiver, so let it
@@ -958,6 +959,7 @@ where TSubstream: AsyncRead + AsyncWrite + Unpin + Send + StreamId
 
             match Self::convert_to_result(resp) {
                 Ok(Ok(resp)) => {
+                    received_any = true;
                     let is_finished = resp.is_finished();
                     // The consumer may drop the receiver before all responses are received.
                     // We handle this by sending a 'FIN' message to the server.
@@ -975,6 +977,13 @@ where TSubstream: AsyncRead + AsyncWrite + Unpin + Send + StreamId
                     }
                 },
                 Ok(Err(err)) => {
+                    // An honest server only refuses a request before handling it, so Busy after response data is a
+                    // protocol violation, not the benign status callers excuse
+                    let err = if err.is_busy() && received_any {
+                        RpcStatus::protocol_error(&"Busy status after response data")
+                    } else {
+                        err
+                    };
                     debug!(target: LOG_TARGET, "Remote service returned error: {err}");
                     if !response_tx.is_closed() {
                         let _result = response_tx.send(Err(err)).await;

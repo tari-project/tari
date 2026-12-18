@@ -66,6 +66,7 @@ use tracing::{Instrument, Level, debug, error, instrument, span, trace, warn};
 use super::{
     Handshake,
     RPC_MAX_FRAME_SIZE,
+    RpcAdmission,
     body::Body,
     context::{RequestContext, RpcCommsProvider},
     error::HandshakeRejectReason,
@@ -218,6 +219,7 @@ pub struct RpcServerBuilder {
     maximum_pending_handshakes_per_client: usize,
     idle_session_timeout: Option<Duration>,
     cull_oldest_peer_rpc_connection_on_full: bool,
+    admission: Option<Arc<dyn RpcAdmission>>,
 }
 
 impl RpcServerBuilder {
@@ -320,6 +322,13 @@ impl RpcServerBuilder {
         self
     }
 
+    /// Consult `admission` for every request after it passes its decode budget and before it is decoded. A refused
+    /// request is answered with `RpcStatusCode::Busy`.
+    pub fn with_admission(mut self, admission: Arc<dyn RpcAdmission>) -> Self {
+        self.admission = Some(admission);
+        self
+    }
+
     pub fn finish(self) -> RpcServer {
         let (request_tx, request_rx) = mpsc::channel(10);
         RpcServer {
@@ -367,6 +376,7 @@ impl Default for RpcServerBuilder {
             maximum_pending_handshakes_per_client: DEFAULT_MAXIMUM_PENDING_HANDSHAKES_PER_CLIENT,
             idle_session_timeout: Some(DEFAULT_IDLE_SESSION_TIMEOUT),
             cull_oldest_peer_rpc_connection_on_full: false,
+            admission: None,
         }
     }
 }
@@ -1756,7 +1766,12 @@ where
     }
 
     fn create_request_context(&self, request_id: u32) -> RequestContext {
-        RequestContext::new(request_id, self.node_id.clone(), Box::new(self.comms_provider.clone()))
+        RequestContext::new(
+            request_id,
+            self.node_id.clone(),
+            Box::new(self.comms_provider.clone()),
+            self.config.admission.clone(),
+        )
     }
 }
 

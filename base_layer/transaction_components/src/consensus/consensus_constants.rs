@@ -499,6 +499,28 @@ pub const ESMERALDA_DERIVED_MONERO_COINBASE_ACTIVATION_HEIGHT: u64 = ESMERALDA_C
 /// Derived Monero coinbase prefix hash activation height for Igor.
 pub const IGOR_DERIVED_MONERO_COINBASE_ACTIVATION_HEIGHT: u64 = IGOR_C29_BIPARTITE_ACTIVATION_HEIGHT;
 
+// Target difficulty caps for the blocks below the derived Monero coinbase activation height.
+//
+// Below that height RandomXM and Cuckaroo blocks are still validated under the older proof of work rules, so a chain
+// rooted there does not have to do the work its targets claim. Each cap is the highest target difficulty of any block
+// of that algorithm on the network's chain below the activation height, read from the stored accumulated data. Every
+// block already on the chain therefore validates exactly as before - the clamp never binds on it - while a
+// replacement block below the activation height can claim at most the cap. Together with the checkpoints in
+// `tari_core::consensus::checkpoints` this bounds how much accumulated difficulty such a chain can claim. The values
+// are recomputed by `base_layer/core/examples/generate_pre_fork_checkpoints.rs`.
+//
+// Esmeralda's Cuckaroo cap is also at least the highest *adjusted* (TIP-004 backoff) target below its activation
+// height, because the adjusted target is clamped by the same maximum and the LWMA reads it back.
+/// Highest RandomXM target difficulty of any MainNet block below the derived Monero coinbase activation height.
+pub const MAINNET_PRE_FORK_MAX_RANDOMXM_TARGET: u64 = 3_059_457_243_503;
+/// Highest Cuckaroo target difficulty of any MainNet block below the derived Monero coinbase activation height.
+pub const MAINNET_PRE_FORK_MAX_CUCKAROO_TARGET: u64 = 6_715_476;
+/// Highest RandomXM target difficulty of any Esmeralda block below the derived Monero coinbase activation height.
+pub const ESMERALDA_PRE_FORK_MAX_RANDOMXM_TARGET: u64 = 264_955_231;
+/// Highest Cuckaroo target (and adjusted target) difficulty of any Esmeralda block below the derived Monero coinbase
+/// activation height.
+pub const ESMERALDA_PRE_FORK_MAX_CUCKAROO_TARGET: u64 = 15_414;
+
 // GHSA-3qmx-q9pv-f3m4: how big a Monero coinbase transaction prefix is allowed to be.
 //
 // From the activation height above, `MoneroPowData` carries the raw `version | unlock_time | inputs | outputs`
@@ -660,6 +682,14 @@ impl ConsensusConstants {
             .add(Duration::seconds(self.future_time_limit as i64))
             .timestamp() as u64)
             .into()
+    }
+
+    /// The latest timestamp that a slow local clock can explain: the FTL plus one more FTL offset, so the local time
+    /// plus twice the offset. A block that an honest node with a correct clock accepts is at most one offset ahead of
+    /// that node, so it is within this limit on any local clock that is up to one offset slow. A timestamp beyond it
+    /// is rejected like any other beyond the FTL, and is not put down to the local clock.
+    pub fn ftl_clock_skew_limit(&self) -> EpochTime {
+        self.ftl().as_u64().saturating_add(self.future_time_limit).into()
     }
 
     /// This returns the FTL(Future Time Limit) for blocks
@@ -1259,7 +1289,14 @@ impl ConsensusConstants {
         con9.strict_merkle_tree_parameter_decoding = true;
         con9.derive_monero_coinbase_hasher = true;
 
-        vec![consensus_constants1, con2, con3, con4, con5, con6, con7, con8, con9]
+        let mut consensus_constants = vec![consensus_constants1, con2, con3, con4, con5, con6, con7, con8, con9];
+        Self::cap_pre_fork_forgeable_targets(
+            &mut consensus_constants,
+            ESMERALDA_DERIVED_MONERO_COINBASE_ACTIVATION_HEIGHT,
+            ESMERALDA_PRE_FORK_MAX_RANDOMXM_TARGET,
+            ESMERALDA_PRE_FORK_MAX_CUCKAROO_TARGET,
+        );
+        consensus_constants
     }
 
     /// *
@@ -1614,7 +1651,13 @@ impl ConsensusConstants {
         con_7.derive_monero_coinbase_hasher = true;
         con_7.difficulty_block_window = TIP004_DIFFICULTY_BLOCK_WINDOW;
 
-        let consensus_constants = vec![con_1, con_2, con_3, con_4, con_5, con_6, con_7];
+        let mut consensus_constants = vec![con_1, con_2, con_3, con_4, con_5, con_6, con_7];
+        Self::cap_pre_fork_forgeable_targets(
+            &mut consensus_constants,
+            MAINNET_DERIVED_MONERO_COINBASE_ACTIVATION_HEIGHT,
+            MAINNET_PRE_FORK_MAX_RANDOMXM_TARGET,
+            MAINNET_PRE_FORK_MAX_CUCKAROO_TARGET,
+        );
         Self::with_tip004_activation(consensus_constants, MAINNET_TIP004_ACTIVATION_HEIGHT)
     }
 
@@ -1625,6 +1668,31 @@ impl ConsensusConstants {
     /// Networks with live history must activate this way rather than at height 0: retroactively changing
     /// `difficulty_block_window` or `pow_backoff_cap` would make historical blocks recompute to a different target
     /// than the one recorded in their accumulated data.
+    /// Lowers the RandomXM and Cuckaroo `max_difficulty` of every entry that takes effect below `activation_height`
+    /// to the given caps (never raising it). Entries from the activation height upwards are left alone. See
+    /// `MAINNET_PRE_FORK_MAX_RANDOMXM_TARGET` for why these two algorithms are capped below the activation height.
+    fn cap_pre_fork_forgeable_targets(
+        constants: &mut [Self],
+        activation_height: u64,
+        randomxm_cap: u64,
+        cuckaroo_cap: u64,
+    ) {
+        for entry in constants
+            .iter_mut()
+            .filter(|c| c.effective_from_height < activation_height)
+        {
+            for (algo, cap) in [
+                (PowAlgorithm::RandomXM, randomxm_cap),
+                (PowAlgorithm::Cuckaroo, cuckaroo_cap),
+            ] {
+                if let Some(algo_constants) = entry.proof_of_work.get_mut(&algo) {
+                    let cap = Difficulty::from_u64(cap).expect("pre-fork target caps are valid difficulties");
+                    algo_constants.max_difficulty = algo_constants.max_difficulty.min(cap);
+                }
+            }
+        }
+    }
+
     fn with_tip004_activation(mut constants: Vec<Self>, activation_height: u64) -> Vec<Self> {
         // The base must be the entry `ConsensusManager::consensus_constants` would return for a height just below
         // the activation, which is the *last* element, not the one with the greatest `effective_from_height`. That
@@ -1878,6 +1946,81 @@ mod activation_test {
     use tari_common::configuration::Network;
 
     use super::*;
+
+    /// RandomXM and Cuckaroo are capped at the recorded pre-fork maximum on every entry below the activation height,
+    /// and left alone from the activation height upwards
+    #[test]
+    fn pre_fork_forgeable_targets_are_capped_below_the_activation_height_only() {
+        let cases = [
+            (
+                Network::MainNet,
+                MAINNET_DERIVED_MONERO_COINBASE_ACTIVATION_HEIGHT,
+                MAINNET_PRE_FORK_MAX_RANDOMXM_TARGET,
+                MAINNET_PRE_FORK_MAX_CUCKAROO_TARGET,
+            ),
+            (
+                Network::Esmeralda,
+                ESMERALDA_DERIVED_MONERO_COINBASE_ACTIVATION_HEIGHT,
+                ESMERALDA_PRE_FORK_MAX_RANDOMXM_TARGET,
+                ESMERALDA_PRE_FORK_MAX_CUCKAROO_TARGET,
+            ),
+        ];
+        for (network, activation, randomxm_cap, cuckaroo_cap) in cases {
+            let constants = ConsensusConstants::for_network(network);
+            assert!(
+                constants.iter().any(|c| c.effective_from_height() >= activation),
+                "{network}"
+            );
+            for c in &constants {
+                for (algo, cap) in [
+                    (PowAlgorithm::RandomXM, randomxm_cap),
+                    (PowAlgorithm::Cuckaroo, cuckaroo_cap),
+                ] {
+                    if !c.proof_of_work.contains_key(&algo) {
+                        continue;
+                    }
+                    let max = c.max_pow_difficulty(algo).as_u64();
+                    if c.effective_from_height() < activation {
+                        assert!(max <= cap, "{network} {algo} at {}", c.effective_from_height());
+                        assert!(c.min_pow_difficulty(algo).as_u64() <= max, "{network} {algo}");
+                    } else {
+                        // Esmeralda keeps its own RandomXM maximum; everything else is uncapped again
+                        let expected = if network == Network::Esmeralda && algo == PowAlgorithm::RandomXM {
+                            60_000_000
+                        } else {
+                            Difficulty::max().as_u64()
+                        };
+                        assert_eq!(max, expected, "{network} {algo} at {}", c.effective_from_height());
+                    }
+                }
+            }
+        }
+        // Where the network had no lower maximum the cap is exactly the recorded value
+        let mainnet = ConsensusConstants::mainnet();
+        assert_eq!(
+            mainnet
+                .first()
+                .unwrap()
+                .max_pow_difficulty(PowAlgorithm::RandomXM)
+                .as_u64(),
+            MAINNET_PRE_FORK_MAX_RANDOMXM_TARGET
+        );
+        let esmeralda = ConsensusConstants::esmeralda();
+        assert_eq!(
+            esmeralda
+                .first()
+                .unwrap()
+                .max_pow_difficulty(PowAlgorithm::RandomXM)
+                .as_u64(),
+            ESMERALDA_PRE_FORK_MAX_RANDOMXM_TARGET
+        );
+        // Esmeralda's own lower RandomXM maximum from height 82,000 is kept
+        assert!(
+            esmeralda
+                .iter()
+                .any(|c| c.max_pow_difficulty(PowAlgorithm::RandomXM).as_u64() == 60_000_000)
+        );
+    }
 
     const ALL_NETWORKS: [Network; 6] = [
         Network::LocalNet,
@@ -2167,10 +2310,21 @@ mod activation_test {
             if network == Network::MainNet {
                 expected.difficulty_block_window = TIP004_DIFFICULTY_BLOCK_WINDOW;
             }
+            // The entries below the activation height carry the pre-fork RandomXM and Cuckaroo target caps, which the
+            // activation entry does not inherit
+            let activation_entry = constants.get(index).expect("index came from the vector");
+            for algo in [PowAlgorithm::RandomXM, PowAlgorithm::Cuckaroo] {
+                if let (Some(capped), Some(lifted)) = (
+                    expected.proof_of_work.get_mut(&algo),
+                    activation_entry.proof_of_work.get(&algo),
+                ) {
+                    assert!(lifted.max_difficulty >= capped.max_difficulty, "{network} {algo}");
+                    capped.max_difficulty = lifted.max_difficulty;
+                }
+            }
 
             assert_eq!(
-                *constants.get(index).expect("index came from the vector"),
-                expected,
+                *activation_entry, expected,
                 "{network} advisory activation entry changes something outside the advisory rule set"
             );
         }

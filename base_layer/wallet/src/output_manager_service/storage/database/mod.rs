@@ -276,7 +276,19 @@ where T: OutputManagerBackend + 'static
         outputs_to_receive: Vec<DbWalletOutput>,
     ) -> Result<(), OutputManagerStorageError> {
         self.db
-            .short_term_encumber_outputs(tx_id, &outputs_to_send, &outputs_to_receive)
+            .short_term_encumber_outputs(tx_id, None, &outputs_to_send, &outputs_to_receive)
+    }
+
+    /// As `encumber_outputs`, for a transaction that replaces `replacing`: its inputs stay locked to it until
+    /// `confirm_encumbered_outputs` moves them.
+    pub fn encumber_replacement_outputs(
+        &self,
+        tx_id: TxId,
+        replacing: TxId,
+        outputs_to_send: Vec<DbWalletOutput>,
+    ) -> Result<(), OutputManagerStorageError> {
+        self.db
+            .short_term_encumber_outputs(tx_id, Some(replacing), &outputs_to_send, &[])
     }
 
     /// This method is called when a transaction is finished being negotiated. This will fully encumber the outputs
@@ -285,9 +297,11 @@ where T: OutputManagerBackend + 'static
         &self,
         tx_id: TxId,
         tx_id_update: Option<TxId>,
+        replacing: Option<TxId>,
         change_outputs: Vec<DbWalletOutput>,
     ) -> Result<(), OutputManagerStorageError> {
-        self.db.confirm_encumbered_outputs(tx_id, tx_id_update, &change_outputs)
+        self.db
+            .confirm_encumbered_outputs(tx_id, tx_id_update, replacing, &change_outputs)
     }
 
     /// Clear all pending transaction encumberances marked as short term. These are the result of an unfinished

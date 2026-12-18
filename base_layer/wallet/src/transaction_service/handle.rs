@@ -153,6 +153,7 @@ pub enum TransactionServiceRequest {
         validator_node_signature: CompressedSignature,
         validator_node_claim_public_key: CommsPublicKey,
         sidechain_deployment_key: Option<PrivateKey>,
+        min_epoch: VnEpoch,
         max_epoch: VnEpoch,
         selection_criteria: UtxoSelectionCriteria,
         fee_per_gram: MicroMinotari,
@@ -442,11 +443,12 @@ impl fmt::Display for TransactionServiceRequest {
             Self::RegisterValidatorNode {
                 validator_node_public_key,
                 payment_id,
+                min_epoch,
                 max_epoch,
                 ..
             } => write!(
                 f,
-                "Registering VN ({validator_node_public_key}, {payment_id}, {max_epoch})"
+                "Registering VN ({validator_node_public_key}, {payment_id}, {min_epoch}, {max_epoch})"
             ),
             Self::SubmitValidatorNodeExit {
                 validator_node_public_key,
@@ -867,6 +869,7 @@ impl TransactionServiceHandle {
         validator_node_signature: CompressedSignature,
         validator_node_claim_public_key: CompressedPublicKey,
         sidechain_deployment_key: Option<PrivateKey>,
+        min_epoch: VnEpoch,
         max_epoch: VnEpoch,
         selection_criteria: UtxoSelectionCriteria,
         fee_per_gram: MicroMinotari,
@@ -880,6 +883,7 @@ impl TransactionServiceHandle {
                 validator_node_signature,
                 validator_node_claim_public_key,
                 sidechain_deployment_key,
+                min_epoch,
                 max_epoch,
                 selection_criteria,
                 fee_per_gram,

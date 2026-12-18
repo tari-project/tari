@@ -39,6 +39,7 @@ use thiserror::Error;
 use tower::{Service, ServiceExt, layer::Layer};
 
 use crate::{
+    config::MAX_DHT_PROTOCOL_BODY_BYTES,
     connectivity::FloodSeries,
     crypt,
     inbound::{
@@ -69,6 +70,8 @@ enum DecryptionError {
     BadClearTextMessageSemantics,
     #[error("DHT protocol message is not signed")]
     UnsignedDhtProtocolMessage,
+    #[error("DHT protocol message body is over the size limit")]
+    OversizedDhtProtocolMessage,
 }
 
 impl DecryptionError {
@@ -82,6 +85,7 @@ impl DecryptionError {
             DecryptionError::EnvelopeBodyDecodeFailed => "body_decode_failed",
             DecryptionError::BadClearTextMessageSemantics => "bad_clear_text_semantics",
             DecryptionError::UnsignedDhtProtocolMessage => "unsigned_dht_protocol_message",
+            DecryptionError::OversizedDhtProtocolMessage => "oversized_dht_protocol_message",
         }
     }
 }
@@ -329,8 +333,10 @@ where S: Service<DecryptedDhtMessage, Response = (), Error = PipelineError>
     fn initial_validation(message: DhtInboundMessage) -> Result<ValidatedDhtInboundMessage, DecryptionError> {
         // Relays of every version reject these failures before forwarding, so the source is to blame for them and they
         // count as its own. The exceptions stay counted by the claimed signer: a non-canonical signature encoding
-        // (older relays do not check it), and a Join that fails to verify (v6.2 and older relays re-encode the
-        // Join body they propagate, which breaks its signature: audit finding A, fixed by #8146).
+        // (older relays do not check it), a Join that fails to verify (v6.2 and older relays re-encode the
+        // Join body they propagate, which breaks its signature: audit finding A, fixed by #8146), and an oversized Join
+        // or Discovery (older relays forward one; it can count as own once every supported relay version checks the
+        // size). No relay forwards a DiscoveryResponse, so an oversized one is the source's own.
         let own = || metrics::set_flood_series(FloodSeries::Own);
         if !message.is_semantically_valid() {
             own();
@@ -346,6 +352,15 @@ where S: Service<DecryptedDhtMessage, Response = (), Error = PipelineError>
         if message.dht_header.message_type.is_dht_message() && message.dht_header.message_signature.is_empty() {
             own();
             return Err(DecryptionError::UnsignedDhtProtocolMessage);
+        }
+
+        // Checked on the received bytes so that relays which cannot decrypt a Discovery apply it too, and before the
+        // signature so that an oversized body costs no verification
+        if message.dht_header.message_type.is_dht_message() && message.body.len() > MAX_DHT_PROTOCOL_BODY_BYTES {
+            if !message.dht_header.message_type.is_forwardable() {
+                own();
+            }
+            return Err(DecryptionError::OversizedDhtProtocolMessage);
         }
 
         // If a signature is not present, the message is valid at this point
@@ -475,9 +490,11 @@ mod test {
     use super::*;
     use crate::{
         envelope::{DhtMessageFlags, DhtMessageType},
+        proto::dht::{DiscoveryMessage, DiscoveryResponseMessage, JoinMessage},
         test_utils::{
             make_dht_inbound_message,
             make_dht_inbound_message_raw,
+            make_identity_with_max_length_addresses,
             make_node_identity,
             make_valid_message_signature,
         },
@@ -863,14 +880,23 @@ mod test {
         message_type: DhtMessageType,
         signed: bool,
     ) -> DhtInboundMessage {
-        let mut message = make_dht_inbound_message(
+        cleartext_message_with_body(
             node_identity,
-            &wrap_in_envelope_body!(b"body".to_vec()),
-            DhtMessageFlags::NONE,
-            false,
-            false,
+            message_type,
+            signed,
+            wrap_in_envelope_body!(b"body".to_vec()).to_encoded_bytes(),
         )
-        .unwrap();
+    }
+
+    /// A cleartext message of `message_type` carrying `body` as is, signed if `signed`
+    fn cleartext_message_with_body(
+        node_identity: &NodeIdentity,
+        message_type: DhtMessageType,
+        signed: bool,
+        body: Vec<u8>,
+    ) -> DhtInboundMessage {
+        let mut message =
+            make_dht_inbound_message_raw(node_identity, body, DhtMessageFlags::NONE, false, false).unwrap();
         message.dht_header.message_type = message_type;
         if signed {
             let binding_hash = crypt::create_message_domain_separated_hash(&message.dht_header, &message.body);
@@ -910,6 +936,106 @@ mod test {
                 true,
             )
             .await;
+        }
+    }
+
+    const DHT_PROTOCOL_MESSAGE_TYPES: [DhtMessageType; 3] = [
+        DhtMessageType::Join,
+        DhtMessageType::Discovery,
+        DhtMessageType::DiscoveryResponse,
+    ];
+
+    #[tokio::test]
+    /// A DHT protocol message over the size limit is dropped before its signature is checked (never banned: the
+    /// service has no way to), whether it is clear text or encrypted for another node
+    async fn oversized_dht_protocol_messages_are_rejected() {
+        let node_identity = make_node_identity();
+        let other = make_node_identity();
+        for message_type in DHT_PROTOCOL_MESSAGE_TYPES {
+            let message =
+                cleartext_message_with_body(&other, message_type, true, vec![0; MAX_DHT_PROTOCOL_BODY_BYTES + 1]);
+            expect_error(
+                node_identity.clone(),
+                message,
+                DecryptionError::OversizedDhtProtocolMessage,
+            )
+            .await;
+
+            // This node cannot decrypt it, and the signature does not cover the changed type
+            let mut message = make_dht_inbound_message_raw(
+                &other,
+                vec![0; MAX_DHT_PROTOCOL_BODY_BYTES + 1],
+                DhtMessageFlags::ENCRYPTED,
+                true,
+                true,
+            )
+            .unwrap();
+            message.dht_header.message_type = message_type;
+            expect_error(
+                node_identity.clone(),
+                message,
+                DecryptionError::OversizedDhtProtocolMessage,
+            )
+            .await;
+        }
+    }
+
+    #[test]
+    /// A DHT protocol message body exactly at the limit passes, and domain messages have no such limit
+    fn the_size_limit_applies_only_above_it_and_only_to_dht_protocol_messages() {
+        let node_identity = make_node_identity();
+        for message_type in DHT_PROTOCOL_MESSAGE_TYPES {
+            let message =
+                cleartext_message_with_body(&node_identity, message_type, true, vec![0; MAX_DHT_PROTOCOL_BODY_BYTES]);
+            assert!(DecryptionService::<SinkFn>::initial_validation(message).is_ok());
+        }
+        for signed in [false, true] {
+            let message = cleartext_message_with_body(&node_identity, DhtMessageType::None, signed, vec![
+                0;
+                MAX_DHT_PROTOCOL_BODY_BYTES +
+                    1
+            ]);
+            assert!(DecryptionService::<SinkFn>::initial_validation(message).is_ok());
+        }
+    }
+
+    #[test]
+    /// The DHT protocol messages honest nodes build (one claim of at most 5 addresses, encrypted for a Discovery) stay
+    /// under the size limit, even at 5 claims' worth of the largest addresses
+    fn honest_dht_protocol_messages_are_under_the_size_limit() {
+        for identity in [
+            make_identity_with_max_length_addresses(5),
+            make_identity_with_max_length_addresses(25),
+        ] {
+            let join = wrap_in_envelope_body!(JoinMessage::from(&identity));
+            // As the discovery service and the DHT handler build them
+            let discovery = wrap_in_envelope_body!(DiscoveryMessage {
+                public_key: identity.public_key().to_vec(),
+                addresses: identity.public_addresses().iter().map(|a| a.to_vec()).collect(),
+                peer_features: identity.features().bits(),
+                nonce: u64::MAX,
+                identity_signature: identity.identity_signature_read().as_ref().map(Into::into),
+            });
+            let discovery_response = wrap_in_envelope_body!(DiscoveryResponseMessage {
+                public_key: identity.public_key().to_vec(),
+                addresses: identity.public_addresses().iter().map(|a| a.to_vec()).collect(),
+                peer_features: identity.features().bits(),
+                nonce: u64::MAX,
+                identity_signature: identity.identity_signature_read().as_ref().map(Into::into),
+            });
+            for (body, flags) in [
+                (&join, DhtMessageFlags::NONE),
+                (&discovery, DhtMessageFlags::ENCRYPTED),
+                (&discovery_response, DhtMessageFlags::NONE),
+                (&discovery_response, DhtMessageFlags::ENCRYPTED),
+            ] {
+                let message = make_dht_inbound_message(&identity, body, flags, true, true).unwrap();
+                assert!(
+                    message.body.len() < MAX_DHT_PROTOCOL_BODY_BYTES,
+                    "{flags:?} body of {} bytes",
+                    message.body.len()
+                );
+            }
         }
     }
 

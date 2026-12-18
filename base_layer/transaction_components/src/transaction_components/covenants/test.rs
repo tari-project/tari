@@ -22,6 +22,8 @@
 
 use std::convert::TryInto;
 
+use tari_script::{Opcode, TariScript};
+
 use crate::{
     key_manager::TransactionKeyManagerInterface,
     test_helpers::{TestParams, UtxoTestParams},
@@ -33,7 +35,7 @@ use crate::{
         TemplateType,
         TransactionInput,
         TransactionOutput,
-        covenants::{Covenant, context::CovenantContext},
+        covenants::{Covenant, arguments::BytesArg, context::CovenantContext},
     },
 };
 
@@ -80,4 +82,20 @@ pub fn make_sample_sidechain_feature() -> SideChainFeature {
         data: SideChainFeatureData::CodeTemplateRegistration(template_reg),
         sidechain_id: None,
     }
+}
+
+/// A script whose encoding (a two byte length and 510 opcode bytes) is exactly 512 bytes
+pub fn script_encoded_512() -> TariScript {
+    let mut ops = vec![Opcode::PushHash(Box::new([0u8; 32])); 15];
+    ops.extend(vec![Opcode::Nop; 15]);
+    let script = TariScript::new(ops).unwrap();
+    assert_eq!(borsh::object_length(&script).unwrap(), 512);
+    script
+}
+
+/// A covenant whose encoding is exactly 4096 bytes
+pub fn covenant_encoded_4096() -> Covenant {
+    let covenant = covenant!(field_eq(@field::features, @bytes(BytesArg::try_from(vec![0u8; 4086]).unwrap()))).unwrap();
+    assert_eq!(borsh::object_length(&covenant).unwrap(), 4096);
+    covenant
 }

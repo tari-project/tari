@@ -30,6 +30,7 @@ use tari_crypto::errors::RangeProofError;
 use tari_script::ScriptError;
 use tari_service_framework::reply_channel::TransportChannelError;
 use tari_transaction_components::{
+    MicroMinotari,
     TransactionBuilderError,
     key_manager::error::KeyManagerError,
     transaction_components::{EncryptedDataError, TransactionError},
@@ -73,6 +74,13 @@ pub enum OutputManagerError {
     NotEnoughFunds,
     #[error("Funds are still pending. Unable to fulfil transaction right now.")]
     FundsPending,
+    #[error("The fee {fee} is below the minimum {minimum} of 1 µT per gram")]
+    FeeBelowMinimum { fee: MicroMinotari, minimum: MicroMinotari },
+    #[error("The fee {fee} leaves too little of the available {available} for a non-dust output")]
+    FeeExceedsAvailable {
+        available: MicroMinotari,
+        fee: MicroMinotari,
+    },
     #[error("Output already exists")]
     DuplicateOutput,
     #[error("Error sending a message to the public API")]

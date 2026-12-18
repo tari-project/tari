@@ -28,7 +28,7 @@ use tari_comms::{
     peer_manager::NodeId,
     protocol::rpc::{RpcError, RpcStatus},
 };
-use tari_node_components::blocks::{BlockError, ChainBlock};
+use tari_node_components::blocks::{BlockError, BlockHeaderValidationError, ChainBlock};
 use tari_transaction_components::{BanPeriod, BanReason};
 
 use crate::{chain_storage::ChainStorageError, validation::ValidationError};
@@ -139,6 +139,15 @@ impl BlockHeaderSyncError {
         }
     }
 
+    /// Whether the peer answered Busy: it is rate limiting us, which is not misbehaviour
+    pub fn is_peer_busy(&self) -> bool {
+        matches!(
+            self,
+            BlockHeaderSyncError::RpcError(RpcError::RequestFailed(status)) |
+            BlockHeaderSyncError::RpcRequestError(status) if status.is_busy()
+        )
+    }
+
     pub fn get_ban_reason(&self) -> Option<BanReason> {
         match self {
             // no ban
@@ -154,6 +163,7 @@ impl BlockHeaderSyncError {
             BlockHeaderSyncError::SyncPeerUnavailable(_) |
             BlockHeaderSyncError::TargetDifficultiesError(_) |
             BlockHeaderSyncError::PeerNotFound => None,
+            _ if self.is_peer_busy() => None,
             // Not counted as a chain change either: the peer has not been asked for anything yet
             BlockHeaderSyncError::PeerClaimNoLongerAhead { .. } => None,
             BlockHeaderSyncError::ChainStorageError(e) => e.get_ban_reason(),
@@ -185,6 +195,18 @@ impl BlockHeaderSyncError {
                 ban_duration: BanPeriod::Long,
             }),
 
+            // The future time limit is measured from our own clock, so the header may be valid and our clock slow. The
+            // peer is still set aside, so that one that does send headers from the future is not asked again straight
+            // away, but only for the short period. (A relayed block with this verdict is not a ban at all: it has
+            // passed the minimum difficulty check before its header is validated. Here the limit is checked before
+            // the proof of work, so the header costs nothing to make.) A timestamp further ahead than a slow clock
+            // can explain, `InvalidTimestampFarBeyondFutureTimeLimit`, is not matched and keeps the long ban.
+            BlockHeaderSyncError::ValidationFailed(
+                err @ ValidationError::BlockHeaderError(BlockHeaderValidationError::InvalidTimestampFutureTimeLimit),
+            ) => Some(BanReason {
+                reason: err.to_string(),
+                ban_duration: BanPeriod::Short,
+            }),
             BlockHeaderSyncError::ValidationFailed(err) => ValidationError::get_ban_reason(err),
         }
     }
@@ -199,6 +221,25 @@ mod connect_error_test {
     };
 
     use super::*;
+
+    #[test]
+    fn a_busy_status_is_not_banned() {
+        assert!(
+            BlockHeaderSyncError::RpcRequestError(RpcStatus::busy("later"))
+                .get_ban_reason()
+                .is_none()
+        );
+        assert!(
+            BlockHeaderSyncError::RpcError(RpcError::RequestFailed(RpcStatus::busy("later")))
+                .get_ban_reason()
+                .is_none()
+        );
+        assert!(
+            BlockHeaderSyncError::RpcRequestError(RpcStatus::general("x"))
+                .get_ban_reason()
+                .is_some()
+        );
+    }
 
     /// Our own connection refusing to open the RPC substream, because too many are open on it, is not the peer's fault
     #[test]
@@ -253,5 +294,26 @@ mod connect_error_test {
                 .get_ban_reason()
                 .is_some()
         );
+    }
+
+    /// A header beyond the future time limit on our clock sets the sync peer aside for the short period only: the same
+    /// header is within the limit on a clock that is ahead of ours. One further ahead than a slow clock can explain,
+    /// and any other invalid header, is still a long ban.
+    #[test]
+    fn a_header_beyond_the_future_time_limit_is_a_short_ban() {
+        let err = BlockHeaderSyncError::from(ValidationError::BlockHeaderError(
+            BlockHeaderValidationError::InvalidTimestampFutureTimeLimit,
+        ));
+        assert_eq!(err.get_ban_reason().map(|r| r.ban_duration), Some(BanPeriod::Short));
+
+        let err = BlockHeaderSyncError::from(ValidationError::BlockHeaderError(
+            BlockHeaderValidationError::InvalidTimestampFarBeyondFutureTimeLimit,
+        ));
+        assert_eq!(err.get_ban_reason().map(|r| r.ban_duration), Some(BanPeriod::Long));
+
+        let err = BlockHeaderSyncError::from(ValidationError::BlockHeaderError(
+            BlockHeaderValidationError::InvalidNonce,
+        ));
+        assert_eq!(err.get_ban_reason().map(|r| r.ban_duration), Some(BanPeriod::Long));
     }
 }

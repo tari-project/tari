@@ -21,22 +21,63 @@
 //  USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 use std::{
+    borrow::Cow,
     fmt::{Debug, Formatter},
     str::FromStr,
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tari_comms::socks;
+use tari_utilities::SafePassword;
 
-#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SocksAuthentication {
     #[default]
     None,
     UsernamePassword {
         username: String,
-        password: String,
+        #[serde(
+            serialize_with = "serialize_safe_password",
+            deserialize_with = "deserialize_safe_password"
+        )]
+        password: SafePassword,
     },
+}
+
+impl PartialEq for SocksAuthentication {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::None, Self::None) => true,
+            (
+                Self::UsernamePassword { username, password },
+                Self::UsernamePassword {
+                    username: other_username,
+                    password: other_password,
+                },
+            ) => username == other_username && password.reveal() == other_password.reveal(),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for SocksAuthentication {}
+
+/// The password as the string it was configured from.
+pub(crate) fn reveal_password(password: &SafePassword) -> Cow<'_, str> {
+    String::from_utf8_lossy(password.reveal())
+}
+
+/// Writes the password as a plain string so serialized config keeps the form it is read from.
+pub(crate) fn serialize_safe_password<S: Serializer>(
+    password: &SafePassword,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&reveal_password(password))
+}
+
+fn deserialize_safe_password<'de, D: Deserializer<'de>>(deserializer: D) -> Result<SafePassword, D::Error> {
+    String::deserialize(deserializer).map(SafePassword::from)
 }
 
 fn parse_key_value(s: &str, split_chr: char) -> (String, Option<&str>) {
@@ -76,7 +117,7 @@ impl FromStr for SocksAuthentication {
                     })?;
                 Ok(SocksAuthentication::UsernamePassword {
                     username: username.to_string(),
-                    password: password.to_string(),
+                    password: password.into(),
                 })
             },
             s => Err(format!("invalid SOCKS auth type: {s}")),
@@ -100,8 +141,9 @@ impl From<SocksAuthentication> for socks::Authentication {
     fn from(config: SocksAuthentication) -> Self {
         match config {
             SocksAuthentication::None => socks::Authentication::None,
-            SocksAuthentication::UsernamePassword { username, password } => {
-                socks::Authentication::Password { username, password }
+            SocksAuthentication::UsernamePassword { username, password } => socks::Authentication::Password {
+                username,
+                password: reveal_password(&password).into_owned(),
             },
         }
     }
@@ -125,7 +167,7 @@ mod tests {
         let auth = SocksAuthentication::from_str("username_password=Alice_User:Secret:Pass123").unwrap();
         assert_eq!(auth, SocksAuthentication::UsernamePassword {
             username: "Alice_User".to_string(),
-            password: "Secret:Pass123".to_string(),
+            password: "Secret:Pass123".into(),
         });
     }
 

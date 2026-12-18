@@ -28,7 +28,11 @@ use chacha20poly1305::{Key, KeyInit, XChaCha20Poly1305};
 use chrono::{Days, Utc};
 use digest::consts::{U32, U64};
 use minotari_wallet::{
-    base_node_service::{BaseNodeServiceInitializer, handle::BaseNodeServiceHandle},
+    base_node_service::{
+        BaseNodeServiceInitializer,
+        handle::{BaseNodeEvent, BaseNodeServiceHandle},
+        service::BaseNodeState,
+    },
     connectivity_service::{WalletConnectivityHandle, WalletConnectivityInitializer, WalletConnectivityInterface},
     output_manager_service::{
         OutputManagerServiceInitializer,
@@ -40,8 +44,8 @@ use minotari_wallet::{
         storage::{
             OutputSource,
             OutputStatus,
-            database::{OutputManagerBackend, OutputManagerDatabase},
-            models::KnownOneSidedPaymentScript,
+            database::{OutputBackendQuery, OutputManagerBackend, OutputManagerDatabase},
+            models::{DbWalletOutput, KnownOneSidedPaymentScript},
             sqlite_db::{OutputManagerSqliteDatabase, ReceivedOutputInfoForBatch, SpentOutputInfoForBatch},
         },
     },
@@ -338,6 +342,7 @@ pub struct TransactionServiceNoCommsInterface {
     base_node_rpc_mock_state: BaseNodeWalletRpcMockState,
     _rpc_server_connection: PeerConnection,
     output_manager_service_event_publisher: broadcast::Sender<Arc<OutputManagerEvent>>,
+    base_node_service_event_publisher: broadcast::Sender<Arc<BaseNodeEvent>>,
     ts_db: TransactionServiceSqliteDatabase,
     oms_db: OutputManagerDatabase<OutputManagerSqliteDatabase>,
     wallet_db: WalletDatabase<WalletSqliteDatabase>,
@@ -401,7 +406,7 @@ async fn setup_transaction_service_no_comms_with_oms_config(
     let (sender, _receiver_bns) = reply_channel::unbounded();
     let (base_node_service_event_publisher, _) = broadcast::channel(100);
 
-    let base_node_service_handle = BaseNodeServiceHandle::new(sender, base_node_service_event_publisher);
+    let base_node_service_handle = BaseNodeServiceHandle::new(sender, base_node_service_event_publisher.clone());
 
     let passphrase = SafePassword::from("My lovely secret passphrase");
     let wallet =
@@ -490,6 +495,7 @@ async fn setup_transaction_service_no_comms_with_oms_config(
         base_node_rpc_mock_state,
         _rpc_server_connection: rpc_server_connection,
         output_manager_service_event_publisher,
+        base_node_service_event_publisher,
         ts_db: ts_service_db,
         oms_db,
         wallet_db,
@@ -1668,7 +1674,7 @@ async fn test_htlc_send_and_claim() {
     let alice_connection = make_wallet_database_memory_connection();
 
     let shutdown = Shutdown::new();
-    let (mut alice_ts, mut alice_oms, _alice_connectivity, key_manager_handle, alice_db) = setup_transaction_service(
+    let (mut alice_ts, mut alice_oms, alice_connectivity, key_manager_handle, alice_db) = setup_transaction_service(
         alice_node_identity,
         consensus_manager.clone(),
         factories.clone(),
@@ -1676,6 +1682,17 @@ async fn test_htlc_send_and_claim() {
         shutdown.to_signal(),
     )
     .await;
+    alice_connectivity
+        .obtain_base_node_wallet_rpc_client()
+        .await
+        .set_tip_info(TipInfoResponse {
+            metadata: Some(
+                ChainMetadata::new(0, HashOutput::zero(), 0, 0, 1.into(), EpochTime::now().as_u64()).unwrap(),
+            ),
+            is_synced: true,
+        })
+        .await
+        .unwrap();
 
     let bob_temp_dir = tempdir().unwrap();
     let bob_db_path_string = bob_temp_dir.path().to_str().unwrap().to_string();
@@ -1845,6 +1862,17 @@ async fn test_htlc_send_and_refund() {
         shutdown.to_signal(),
     )
     .await;
+    alice_connectivity
+        .obtain_base_node_wallet_rpc_client()
+        .await
+        .set_tip_info(TipInfoResponse {
+            metadata: Some(
+                ChainMetadata::new(0, HashOutput::zero(), 0, 0, 1.into(), EpochTime::now().as_u64()).unwrap(),
+            ),
+            is_synced: true,
+        })
+        .await
+        .unwrap();
 
     let uo1 = make_input(
         &mut rand::rng(),
@@ -1917,7 +1945,7 @@ async fn test_htlc_send_and_refund() {
     let (refund_tx_id, fee, refund_amount, refund_tx) =
         alice_oms.create_htlc_refund_transaction(hash, 20.into()).await.unwrap();
     assert_eq!(refund_amount, value - fee);
-    // The send locks the refund branch until 720 blocks past the wallet's last scanned height, which is 0 here.
+    // The send locks the refund branch until 720 blocks past the base node's tip height, which is 0 here.
     let validator = TransactionInternalConsistencyValidator::new(false, consensus_manager, factories);
     validator
         .validate(&refund_tx, None, None, 719)
@@ -1999,7 +2027,7 @@ async fn test_htlc_send_and_claim_payment_id_fee() {
     let alice_connection = make_wallet_database_memory_connection();
 
     let shutdown = Shutdown::new();
-    let (mut alice_ts, mut alice_oms, _alice_connectivity, key_manager_handle, alice_db) = setup_transaction_service(
+    let (mut alice_ts, mut alice_oms, alice_connectivity, key_manager_handle, alice_db) = setup_transaction_service(
         alice_node_identity,
         consensus_manager.clone(),
         factories.clone(),
@@ -2007,6 +2035,17 @@ async fn test_htlc_send_and_claim_payment_id_fee() {
         shutdown.to_signal(),
     )
     .await;
+    alice_connectivity
+        .obtain_base_node_wallet_rpc_client()
+        .await
+        .set_tip_info(TipInfoResponse {
+            metadata: Some(
+                ChainMetadata::new(0, HashOutput::zero(), 0, 0, 1.into(), EpochTime::now().as_u64()).unwrap(),
+            ),
+            is_synced: true,
+        })
+        .await
+        .unwrap();
 
     let bob_connection = make_wallet_database_memory_connection();
     let (_bob_ts_interface, _bob_oms, _bob_connectivity, bob_key_manager_handle, _bob_db) = setup_transaction_service(
@@ -2084,6 +2123,394 @@ async fn test_htlc_send_and_claim_payment_id_fee() {
         }
     }
     assert!(payment_id_verified);
+}
+
+#[tokio::test]
+async fn test_htlc_send_refund_lock_height_uses_tip_and_fails_closed() {
+    let network = Network::LocalNet;
+    let consensus_manager = ConsensusManager::builder(network).build();
+    let factories = CryptoFactories::default();
+    let alice_node_identity = Arc::new(NodeIdentity::random(
+        &mut rand::rng(),
+        get_next_memory_address(),
+        PeerFeatures::COMMUNICATION_NODE,
+    ));
+    let shutdown = Shutdown::new();
+    let (mut alice_ts, mut alice_oms, alice_connectivity, key_manager_handle, alice_db) = setup_transaction_service(
+        alice_node_identity,
+        consensus_manager.clone(),
+        factories.clone(),
+        make_wallet_database_memory_connection(),
+        shutdown.to_signal(),
+    )
+    .await;
+
+    let initial_wallet_value: MicroMinotari = 25000.into();
+    let uo1 = make_input(
+        &mut rand::rng(),
+        initial_wallet_value,
+        &OutputFeatures::default(),
+        key_manager_handle.key_manager(),
+    );
+    alice_oms.add_output(uo1.clone(), None).await.unwrap();
+    alice_db
+        .mark_outputs_as_unspent(vec![(uo1.output_hash(), true)])
+        .unwrap();
+
+    let bob_address = TariAddress::new_dual_address_with_default_features(
+        CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng())),
+        CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng())),
+        network,
+    )
+    .unwrap();
+    let value: MicroMinotari = 10000.into();
+
+    // 1. Fail closed when the base node tip query errors (tip info not configured / unreachable node).
+    let err = alice_ts
+        .send_sha_atomic_swap_transaction(
+            bob_address.clone(),
+            value,
+            UtxoSelectionCriteria::default(),
+            20.into(),
+            MemoField::new_empty(),
+        )
+        .await
+        .expect_err("HTLC send must fail closed when tip height cannot be queried");
+    assert!(matches!(err, TransactionServiceError::ServiceError(_)), "got {err:?}");
+    assert_eq!(
+        alice_oms.get_balance().await.unwrap().available_balance,
+        initial_wallet_value
+    );
+
+    // 2. Fail closed when the base node returns `TipInfoResponse { metadata: None, .. }`.
+    alice_connectivity
+        .obtain_base_node_wallet_rpc_client()
+        .await
+        .set_tip_info(TipInfoResponse {
+            metadata: None,
+            is_synced: false,
+        })
+        .await
+        .unwrap();
+    let err = alice_ts
+        .send_sha_atomic_swap_transaction(
+            bob_address.clone(),
+            value,
+            UtxoSelectionCriteria::default(),
+            20.into(),
+            MemoField::new_empty(),
+        )
+        .await
+        .expect_err("HTLC send must fail closed when tip metadata is None");
+    assert!(matches!(err, TransactionServiceError::ServiceError(_)), "got {err:?}");
+    assert_eq!(
+        alice_oms.get_balance().await.unwrap().available_balance,
+        initial_wallet_value
+    );
+
+    // 3. Fail closed when the base node has chain metadata set alongside `is_synced: false`.
+    let tip_height = 5000;
+    alice_connectivity
+        .obtain_base_node_wallet_rpc_client()
+        .await
+        .set_tip_info(TipInfoResponse {
+            metadata: Some(
+                ChainMetadata::new(
+                    tip_height,
+                    HashOutput::zero(),
+                    0,
+                    0,
+                    1.into(),
+                    EpochTime::now().as_u64(),
+                )
+                .unwrap(),
+            ),
+            is_synced: false,
+        })
+        .await
+        .unwrap();
+    let err = alice_ts
+        .send_sha_atomic_swap_transaction(
+            bob_address.clone(),
+            value,
+            UtxoSelectionCriteria::default(),
+            20.into(),
+            MemoField::new_empty(),
+        )
+        .await
+        .expect_err("HTLC send must fail closed when the base node is not synced");
+    assert!(matches!(err, TransactionServiceError::ServiceError(_)), "got {err:?}");
+    assert_eq!(
+        alice_oms.get_balance().await.unwrap().available_balance,
+        initial_wallet_value
+    );
+
+    // 4. If the caller cancels while the tip lookup is pending, do not build or submit the HTLC when the lookup
+    //    finishes; also reject concurrent sends while a tip lookup is already in flight.
+    let rpc_mock = alice_connectivity.obtain_base_node_wallet_rpc_client().await;
+    rpc_mock
+        .set_tip_info(TipInfoResponse {
+            metadata: Some(
+                ChainMetadata::new(
+                    tip_height,
+                    HashOutput::zero(),
+                    0,
+                    0,
+                    1.into(),
+                    EpochTime::now().as_u64(),
+                )
+                .unwrap(),
+            ),
+            is_synced: true,
+        })
+        .await
+        .unwrap();
+    rpc_mock.set_tip_info_delay(Some(Duration::from_millis(250))).await;
+
+    let mut alice_ts_concurrent = alice_ts.clone();
+    let bob_for_cancelled = bob_address.clone();
+    let cancelled_send = tokio::spawn(async move {
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            alice_ts_concurrent.send_sha_atomic_swap_transaction(
+                bob_for_cancelled,
+                value,
+                UtxoSelectionCriteria::default(),
+                20.into(),
+                MemoField::new_empty(),
+            ),
+        )
+        .await
+    });
+    sleep(Duration::from_millis(20)).await;
+    let in_flight_err = alice_ts
+        .send_sha_atomic_swap_transaction(
+            bob_address.clone(),
+            value,
+            UtxoSelectionCriteria::default(),
+            20.into(),
+            MemoField::new_empty(),
+        )
+        .await
+        .expect_err("second HTLC send while a tip lookup is in flight must be rejected");
+    assert!(
+        matches!(in_flight_err, TransactionServiceError::ServiceError(_)),
+        "got {in_flight_err:?}"
+    );
+    cancelled_send
+        .await
+        .unwrap()
+        .expect_err("caller timeout must fire before delayed tip lookup returns");
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        alice_oms.get_balance().await.unwrap().available_balance,
+        initial_wallet_value
+    );
+    assert_eq!(rpc_mock.submit_transaction_calls().await, 0);
+    rpc_mock.set_tip_info_delay(None).await;
+
+    // 5. With `last_scanned_height` still unset (0), anchor the refund lock height to the live tip (5000 + 720 = 5720).
+    let (_tx_id, _pre_image, output) = alice_ts
+        .send_sha_atomic_swap_transaction(
+            bob_address,
+            value,
+            UtxoSelectionCriteria::default(),
+            20.into(),
+            MemoField::new_empty(),
+        )
+        .await
+        .expect("HTLC send must succeed once chain tip metadata is available");
+
+    let hash = output.hash();
+    alice_db.mark_outputs_as_unspent(vec![(hash, true)]).unwrap();
+    let (_refund_tx_id, _fee, _refund_amount, refund_tx) =
+        alice_oms.create_htlc_refund_transaction(hash, 20.into()).await.unwrap();
+
+    let validator = TransactionInternalConsistencyValidator::new(false, consensus_manager, factories);
+    validator
+        .validate(&refund_tx, None, None, tip_height + 719)
+        .expect_err("the refund must not validate before tip_height + 720");
+    validator
+        .validate(&refund_tx, None, None, tip_height + 720)
+        .expect("the refund must validate at tip_height + 720");
+}
+
+#[tokio::test]
+async fn test_htlc_send_uses_cached_chain_metadata_and_clears_on_outage() {
+    let network = Network::LocalNet;
+    let consensus_manager = ConsensusManager::builder(network).build();
+    let factories = CryptoFactories::default();
+    let mut ts_interface =
+        setup_transaction_service_no_comms(factories.clone(), make_wallet_database_memory_connection(), None).await;
+
+    let per_utxo_value: MicroMinotari = 25000.into();
+    let uo1 = make_input(
+        &mut rand::rng(),
+        per_utxo_value,
+        &OutputFeatures::default(),
+        ts_interface.key_manager_handle.key_manager(),
+    );
+    let uo2 = make_input(
+        &mut rand::rng(),
+        per_utxo_value,
+        &OutputFeatures::default(),
+        ts_interface.key_manager_handle.key_manager(),
+    );
+    ts_interface
+        .output_manager_service_handle
+        .add_output(uo1.clone(), None)
+        .await
+        .unwrap();
+    ts_interface
+        .output_manager_service_handle
+        .add_output(uo2.clone(), None)
+        .await
+        .unwrap();
+    ts_interface
+        .oms_db
+        .mark_outputs_as_unspent(vec![(uo1.output_hash(), true), (uo2.output_hash(), true)])
+        .unwrap();
+    let initial_balance = ts_interface
+        .output_manager_service_handle
+        .get_balance()
+        .await
+        .unwrap()
+        .available_balance;
+
+    let bob_address = TariAddress::new_dual_address_with_default_features(
+        CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng())),
+        CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng())),
+        network,
+    )
+    .unwrap();
+    let value: MicroMinotari = 10000.into();
+
+    // Leave `base_node_mock` tip info unset so any cache miss falls through to an RPC error.
+    // 1. Cached metadata with `is_synced: Some(false)` must not be used; fallback lookup fails closed.
+    ts_interface
+        .base_node_service_event_publisher
+        .send(Arc::new(BaseNodeEvent::BaseNodeStateChanged(BaseNodeState {
+            chain_metadata: Some(
+                ChainMetadata::new(8000, HashOutput::zero(), 0, 0, 1.into(), EpochTime::now().as_u64()).unwrap(),
+            ),
+            is_synced: Some(false),
+            updated: None,
+            latency: None,
+        })))
+        .unwrap();
+    sleep(Duration::from_millis(50)).await;
+    let err = ts_interface
+        .transaction_service_handle
+        .send_sha_atomic_swap_transaction(
+            bob_address.clone(),
+            value,
+            UtxoSelectionCriteria::default(),
+            20.into(),
+            MemoField::new_empty(),
+        )
+        .await
+        .expect_err("unsynced cached metadata must not be used");
+    assert!(matches!(err, TransactionServiceError::ServiceError(_)), "got {err:?}");
+    assert_eq!(
+        ts_interface
+            .output_manager_service_handle
+            .get_balance()
+            .await
+            .unwrap()
+            .available_balance,
+        initial_balance
+    );
+
+    // 2. Cached metadata with `is_synced: Some(true)` is used directly without hitting the unset mock RPC.
+    let cached_height = 4200;
+    ts_interface
+        .base_node_service_event_publisher
+        .send(Arc::new(BaseNodeEvent::BaseNodeStateChanged(BaseNodeState {
+            chain_metadata: Some(
+                ChainMetadata::new(
+                    cached_height,
+                    HashOutput::zero(),
+                    0,
+                    0,
+                    1.into(),
+                    EpochTime::now().as_u64(),
+                )
+                .unwrap(),
+            ),
+            is_synced: Some(true),
+            updated: None,
+            latency: None,
+        })))
+        .unwrap();
+    sleep(Duration::from_millis(50)).await;
+    let (_tx_id, _pre_image, output) = ts_interface
+        .transaction_service_handle
+        .send_sha_atomic_swap_transaction(
+            bob_address.clone(),
+            value,
+            UtxoSelectionCriteria::default(),
+            20.into(),
+            MemoField::new_empty(),
+        )
+        .await
+        .expect("synced cached metadata must allow HTLC send even while mock RPC tip is unset");
+
+    let hash = output.hash();
+    ts_interface.oms_db.mark_outputs_as_unspent(vec![(hash, true)]).unwrap();
+    let (_refund_tx_id, _fee, _refund_amount, refund_tx) = ts_interface
+        .output_manager_service_handle
+        .create_htlc_refund_transaction(hash, 20.into())
+        .await
+        .unwrap();
+    let validator = TransactionInternalConsistencyValidator::new(false, consensus_manager, factories);
+    validator
+        .validate(&refund_tx, None, None, cached_height + 719)
+        .expect_err("the refund must not validate before cached_height + 720");
+    validator
+        .validate(&refund_tx, None, None, cached_height + 720)
+        .expect("the refund must validate at cached_height + 720");
+
+    // 3. Publishing `chain_metadata: None` clears the cache; the next send falls through to lookup and fails closed
+    //    without spending the remaining unspent UTXO.
+    let balance_before_outage_send = ts_interface
+        .output_manager_service_handle
+        .get_balance()
+        .await
+        .unwrap()
+        .available_balance;
+    assert!(balance_before_outage_send >= per_utxo_value);
+
+    ts_interface
+        .base_node_service_event_publisher
+        .send(Arc::new(BaseNodeEvent::BaseNodeStateChanged(BaseNodeState {
+            chain_metadata: None,
+            is_synced: None,
+            updated: None,
+            latency: None,
+        })))
+        .unwrap();
+    sleep(Duration::from_millis(50)).await;
+    let err = ts_interface
+        .transaction_service_handle
+        .send_sha_atomic_swap_transaction(
+            bob_address,
+            value,
+            UtxoSelectionCriteria::default(),
+            20.into(),
+            MemoField::new_empty(),
+        )
+        .await
+        .expect_err("outage event must clear cached tip and fail closed when lookup errors");
+    assert!(matches!(err, TransactionServiceError::ServiceError(_)), "got {err:?}");
+    assert_eq!(
+        ts_interface
+            .output_manager_service_handle
+            .get_balance()
+            .await
+            .unwrap()
+            .available_balance,
+        balance_before_outage_send
+    );
 }
 
 #[tokio::test]
@@ -3577,6 +4004,581 @@ async fn replace_by_fee_fails_when_must_include_utxos_not_found() {
         "Expected OutputManagerError, got: {:?}",
         err
     );
+}
+
+/// Sends 100_000 from a single 1_000_000 input, returning the input and the transaction id.
+async fn replaceable_one_sided_transaction(ts: &mut TransactionServiceNoCommsInterface) -> (WalletOutput, TxId) {
+    let uo = make_input(
+        &mut rand::rng(),
+        MicroMinotari(1_000_000),
+        &OutputFeatures::default(),
+        ts.key_manager_handle.key_manager(),
+    );
+    ts.output_manager_service_handle
+        .add_output(uo.clone(), None)
+        .await
+        .unwrap();
+    ts.oms_db
+        .mark_outputs_as_unspent(vec![(uo.output_hash(), true)])
+        .unwrap();
+    let bob_key_manager = create_new_random_key_manager().await.unwrap();
+    let bob_address = TariAddress::new_dual_address_with_default_features(
+        bob_key_manager.get_view_key().pub_key,
+        bob_key_manager.get_spend_key().pub_key,
+        Network::LocalNet,
+    )
+    .unwrap();
+    let tx_id = ts
+        .transaction_service_handle
+        .send_one_sided_transaction(
+            bob_address,
+            MicroMinotari(100_000),
+            UtxoSelectionCriteria::default(),
+            OutputFeatures::default(),
+            MicroMinotari(5),
+            MemoField::new_empty(),
+        )
+        .await
+        .unwrap();
+    (uo, tx_id)
+}
+
+/// The statuses of the change outputs received in `tx_id`.
+async fn change_statuses(ts: &mut TransactionServiceNoCommsInterface, tx_id: TxId) -> Vec<OutputStatus> {
+    ts.output_manager_service_handle
+        .fetch_outputs_by_tx_id(tx_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|o| o.received_in_tx_id == Some(tx_id))
+        .map(|o| o.status)
+        .collect()
+}
+
+/// The original is left exactly as it was: not cancelled, its input locked to it and its change still pending.
+async fn assert_original_intact(ts: &mut TransactionServiceNoCommsInterface, uo: &WalletOutput, tx_id: TxId) {
+    let original = TransactionDatabase::new(ts.ts_db.clone())
+        .get_completed_transaction_cancelled_or_not(tx_id)
+        .unwrap();
+    assert_eq!(original.cancelled, None);
+    assert_eq!(
+        output_status(ts, uo).await,
+        (OutputStatus::EncumberedToBeSpent, Some(tx_id))
+    );
+    assert_eq!(change_statuses(ts, tx_id).await, vec![
+        OutputStatus::EncumberedToBeReceived
+    ]);
+}
+
+/// A fee increase the original's change cannot pay is refused, and the original is left untouched.
+#[tokio::test]
+async fn replace_by_fee_refuses_a_fee_increase_larger_than_the_change() {
+    let factories = CryptoFactories::default();
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(factories, connection, None).await;
+    let (uo, tx_id) = replaceable_one_sided_transaction(&mut alice).await;
+
+    let result = alice
+        .transaction_service_handle
+        .replace_by_fee(tx_id, MicroMinotari(1_000_000))
+        .await;
+    assert!(
+        matches!(result, Err(TransactionServiceError::FeeIncreaseExceedsChange { .. })),
+        "{result:?}"
+    );
+    assert_original_intact(&mut alice, &uo, tx_id).await;
+}
+
+/// A replacement that fails after its inputs were prepared, here because its fee exceeds the amount sent, leaves the
+/// original untouched.
+#[tokio::test]
+async fn replace_by_fee_failing_to_build_leaves_the_original_intact() {
+    let factories = CryptoFactories::default();
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(factories, connection, None).await;
+    let (uo, tx_id) = replaceable_one_sided_transaction(&mut alice).await;
+
+    let result = alice
+        .transaction_service_handle
+        .replace_by_fee(tx_id, MicroMinotari(150_000))
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(TransactionServiceError::TransactionBuilderError(
+                TransactionBuilderError::FeeGreaterThanAmount { .. }
+            ))
+        ),
+        "{result:?}"
+    );
+    assert_original_intact(&mut alice, &uo, tx_id).await;
+}
+
+/// A replacement that is built but cannot be swapped in, here because a child transaction already spends the
+/// original's change, leaves the original untouched and no short-term lock behind.
+#[tokio::test]
+async fn replace_by_fee_failing_at_the_swap_leaves_the_original_intact() {
+    let factories = CryptoFactories::default();
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(factories, connection, None).await;
+    let (uo, tx_id) = replaceable_one_sided_transaction(&mut alice).await;
+    // Spending a pending change output needs as much available, else the selection reports the funds as pending
+    let spare = make_input(
+        &mut rand::rng(),
+        MicroMinotari(1_000_000),
+        &OutputFeatures::default(),
+        alice.key_manager_handle.key_manager(),
+    );
+    alice
+        .output_manager_service_handle
+        .add_output(spare.clone(), None)
+        .await
+        .unwrap();
+    alice
+        .oms_db
+        .mark_outputs_as_unspent(vec![(spare.output_hash(), true)])
+        .unwrap();
+    let key_manager = alice.key_manager_handle.key_manager();
+    let own_address = TariAddress::new_dual_address_with_default_features(
+        key_manager.get_view_key().pub_key,
+        key_manager.get_spend_key().pub_key,
+        Network::LocalNet,
+    )
+    .unwrap();
+    let child_tx_id = alice
+        .transaction_service_handle
+        .user_pay_for_fee(tx_id, own_address, MicroMinotari(5_000))
+        .await
+        .unwrap();
+    let change_status = |outputs: Vec<DbWalletOutput>| {
+        outputs
+            .into_iter()
+            .filter(|o| o.received_in_tx_id == Some(tx_id))
+            .map(|o| (o.status, o.spent_in_tx_id))
+            .collect::<Vec<_>>()
+    };
+    let change_before = change_status(
+        alice
+            .output_manager_service_handle
+            .fetch_outputs_by_tx_id(tx_id)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(change_before, vec![(
+        OutputStatus::EncumberedToBeSpent,
+        Some(child_tx_id)
+    )]);
+
+    let result = alice
+        .transaction_service_handle
+        .replace_by_fee(tx_id, MicroMinotari(1_000))
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(TransactionServiceError::OutputManagerError(
+                OutputManagerError::OutputManagerStorageError(OutputManagerStorageError::OutputAlreadySpent)
+            ))
+        ),
+        "{result:?}"
+    );
+
+    let original = TransactionDatabase::new(alice.ts_db.clone())
+        .get_completed_transaction_cancelled_or_not(tx_id)
+        .unwrap();
+    assert_eq!(original.cancelled, None);
+    assert_eq!(
+        output_status(&mut alice, &uo).await,
+        (OutputStatus::EncumberedToBeSpent, Some(tx_id))
+    );
+    assert_eq!(
+        change_status(
+            alice
+                .output_manager_service_handle
+                .fetch_outputs_by_tx_id(tx_id)
+                .await
+                .unwrap()
+        ),
+        change_before
+    );
+    let short_term = alice
+        .output_manager_service_handle
+        .get_outputs_by_query(OutputBackendQuery {
+            status: vec![
+                OutputStatus::ShortTermEncumberedToBeSpent,
+                OutputStatus::ShortTermEncumberedToBeReceived,
+            ],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(short_term.is_empty());
+}
+
+/// A replacement takes over the original's input, cancels its change and the original itself.
+#[tokio::test]
+async fn replace_by_fee_moves_the_inputs_and_cancels_the_original() {
+    let factories = CryptoFactories::default();
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(factories, connection, None).await;
+    let (uo, tx_id) = replaceable_one_sided_transaction(&mut alice).await;
+    let fee_increase = MicroMinotari(1_000);
+
+    let new_tx_id = alice
+        .transaction_service_handle
+        .replace_by_fee(tx_id, fee_increase)
+        .await
+        .unwrap();
+
+    let ts_db = TransactionDatabase::new(alice.ts_db.clone());
+    let original = ts_db.get_completed_transaction_cancelled_or_not(tx_id).unwrap();
+    assert_eq!(original.cancelled, Some(TxCancellationReason::Replaced));
+    assert_eq!(original.rejection_reason, Some(format!("Replaced by {new_tx_id}")));
+    assert_eq!(
+        output_status(&mut alice, &uo).await,
+        (OutputStatus::EncumberedToBeSpent, Some(new_tx_id))
+    );
+    assert_eq!(change_statuses(&mut alice, tx_id).await, vec![
+        OutputStatus::CancelledInbound
+    ]);
+    assert_eq!(change_statuses(&mut alice, new_tx_id).await, vec![
+        OutputStatus::EncumberedToBeReceived
+    ]);
+    let replacement = ts_db.get_completed_transaction_cancelled_or_not(new_tx_id).unwrap();
+    assert!(replacement.transaction.body.get_total_fee().unwrap() >= original.fee + fee_increase);
+}
+
+/// A wallet holding `utxo_values`, with an unmined one-sided payment to Bob whose change is still to be received.
+/// Returns the parent's tx id and its change output.
+async fn pay_for_fee_parent(utxo_values: &[u64]) -> (TransactionServiceNoCommsInterface, TxId, DbWalletOutput) {
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(CryptoFactories::default(), connection, None).await;
+    for value in utxo_values {
+        let uo = make_input(
+            &mut rand::rng(),
+            MicroMinotari(*value),
+            &OutputFeatures::default(),
+            alice.key_manager_handle.key_manager(),
+        );
+        alice
+            .output_manager_service_handle
+            .add_output(uo.clone(), None)
+            .await
+            .unwrap();
+        alice
+            .oms_db
+            .mark_outputs_as_unspent(vec![(uo.output_hash(), true)])
+            .unwrap();
+    }
+    let bob_key_manager = create_new_random_key_manager().await.unwrap();
+    let bob_address = TariAddress::new_dual_address_with_default_features(
+        bob_key_manager.get_view_key().pub_key,
+        bob_key_manager.get_spend_key().pub_key,
+        Network::LocalNet,
+    )
+    .unwrap();
+    let parent_tx_id = alice
+        .transaction_service_handle
+        .send_one_sided_transaction(
+            bob_address,
+            MicroMinotari(100_000),
+            UtxoSelectionCriteria::default(),
+            OutputFeatures::default(),
+            MicroMinotari(5),
+            MemoField::new_empty(),
+        )
+        .await
+        .unwrap();
+    let parent = alice
+        .transaction_service_handle
+        .get_completed_transaction(parent_tx_id)
+        .await
+        .unwrap();
+    let commitments = parent
+        .transaction
+        .body
+        .outputs()
+        .iter()
+        .map(|o| o.commitment().clone())
+        .collect();
+    let mut change = alice
+        .output_manager_service_handle
+        .get_outputs_by_commitments(commitments)
+        .await
+        .unwrap();
+    assert_eq!(change.len(), 1);
+    let change = change.remove(0);
+    assert_eq!(change.status, OutputStatus::EncumberedToBeReceived);
+    (alice, parent_tx_id, change)
+}
+
+/// The pay-for-fee child spends exactly the parent's change, sends all of it less the requested fee to the destination
+/// and pays exactly that fee, with no change and no other wallet input.
+async fn assert_pay_for_fee_sweeps_the_change(utxo_values: &[u64]) {
+    let (mut alice, parent_tx_id, change) = pay_for_fee_parent(utxo_values).await;
+    let dest = TariAddress::new_dual_address_with_default_features(
+        CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng())),
+        CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng())),
+        Network::LocalNet,
+    )
+    .unwrap();
+    let fee = MicroMinotari(1_000);
+
+    let child_tx_id = alice
+        .transaction_service_handle
+        .user_pay_for_fee(parent_tx_id, dest.clone(), fee)
+        .await
+        .unwrap();
+
+    let child = alice
+        .transaction_service_handle
+        .get_completed_transaction(child_tx_id)
+        .await
+        .unwrap();
+    let body = &child.transaction.body;
+    let inputs = body
+        .inputs()
+        .iter()
+        .map(|i| i.commitment().unwrap().clone())
+        .collect::<Vec<_>>();
+    assert_eq!(inputs, vec![change.commitment.clone()]);
+    assert_eq!(body.outputs().len(), 1);
+    assert_eq!(body.get_total_fee().unwrap(), fee);
+    assert_eq!(child.fee, fee);
+    assert_eq!(child.amount, change.wallet_output.value().saturating_sub(fee));
+    assert_eq!(child.destination_address, dest);
+}
+
+#[tokio::test]
+async fn user_pay_for_fee_sweeps_the_parents_change_when_it_is_the_only_utxo() {
+    assert_pay_for_fee_sweeps_the_change(&[1_000_000]).await;
+}
+
+#[tokio::test]
+async fn user_pay_for_fee_spends_no_other_utxo() {
+    assert_pay_for_fee_sweeps_the_change(&[1_000_000, 2_000_000, 3_000_000]).await;
+}
+
+/// A fee the parent's change cannot pay is refused before the change is encumbered to the child.
+#[tokio::test]
+async fn user_pay_for_fee_refuses_a_fee_the_change_cannot_pay() {
+    let (mut alice, parent_tx_id, change) = pay_for_fee_parent(&[1_000_000]).await;
+    let dest = TariAddress::new_dual_address_with_default_features(
+        CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng())),
+        CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng())),
+        Network::LocalNet,
+    )
+    .unwrap();
+
+    let result = alice
+        .transaction_service_handle
+        .user_pay_for_fee(parent_tx_id, dest, change.wallet_output.value())
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(TransactionServiceError::OutputManagerError(
+                OutputManagerError::FeeExceedsAvailable { .. }
+            ))
+        ),
+        "got {result:?}"
+    );
+
+    let after = alice
+        .output_manager_service_handle
+        .get_outputs_by_commitments(vec![change.commitment.clone()])
+        .await
+        .unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].status, OutputStatus::EncumberedToBeReceived);
+    assert_eq!(after[0].received_in_tx_id, Some(parent_tx_id));
+    assert_eq!(after[0].spent_in_tx_id, None);
+}
+
+/// A parent body that lists one of the wallet's other outputs does not make that output the parent's to sweep: only
+/// outputs received in the parent's own send are, and anything else is refused before an output is encumbered.
+#[tokio::test]
+async fn user_pay_for_fee_refuses_an_output_the_parent_did_not_create() {
+    let (mut alice, parent_tx_id, change) = pay_for_fee_parent(&[1_000_000, 2_000_000]).await;
+    let unrelated = alice.output_manager_service_handle.get_unspent_outputs().await.unwrap();
+    assert_eq!(unrelated.len(), 1);
+    let unrelated = &unrelated[0];
+
+    // A record of the parent's send whose body also lists the unrelated output
+    let mut tampered = alice
+        .transaction_service_handle
+        .get_completed_transaction(parent_tx_id)
+        .await
+        .unwrap();
+    tampered.tx_id = TxId::new_random();
+    tampered
+        .transaction
+        .body
+        .add_output(unrelated.wallet_output.to_transaction_output().unwrap());
+    alice
+        .ts_db
+        .write(WriteOperation::Insert(DbKeyValuePair::CompletedTransaction(
+            tampered.tx_id,
+            Box::new(tampered.clone()),
+        )))
+        .unwrap();
+
+    let dest = TariAddress::new_dual_address_with_default_features(
+        CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng())),
+        CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng())),
+        Network::LocalNet,
+    )
+    .unwrap();
+    let result = alice
+        .transaction_service_handle
+        .user_pay_for_fee(tampered.tx_id, dest, MicroMinotari(1_000))
+        .await;
+    assert!(
+        matches!(result, Err(TransactionServiceError::InvalidArgument(_))),
+        "got {result:?}"
+    );
+
+    let after = alice
+        .output_manager_service_handle
+        .get_outputs_by_commitments(vec![change.commitment.clone(), unrelated.commitment.clone()])
+        .await
+        .unwrap();
+    for output in after {
+        assert_eq!(output.spent_in_tx_id, None);
+        let expected = if output.commitment == change.commitment {
+            OutputStatus::EncumberedToBeReceived
+        } else {
+            OutputStatus::Unspent
+        };
+        assert_eq!(output.status, expected);
+    }
+}
+
+/// A parent that copies the kernel of an earlier, mined send and lists that send's change still cannot sweep it: the
+/// change was received in a different, mined transaction.
+#[tokio::test]
+async fn user_pay_for_fee_refuses_an_output_of_a_mined_transaction_with_a_copied_kernel() {
+    let (mut alice, earlier_tx_id, change) = pay_for_fee_parent(&[1_000_000, 2_000_000]).await;
+    let earlier = alice
+        .transaction_service_handle
+        .get_completed_transaction(earlier_tx_id)
+        .await
+        .unwrap();
+    TransactionDatabase::new(alice.ts_db.clone())
+        .set_transaction_mined_height(
+            earlier_tx_id,
+            10,
+            FixedHash::zero(),
+            0,
+            true,
+            LegacyTransactionStatus::MinedConfirmed,
+            10,
+        )
+        .unwrap();
+    alice.oms_db.mark_outputs_as_unspent(vec![(change.hash, true)]).unwrap();
+
+    // One record with the earlier body verbatim, one with the same kernel and an output of its own added
+    let extra = make_input(
+        &mut rand::rng(),
+        MicroMinotari(5_000),
+        &OutputFeatures::default(),
+        alice.key_manager_handle.key_manager(),
+    );
+    let mut altered = earlier.clone();
+    altered
+        .transaction
+        .body
+        .add_output(extra.to_transaction_output().unwrap());
+    let dest = TariAddress::new_dual_address_with_default_features(
+        CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng())),
+        CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng())),
+        Network::LocalNet,
+    )
+    .unwrap();
+    for mut forged in [earlier, altered] {
+        forged.tx_id = TxId::new_random();
+        alice
+            .ts_db
+            .write(WriteOperation::Insert(DbKeyValuePair::CompletedTransaction(
+                forged.tx_id,
+                Box::new(forged.clone()),
+            )))
+            .unwrap();
+        let result = alice
+            .transaction_service_handle
+            .user_pay_for_fee(forged.tx_id, dest.clone(), MicroMinotari(1_000))
+            .await;
+        assert!(
+            matches!(result, Err(TransactionServiceError::InvalidArgument(_))),
+            "got {result:?}"
+        );
+    }
+
+    let after = alice
+        .output_manager_service_handle
+        .get_outputs_by_commitments(vec![change.commitment.clone()])
+        .await
+        .unwrap();
+    assert_eq!(after[0].status, OutputStatus::Unspent);
+    assert_eq!(after[0].spent_in_tx_id, None);
+}
+
+/// Each recipient of a multi-recipient send has its own record of the one transaction, and pay-for-fee works from
+/// any of them, though the change is received only under the first.
+#[tokio::test]
+async fn user_pay_for_fee_works_from_a_later_recipient_record() {
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(CryptoFactories::default(), connection, None).await;
+    let uo = make_input(
+        &mut rand::rng(),
+        MicroMinotari(1_000_000),
+        &OutputFeatures::default(),
+        alice.key_manager_handle.key_manager(),
+    );
+    alice
+        .output_manager_service_handle
+        .add_output(uo.clone(), None)
+        .await
+        .unwrap();
+    alice
+        .oms_db
+        .mark_outputs_as_unspent(vec![(uo.output_hash(), true)])
+        .unwrap();
+    let mut destinations = Vec::new();
+    for _ in 0..2 {
+        let key_manager = create_new_random_key_manager().await.unwrap();
+        let address = TariAddress::new_dual_address_with_default_features(
+            key_manager.get_view_key().pub_key,
+            key_manager.get_spend_key().pub_key,
+            Network::LocalNet,
+        )
+        .unwrap();
+        destinations.push((address, MicroMinotari(100_000), MemoField::new_empty()));
+    }
+    let tx_ids = alice
+        .transaction_service_handle
+        .send_one_sided_multi_recipient_transaction(
+            destinations.clone(),
+            UtxoSelectionCriteria::default(),
+            OutputFeatures::default(),
+            MicroMinotari(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tx_ids.len(), 2);
+
+    let child_tx_id = alice
+        .transaction_service_handle
+        .user_pay_for_fee(tx_ids[1], destinations[0].0.clone(), MicroMinotari(1_000))
+        .await
+        .unwrap();
+    let child = alice
+        .transaction_service_handle
+        .get_completed_transaction(child_tx_id)
+        .await
+        .unwrap();
+    assert_eq!(child.transaction.body.inputs().len(), 1);
+    assert_eq!(child.transaction.body.get_total_fee().unwrap(), MicroMinotari(1_000));
 }
 
 /// Regression test for a bug where `TransactionServiceRequest::SignOneSidedWithdrawMultisigTransaction` re-derived
@@ -5708,4 +6710,332 @@ async fn utxo_scanner_imports_an_owned_output_found_only_in_a_later_chunk_of_a_b
     .await
     .expect("the scan must complete");
     assert_eq!(recovered, (1, value));
+}
+
+async fn add_unspent_input(ts: &mut TransactionServiceNoCommsInterface, value: MicroMinotari) -> WalletOutput {
+    let uo = make_input(
+        &mut rand::rng(),
+        value,
+        &OutputFeatures::default(),
+        ts.key_manager_handle.key_manager(),
+    );
+    ts.output_manager_service_handle
+        .add_output(uo.clone(), None)
+        .await
+        .unwrap();
+    ts.oms_db
+        .mark_outputs_as_unspent(vec![(uo.output_hash(), true)])
+        .unwrap();
+    uo
+}
+
+async fn random_address() -> (TariAddress, CompressedPublicKey) {
+    let key_manager = create_new_random_key_manager().await.unwrap();
+    let address = TariAddress::new_dual_address_with_default_features(
+        key_manager.get_view_key().pub_key,
+        key_manager.get_spend_key().pub_key,
+        Network::LocalNet,
+    )
+    .unwrap();
+    (address, key_manager.get_spend_key().pub_key)
+}
+
+/// Makes every insert of a completed transaction fail, or with `after_first`, every insert after the first.
+fn fail_completed_transaction_inserts(db_connection: &WalletDbConnection, after_first: bool) {
+    use diesel::RunQueryDsl;
+    use tari_common_sqlite::sqlite_connection_pool::PooledDbConnection;
+
+    let condition = if after_first {
+        "WHEN (SELECT COUNT(*) FROM completed_transactions) > 0"
+    } else {
+        ""
+    };
+    let mut conn = db_connection.get_pooled_connection().unwrap();
+    diesel::sql_query(format!(
+        "CREATE TRIGGER fail_insert BEFORE INSERT ON completed_transactions {condition} BEGIN SELECT RAISE(ABORT, \
+         'forced'); END"
+    ))
+    .execute(&mut conn)
+    .unwrap();
+}
+
+/// Sends that fail after their inputs were locked, here because the fee exceeds the amount sent, release them without
+/// a restart, and leave another pending transaction's short-term lock alone.
+#[tokio::test]
+async fn a_send_failing_before_its_confirm_releases_only_its_own_inputs() {
+    let factories = CryptoFactories::default();
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(factories, connection, None).await;
+    let other = add_unspent_input(&mut alice, MicroMinotari(1_000_000)).await;
+    let other_tx_id = TxId::from(77u64);
+    alice
+        .output_manager_service_handle
+        .prepare_transaction_to_send(
+            other_tx_id,
+            MicroMinotari(10_000),
+            UtxoSelectionCriteria::default(),
+            OutputFeatures::default(),
+            MicroMinotari(5),
+            TariScript::default(),
+            Covenant::default(),
+            MemoField::new_empty(),
+        )
+        .await
+        .unwrap();
+    let other_locked = (OutputStatus::ShortTermEncumberedToBeSpent, Some(other_tx_id));
+    assert_eq!(output_status(&mut alice, &other).await, other_locked);
+    let input = add_unspent_input(&mut alice, MicroMinotari(1_000_000)).await;
+    let (bob_address, bob_spend_key) = random_address().await;
+    let mut handle = alice.transaction_service_handle.clone();
+
+    let results = [
+        handle
+            .create_multisig_utxo(MicroMinotari(1), 1, vec![bob_spend_key], bob_address.clone())
+            .await
+            .map(|_| ()),
+        handle
+            .burn_tari(
+                MicroMinotari(1),
+                UtxoSelectionCriteria::default(),
+                MicroMinotari(5),
+                MemoField::new_empty(),
+                None,
+                None,
+            )
+            .await
+            .map(|_| ()),
+        handle
+            .send_one_sided_transaction(
+                bob_address,
+                MicroMinotari(1),
+                UtxoSelectionCriteria::default(),
+                OutputFeatures::default(),
+                MicroMinotari(5),
+                MemoField::new_empty(),
+            )
+            .await
+            .map(|_| ()),
+    ];
+    for result in results {
+        assert!(
+            matches!(
+                result,
+                Err(TransactionServiceError::TransactionBuilderError(
+                    TransactionBuilderError::FeeGreaterThanAmount { .. }
+                ))
+            ),
+            "{result:?}"
+        );
+    }
+    assert_eq!(output_status(&mut alice, &input).await, (OutputStatus::Unspent, None));
+    assert_eq!(output_status(&mut alice, &other).await, other_locked);
+}
+
+/// A send that fails after its confirm but before its record is written releases its inputs and cancels its change.
+#[tokio::test]
+async fn a_send_failing_before_its_record_is_written_releases_its_inputs() {
+    let factories = CryptoFactories::default();
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(factories, connection.clone(), None).await;
+    let input = add_unspent_input(&mut alice, MicroMinotari(1_000_000)).await;
+    let (bob_address, _) = random_address().await;
+    fail_completed_transaction_inserts(&connection, false);
+
+    let result = alice
+        .transaction_service_handle
+        .send_one_sided_multi_recipient_transaction(
+            vec![(bob_address, MicroMinotari(100_000), MemoField::new_empty())],
+            UtxoSelectionCriteria::default(),
+            OutputFeatures::default(),
+            MicroMinotari(5),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(TransactionServiceError::TransactionStorageError(_))),
+        "{result:?}"
+    );
+    assert_eq!(output_status(&mut alice, &input).await.0, OutputStatus::Unspent);
+    let change = alice
+        .output_manager_service_handle
+        .get_outputs_by_query(OutputBackendQuery {
+            status: vec![OutputStatus::CancelledInbound],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(change.len(), 1);
+}
+
+/// A send that fails once its record is written leaves its outputs to the transaction's own cancellation.
+#[tokio::test]
+async fn a_send_failing_after_its_record_is_written_keeps_its_inputs_locked() {
+    let factories = CryptoFactories::default();
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(factories, connection.clone(), None).await;
+    let input = add_unspent_input(&mut alice, MicroMinotari(1_000_000)).await;
+    let (bob_address, _) = random_address().await;
+    let (carol_address, _) = random_address().await;
+    fail_completed_transaction_inserts(&connection, true);
+
+    let result = alice
+        .transaction_service_handle
+        .send_one_sided_multi_recipient_transaction(
+            vec![
+                (bob_address, MicroMinotari(100_000), MemoField::new_empty()),
+                (carol_address, MicroMinotari(100_000), MemoField::new_empty()),
+            ],
+            UtxoSelectionCriteria::default(),
+            OutputFeatures::default(),
+            MicroMinotari(5),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(TransactionServiceError::TransactionStorageError(_))),
+        "{result:?}"
+    );
+    let completed = alice
+        .transaction_service_handle
+        .get_completed_transactions(None, None, None, 0)
+        .await
+        .unwrap();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(
+        output_status(&mut alice, &input).await,
+        (OutputStatus::EncumberedToBeSpent, Some(completed[0].tx_id))
+    );
+    assert_eq!(change_statuses(&mut alice, completed[0].tx_id).await, vec![
+        OutputStatus::EncumberedToBeReceived
+    ]);
+}
+
+/// An offline payload that fails after its inputs were locked, here because its lifetime is over the maximum, releases
+/// them.
+#[tokio::test]
+async fn a_payload_failing_after_its_lock_releases_its_inputs() {
+    let factories = CryptoFactories::default();
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(factories, connection, None).await;
+    let input = add_unspent_input(&mut alice, MicroMinotari(1_000_000)).await;
+    let (bob_address, _) = random_address().await;
+
+    let result = alice
+        .transaction_service_handle
+        .prepare_one_sided_transaction_for_signing(
+            bob_address,
+            MicroMinotari(100_000),
+            UtxoSelectionCriteria::default(),
+            OutputFeatures::default(),
+            MicroMinotari(5),
+            MemoField::new_empty(),
+            Some(Duration::from_secs(8 * 24 * 60 * 60)),
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(TransactionServiceError::TransactionBuilderError(
+                TransactionBuilderError::Other(_)
+            ))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(output_status(&mut alice, &input).await, (OutputStatus::Unspent, None));
+}
+
+/// A replacement that fails after its confirm keeps the inputs it took over locked, as the original may still be mined.
+#[tokio::test]
+async fn a_replacement_failing_after_its_confirm_keeps_the_inputs_locked() {
+    let factories = CryptoFactories::default();
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(factories, connection.clone(), None).await;
+    let (uo, tx_id) = replaceable_one_sided_transaction(&mut alice).await;
+    fail_completed_transaction_inserts(&connection, false);
+
+    let result = alice
+        .transaction_service_handle
+        .replace_by_fee(tx_id, MicroMinotari(1_000))
+        .await;
+    assert!(
+        matches!(result, Err(TransactionServiceError::TransactionStorageError(_))),
+        "{result:?}"
+    );
+    assert_eq!(
+        output_status(&mut alice, &uo).await.0,
+        OutputStatus::EncumberedToBeSpent
+    );
+}
+
+/// A pay-for-fee child that fails after its confirm does not release the parent's unmined change as `Unspent`.
+#[tokio::test]
+async fn a_pay_for_fee_child_failing_after_its_confirm_does_not_release_the_parents_change() {
+    let factories = CryptoFactories::default();
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(factories, connection.clone(), None).await;
+    add_unspent_input(&mut alice, MicroMinotari(1_000_000)).await;
+    let (bob_address, _) = random_address().await;
+    let parent_tx_id = alice
+        .transaction_service_handle
+        .send_one_sided_transaction(
+            bob_address.clone(),
+            MicroMinotari(100_000),
+            UtxoSelectionCriteria::default(),
+            OutputFeatures::default(),
+            MicroMinotari(5),
+            MemoField::new_empty(),
+        )
+        .await
+        .unwrap();
+    fail_completed_transaction_inserts(&connection, true);
+
+    let result = alice
+        .transaction_service_handle
+        .user_pay_for_fee(parent_tx_id, bob_address, MicroMinotari(1_000))
+        .await;
+    assert!(
+        matches!(result, Err(TransactionServiceError::TransactionStorageError(_))),
+        "{result:?}"
+    );
+    let change = alice
+        .output_manager_service_handle
+        .fetch_outputs_by_tx_id(parent_tx_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|o| o.received_in_tx_id == Some(parent_tx_id))
+        .collect::<Vec<_>>();
+    assert_eq!(change.len(), 1);
+    // Stuck under the unrecorded child until an output manager release can restore it (see the sweep shortcut)
+    assert_eq!(change[0].status, OutputStatus::EncumberedToBeSpent);
+    assert!(change[0].spent_in_tx_id.is_some_and(|id| id != parent_tx_id));
+}
+
+/// A burn that fails after adding its burned output keeps its inputs locked, as releasing them would leave that output
+/// counted in the balance.
+#[tokio::test]
+async fn a_burn_failing_after_adding_its_output_keeps_its_inputs_locked() {
+    let factories = CryptoFactories::default();
+    let connection = make_wallet_database_memory_connection();
+    let mut alice = setup_transaction_service_no_comms(factories, connection.clone(), None).await;
+    let input = add_unspent_input(&mut alice, MicroMinotari(1_000_000)).await;
+    fail_completed_transaction_inserts(&connection, false);
+
+    let result = alice
+        .transaction_service_handle
+        .burn_tari(
+            MicroMinotari(100_000),
+            UtxoSelectionCriteria::default(),
+            MicroMinotari(5),
+            MemoField::new_empty(),
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(TransactionServiceError::TransactionStorageError(_))),
+        "{result:?}"
+    );
+    assert_eq!(
+        output_status(&mut alice, &input).await.0,
+        OutputStatus::EncumberedToBeSpent
+    );
 }

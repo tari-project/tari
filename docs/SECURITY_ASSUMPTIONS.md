@@ -178,15 +178,27 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
 
 - **Assumption:** The base node and wallet gRPC interfaces are administrative interfaces. Whoever can connect with
   valid credentials, to the methods the operator enabled, is acting for the operator. The operator is responsible
-  for the bind address, authentication, TLS and the list of enabled methods.
+  for the bind address, authentication, TLS and the list of enabled methods. When self-signed TLS certificates are
+  generated with `create-tls-certs`, the 10-year CA signing key (`node_ca.key` or `wallet_ca.key`) is retained in the
+  application's config directory (mode `0600` on Unix) so the 2-year leaf certificates (`server.pem` / `server.key`) can be
+  renewed via `create-tls-certs --renew-leaf` before expiry (an expired `server.pem` prevents startup while
+  `grpc_tls_enabled = true`) without re-distributing the CA certificate to clients. The operator is
+  responsible for the confidentiality of the config directory.
 - **What that means:** An authenticated wallet gRPC client can spend funds, and can release the inputs locked by a
   prepared offline-signing payload with `CancelTransaction`. An authenticated base node gRPC client
-  can call every enabled method, including expensive ones.
+  can call every enabled method, including expensive ones. Loopback gRPC listeners (`127.0.0.1`, `::1`, `localhost`)
+  are exempt from the plaintext Basic authentication check and rely on local host isolation. Because the local CA
+  certificate has no name constraints, anyone who reads `node_ca.key` or `wallet_ca.key` from the config directory can
+  mint leaf certificates accepted by any client that pins `node_ca.pem` or `wallet_ca.pem`. Running
+  `create-tls-certs --renew-leaf` only rotates the leaf certificate and key (`server.pem` / `server.key`) under the same
+  CA; if the config directory or CA key is leaked, the operator must delete the CA and leaf files, run
+  `create-tls-certs` to generate a new CA, and re-distribute the new CA certificate to every client.
 - **Not covered:** Reaching a method without the configured credentials, reaching a method the operator disabled,
   and anything an unauthenticated or remote peer-to-peer party can cause through these interfaces. Read-only methods
-  the operator exposes publicly must stay bounded in cost.
+  the operator exposes publicly must stay bounded in cost. Private key files written by `create-tls-certs` must not be
+  created world- or group-readable on Unix.
 - **Where:** `applications/minotari_app_grpc`, `applications/minotari_node`, `applications/minotari_console_wallet`.
-- **Recorded:** 2026-11-17.
+- **Recorded:** 2026-11-17; updated 2026-11-27 (#8417).
 
 ### A-GRPC-02: The miner, merge-mining proxy and node MCP server trust the base node they connect to
 
@@ -228,6 +240,31 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
 - **Where:** `applications/minotari_node` (`http`, `bootstrap.rs`, `config.rs`).
 - **Recorded:** 2026-11-17, issue #7998.
 
+### A-P2PRPC-01: A peer's Busy reply is taken at its word, and RPC decode-rate limits are per node id
+
+- **Assumption:** A peer-to-peer RPC client accepts a `Busy` status that is the first reply to a request without
+  checking it, and does not ban the peer for it: an honest server sends `Busy` when its admission hook refuses a
+  request before decoding it. The base node's admission hook is a decode-bytes token bucket keyed by the requesting
+  peer's node id.
+- **What that means:** `Busy` is benign per request: a sync or discovery peer can answer some requests and decline
+  any of them, including a later one in the same sync, with `Busy`, and is only dropped for that round, without a
+  ban. A first-reply `Busy` also makes header, block and horizon sync try that peer after the others for 30 minutes;
+  it never counts towards a ban. Horizon sync keeps the outputs already synced up to its checkpoint when a peer answers
+  `Busy`, as it does on a timeout. Outputs are only verified once the set is complete, so a peer that streamed bad
+  outputs and then answers a later request with `Busy` is tried last rather than short-banned; the next attempt's final
+  check fails and restarts from height 1. A peer with many node ids gets one bucket per id; there is no global limit
+  across peers.
+- **Not covered:** A `Busy` status after the server has sent any response data for the request: the client turns it
+  into a protocol error, which is banned as before. Decode memory per request, which the decode budget and session
+  limits still bound. The bucket charges only the bytes and items admitted, or scanned for the decode budget; the
+  cost of handling a request or streaming its reply (e.g. `sync_blocks`, `sync_utxos`) and requests for unsupported
+  method ids are not charged. A handshake refusal for lack of sessions does not demote a peer, because a third party
+  can cause it. Peers running older releases decode `Busy` as an unknown status and may short-ban a node that rate
+  limits them; this is accepted.
+- **Where:** `comms/core` (`protocol/rpc`: `admission.rs`, `client`), `comms/dht` (`network_discovery`),
+  `base_layer/core` (`base_node/sync`), `applications/minotari_node` (`bootstrap.rs`).
+- **Recorded:** 2026-12-14, in the pull request that added the RPC admission hook.
+
 ### A-MCP-01: The MCP caller acts for the operator within the tools the server exposes
 
 - **Assumption:** The client of the base node and wallet MCP servers (normally an AI agent) is acting for the
@@ -248,9 +285,12 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   may have left the wallet is still charged, as is a call the wallet accepts but reports as failed, so failed or
   unconfirmed attempts can also use up the budget. The budget is held in memory and a server restart resets it. It
   only limits calls made through the MCP server: an agent or process that can reach the wallet's gRPC interface
-  directly (the MCP server does not yet authenticate to it, so it must be left open to local clients; see A-GRPC-01),
-  or that can restart the MCP server, can bypass or reset it. The node MCP server, unlike the wallet one, can
-  authenticate to its base node (Basic credentials from the environment or a password file, and TLS); see A-GRPC-02.
+  directly (with the wallet's gRPC credentials if Basic authentication is enabled; see A-GRPC-01), or that can restart
+  the MCP server, can bypass or reset it. The wallet MCP server authenticates to its wallet with Basic credentials when
+  auto-launching (using configured credentials or a per-run generated password) or when credentials are configured
+  (from the environment or a password file; with the defaults and no credentials configured, it still adopts an
+  existing unauthenticated wallet on the configured port), and the node MCP server can authenticate to its base node
+  (Basic credentials from the environment or a password file, and TLS); see A-GRPC-02.
 - **Not covered:** Reaching a control tool when control operations are disabled, calling a gRPC method the server does
   not list as a tool, passing a discovered tool arguments its input schema does not accept, moving more than the
   configured spend budget or paying more than the fee ceiling through the MCP server, and making the server use
@@ -307,6 +347,158 @@ It complements [SECURITY.md](../SECURITY.md), which describes how to report an i
   does with them.
 - **Where:** `base_layer/transaction_components` (`transaction_builder`, `multisig`), `base_layer/wallet`.
 - **Recorded:** 2026-11-25.
+
+### A-CLOCK-01: A base node's clock is within one future time limit of honest peers
+
+- **Assumption:** A base node measures the future time limit (FTL) for block timestamps from its own clock, and its
+  ban decisions for that check rely on the clock being no more than one FTL offset (540 s on mainnet) behind the
+  clocks of honest peers. Keeping the clock right is the operator's responsibility.
+- **What that means:** A block that is beyond the limit by at most one more FTL offset is put down to clock skew: it
+  is refused but not recorded as bad, a peer that relayed it once is not banned, and a sync peer that served its
+  header is banned for the short period only. A node whose clock is further behind than that refuses blocks the network
+  accepts, issues the long ban to the peers that send them, and falls out of sync until its clock is corrected.
+- **Not covered:** A peer must not be able to change a node's view of the time. A block that is refused and not
+  recorded as bad must not be resent without cost. A timestamp further ahead than the margin keeps the long ban.
+  Inside the margin the node remembers the refused hash until the timestamp is within the limit (at most one FTL
+  offset): in that time a copy from any peer is dropped before the proof of work check, reconciliation and
+  `add_block`. The memory is bounded (32 hashes, 64 senders each), and its bounds are part of this entry:
+  - Nothing is evicted. A hash is only forgotten once its timestamp is within the limit.
+  - While 32 hashes are held, a further block within the margin is not remembered. It is dropped after the
+    minimum-difficulty proof of work check, without being validated and without a ban, however often it is sent. Each
+    copy costs the node that check; a block below the minimum difficulty keeps the long ban. This includes a block
+    whose parent the node does not hold, which would otherwise have been kept as an orphan.
+  - Resends are only tracked for the first 64 senders of a hash. One of them that sends the hash a second time gets
+    the short ban. A later sender is not remembered and is never banned for resending; its copies are dropped before
+    the proof of work check like any other.
+
+  The check itself is not relaxed: a block beyond the limit on the local clock is never accepted.
+- **Where:** `base_layer/core` (`validation/header`, `base_node/comms_interface`, `base_node/sync/header_sync`),
+  `base_layer/transaction_components` (`ConsensusConstants::ftl`, `ftl_clock_skew_limit`).
+- **Recorded:** 2026-11-24, pull request #8383.
+
+### A-CONSENSUS-01: Nodes trust the pre-fork checkpoints and target caps shipped with the release
+
+- **Assumption:** On MainNet and Esmeralda, the base node accepts a chain below the derived Monero coinbase activation
+  height only if it has the block hashes listed in `base_layer/core/src/consensus/checkpoints/` (every 2,000 blocks on
+  MainNet and every 200 on Esmeralda, plus the last block below the activation height), and only if no block between
+  checkpoints has a RandomXM or Cuckaroo target above the pre-fork caps in the consensus constants. The lists and caps
+  are generated from the canonical chain by `base_layer/core/examples/generate_pre_fork_checkpoints.rs` and are
+  trusted as shipped. A node whose stored chain does not match is rewound to the last checkpoint it matches when it
+  starts.
+- **What that means:** Whoever controls the release decides which pre-fork history is valid. A wrong hash or a cap
+  below a canonical block's target would make every upgraded node reject the canonical chain, so both are checked
+  against a synced node's database, and the hashes against public nodes, before a release.
+- **Not covered:** A peer must not be able to get a chain that misses a checkpoint, or exceeds a cap between
+  checkpoints, accepted; nor get a header with no proof of work recorded as a bad block for missing a checkpoint.
+  LocalNet, Igor, StageNet and NextNet have no checkpoints and no caps, so this protection does not extend to them.
+- **Where:** `base_layer/core` (`consensus::checkpoints`, `validation::header`, `chain_storage` startup),
+  `base_layer/transaction_components` (`consensus_constants`).
+- **Recorded:** 2026-12-14.
+
+### A-IDENTITY-01: The account that runs the node, and whoever can write above the identity directory, are trusted
+
+- **Assumption:** The node and Tor identity files hold secret keys. On Unix the node only accepts an identity file that
+  is a regular file, owned by the process's effective user or by root, with no other hard link and no group or other
+  permissions. A symlink is followed: the checks apply to its target, and saves write next to the target so the link
+  stays. A process running as root accepts an identity file of any owner, and rewriting it keeps that owner. A process that writes the identity (the node, not
+  `minotari_peer_sync`) makes a directory holding it that is owned by that user owner-only (0700, keeping any setgid or
+  sticky bit where the OS allows), including an operator-chosen shared directory such as `$HOME`; if the directory was
+  writable by group or other it logs a louder warning asking the operator to verify the identity. A directory that is
+  not tightened (owned by root, on a fixed-mode filesystem, or loaded by a process that does not write the identity) is
+  accepted if it is owned by that user or root (any owner when running as root) and not writable by group or other.
+  One that stays writable, or is owned by another non-root user, only gets a warning, so existing shared setups keep
+  starting. Saving an identity is refused when the new file's reported mode is not
+  owner-only after it is set to 0600. Every account that runs as that user, and every account that can rename or replace
+  the directories above the identity directory, is trusted. On Windows none of this is checked: the node logs a warning
+  and relies on the operator's file ACLs.
+- **What that means:** Another process running as the same user, or one that can swap an ancestor directory, can read
+  or replace the identity. So can another user who can write the identity directory, or a directory that a symlink to
+  the identity passes through: the node only warns about such a directory. A node running as root trusts the
+  identity files and directory of whichever user owns them. Running several applications as one user (as the Docker image does with uid 1000) puts
+  them all inside this boundary. On Windows any account the ACLs allow can read or replace the identity. The Unix
+  checks look only at the owner and mode bits: on macOS, extended ACLs (for example inherited from an ancestor
+  directory) are not checked and can give other users access despite 0600/0700 modes, so the base path must not be
+  under a directory with inheritable ACLs. Linux POSIX ACLs show up in the group bits through the mask, so such a
+  file is refused and such a directory is tightened. When a root-owned or fixed-mode directory is accepted, other
+  users can still list it and, on platforms without hard-link protection (macOS, BSD), hard-link the file, which
+  makes startup refuse it (`HardLinked`). On network or fixed-mode filesystems (NFS with AUTH_SYS, CIFS, sshfs and
+  other FUSE mounts, 9p/virtiofs) the owner and mode the node checks come from the server or mount options, not from
+  a check the node can trust, so anyone with server-side access to the share is trusted too. Changes other users
+  made to a previously writable directory before the first start that tightened it are not detected; the warning
+  asks the operator to verify the identity files in it (the node id and onion service id are logged on load).
+- **Not covered:** On Unix, another non-root user who cannot write the identity directory, or any directory a symlink
+  to the identity passes through, must not be able to read the identity, make the node load an identity they chose,
+  or make it truncate or replace some other file.
+- **Where:** `applications/minotari_app_utilities` (`identity_management`), `applications/minotari_node`,
+  `applications/minotari_peer_sync`.
+- **Recorded:** 2026-12-14.
+
+### A-TOR-01: The Tor control port the node is configured with is the operator's Tor
+
+- **Assumption:** The Tor control server at `tor.control_address` is the operator's own Tor, normally reached over
+  loopback TCP. (`/unix` addresses pass the loopback check, but the control client cannot dial them yet.) The node
+  sends it `ADD_ONION` with the onion service private key in plaintext and, at startup, takes the SOCKS address from
+  it. Whenever the control address is not loopback (for example Tor in a separate container), the operator also
+  vouches for the network path to it: such addresses are allowed by default and log a warning at startup, and
+  `tor.allow_non_loopback_control_address = false` refuses them. The node only authenticates the server with
+  SAFECOOKIE against a cookie the server cannot choose: `cookie=@<path>` or `cookie=<hex>`.
+- **What that means:** In every other mode, whoever answers on the control port is trusted: password authentication
+  (including the libtor default on unix, a password on a loopback TCP port that is probed and then bound, so another
+  process can take the port in between), `none`, and the first contact under `auto`. That party learns the onion
+  private key, can supply the SOCKS address at startup, and on a first run (no persisted Tor identity) the key it
+  generates through `ADD_ONION` is the one the node persists. `auto` is trust on first use at every process start,
+  because the pinned method is held in memory only. A pinned `none` (configured, or `auto` detecting `NULL`) also
+  trusts whoever answers on every reconnect: the node sends a bare `AUTHENTICATE` and then `ADD_ONION` with the
+  persisted key. Even with the cookie path checks below, a process holding the port can name the legitimate cookie of
+  another Tor instance that the node user can read and relay the SAFECOOKIE exchange to that Tor, since SAFECOOKIE has
+  no channel binding. The same relay works against an explicit `cookie=@<path>` if the real Tor is reachable on
+  another control endpoint at the same time. Operators who need the server authenticated should set `cookie=@<path>`
+  and make sure the configured control port is the only one the matching Tor exposes. On Windows only the cookie path
+  as given is checked: there are no directory checks and intermediate directory symlinks are followed, so Windows
+  operators who need this should also set `cookie=@<path>`. Moving libtor to a unix-socket control port with cookie
+  authentication is a known follow-up; it also needs the control client to support unix sockets.
+- **Not covered:** Cookie bytes are never sent over the control connection: cookie authentication is SAFECOOKIE only,
+  and a server whose `SERVERHASH` does not prove it knows the cookie is refused before `AUTHENTICATE`. `auto` does
+  not fall back to plain `COOKIE` or `HASHEDPASSWORD`, and reads a server-named cookie file only if the path is
+  absolute (not a Windows UNC or device path), is not a symlink, is named `control_auth_cookie` or
+  `control.authcookie`, and is a regular file of exactly 32 bytes. On unix the path is canonicalised and the canonical
+  path is what is read and pinned, so a later change to an intermediate symlink cannot redirect it. The cookie's
+  directory must not be writable by group or others, and every ancestor directory must be owned by root or by the
+  cookie file's owner and may be writable by group or others only if it is sticky (like `/tmp`). After the first
+  successful authentication the detected method is pinned; when it is SAFECOOKIE, a process that takes over the port
+  after a Tor restart cannot make the node re-detect, read a new path or send `ADD_ONION` to it. Startup gives up if
+  the control port does not complete authentication within 60 seconds. Control-port replies are bounded: 64 KiB per
+  line and 1 MiB per reply, whether a `250+` body or a run of `250-` lines, with every line (empty ones included)
+  charged a fixed overhead. A reply over the limit drops the connection. At most 4 replies are queued for the client
+  (reading pauses when the queue is full), and events keep only a short name, so one connection holds a few MiB of
+  reply data at most (the queued replies, one being assembled and the one the client is reading) and the server
+  cannot exhaust memory before it is authenticated. Malformed lines are logged truncated. Credentials and onion keys
+  are redacted from trace logs. A control password containing CR or LF is rejected, so it cannot inject control
+  commands.
+- **Where:** `comms/core/src/tor`, `base_layer/p2p` (`tor_authentication.rs`, `transport.rs`, `initialization.rs`),
+  `infrastructure/libtor`.
+- **Recorded:** 2026-12-14, in the pull request that added SAFECOOKIE and pinned Tor control authentication.
+
+### A-SIDECHAIN-01: A sidechain id proof shows knowledge of the sidechain key, not consent to one output
+
+- **Assumption:** The knowledge proof in a sidechain feature's `SideChainId` shows that whoever made it knew the
+  sidechain private key, for that feature's message: the validator node public key for a registration or exit, the
+  claim public key for a burn, and the template's signature message for a template registration. For registrations,
+  exits and template registrations the proof is also bound to the feature type and the network. Base layer consensus
+  checks only that. Sidechains that need consent to a particular output are trusted to check it themselves.
+- **What that means:** A proof can be copied, unchanged, onto another output with the same feature type, network and
+  message: a new registration or exit by the same validator node key, or a new burn to the same claim key. In this
+  release a burn's proof is the legacy form, a Schnorr signature over the claim public key bytes that is bound to
+  neither the feature type nor the network. Any legacy-format proof over the same key bytes therefore verifies on a
+  burn, as it did before the bound proof was introduced: for example an old-format registration or exit proof for a
+  validator node key equal to the burn's claim key, or a burn proof from another network. Burns move to the bound
+  proof at a scheduled fork, because nodes of earlier releases reject it.
+- **Not covered:** For registrations, exits and template registrations: a proof made for one feature type verifying
+  for another, a proof verifying on a network it was not made for, or a legacy-format proof being accepted. For all
+  feature types: anyone without the sidechain private key producing a proof that verifies.
+- **Where:** `base_layer/transaction_components` (`side_chain/sidechain_feature.rs`, `output_features.rs`,
+  `validation/aggregate_body`).
+- **Recorded:** 2026-12-15.
 
 ## Withdrawn entries
 

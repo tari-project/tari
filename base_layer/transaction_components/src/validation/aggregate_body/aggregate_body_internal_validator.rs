@@ -46,6 +46,7 @@ use crate::{
     transaction_components::{
         KernelSum,
         SideChainFeature,
+        SideChainFeatureData,
         TransactionError,
         TransactionInput,
         TransactionKernel,
@@ -597,7 +598,7 @@ fn check_sidechain_features(
     let Some(sidechain_feature) = output.features.sidechain_feature.as_ref() else {
         return Ok(());
     };
-    check_sidechain_id_proof_of_knowledge(sidechain_feature)?;
+    check_sidechain_id_proof_of_knowledge(sidechain_feature, network)?;
     check_validator_node_registration_utxo(constants, output, sidechain_feature, network)?;
     check_template_registration_utxo(sidechain_feature)?;
     check_validator_node_exit_utxo(sidechain_feature, network)?;
@@ -606,8 +607,13 @@ fn check_sidechain_features(
 }
 fn check_sidechain_id_proof_of_knowledge(
     sidechain_feature: &SideChainFeature,
+    network: Network,
 ) -> Result<(), AggregatedBodyValidationError> {
-    if !sidechain_feature.is_sidechain_id_valid() {
+    if !sidechain_feature.is_sidechain_id_valid(network.as_byte()) {
+        // Burns keep the legacy proof, which every version accepts, so the mempool bans for a burn's failed proof
+        if matches!(sidechain_feature.data, SideChainFeatureData::ConfidentialOutput(_)) {
+            return Err(AggregatedBodyValidationError::BurnInvalidSidechainIdKnowledgeProof);
+        }
         return Err(AggregatedBodyValidationError::ValidatorNodeInvalidSidechainIdKnowledgeProof);
     }
 
@@ -636,6 +642,12 @@ fn check_validator_node_registration_utxo(
         return Err(AggregatedBodyValidationError::ValidatorNodeRegistrationMinLockHeight {
             min: consensus_constants.validator_node_registration_min_lock_height(),
             actual: utxo.features.maturity,
+        });
+    }
+    if reg.min_epoch() > reg.max_epoch() {
+        return Err(AggregatedBodyValidationError::ValidatorNodeRegistrationEpochRange {
+            min_epoch: reg.min_epoch(),
+            max_epoch: reg.max_epoch(),
         });
     }
 
@@ -1170,6 +1182,351 @@ mod test {
                 }),
                 "{err}"
             );
+        }
+    }
+
+    mod covenant_byte_work {
+        use std::time::Instant;
+
+        use blake2::Blake2b;
+        use digest::{Digest, consts::U32};
+        use tari_common_types::types::FixedHash;
+        use tari_crypto::hashing::DomainSeparation;
+
+        use super::{covenants::input_with_covenant, *};
+        use crate::transaction_components::covenants::{
+            BaseLayerCovenantsDomain,
+            COVENANTS_FIELD_HASHER_LABEL,
+            CovenantToken,
+            OutputField,
+            test::covenant_encoded_4096,
+        };
+
+        const COVENANT_FIELD_BYTES: usize = 4096;
+
+        /// A body of `inputs` inputs, each with a `fields_hashed_eq` covenant over `fields` copies of the covenant
+        /// field, and `outputs` outputs that each carry a 4096 byte covenant field and satisfy it
+        fn hashing_body(inputs: usize, outputs: usize, fields: usize, key_manager: &KeyManager) -> AggregateBody {
+            let mut output = super::covenants::outputs(1, key_manager).remove(0);
+            output.covenant = covenant_encoded_4096();
+            let encoded = borsh::to_vec(&output.covenant).unwrap();
+            assert_eq!(encoded.len(), COVENANT_FIELD_BYTES);
+            let mut hasher = Blake2b::<U32>::default();
+            BaseLayerCovenantsDomain::add_domain_separation_tag(&mut hasher, COVENANTS_FIELD_HASHER_LABEL);
+            for _ in 0..fields {
+                hasher.update(&encoded);
+            }
+            let hash = FixedHash::try_from(hasher.finalize().as_slice()).unwrap();
+            let covenant = Covenant::from_tokens(&[
+                CovenantToken::fields_hashed_eq(),
+                CovenantToken::fields(vec![OutputField::Covenant; fields]),
+                CovenantToken::hash(hash),
+            ])
+            .unwrap();
+            AggregateBody::new_sorted_unchecked(
+                vec![input_with_covenant(covenant); inputs],
+                vec![output; outputs],
+                Vec::new(),
+            )
+        }
+
+        #[test]
+        #[allow(clippy::arithmetic_side_effects)]
+        fn hashing_more_than_the_work_limit_in_bytes_fails() {
+            let key_manager = KeyManager::new_random().unwrap();
+            let outputs = 100;
+            // 3 tokens, the initial set, the filter and 64 units for hashing each output's covenant field
+            let per_input = 3 + outputs + 1 + 64 * outputs;
+            let max_inputs = usize::try_from(MAX_COVENANT_WORK_PER_BODY).unwrap() / per_input;
+            let bytes_hashed = |inputs: usize| inputs * outputs * COVENANT_FIELD_BYTES;
+            let limit_in_bytes = usize::try_from(MAX_COVENANT_WORK_PER_BODY).unwrap() * 64;
+
+            assert!(bytes_hashed(max_inputs) < limit_in_bytes);
+            validate_covenants(&hashing_body(max_inputs, outputs, 1, &key_manager), 0).unwrap();
+
+            // The per-output and per-token units reach the limit a little before 250_000 * 64 bytes are hashed
+            let over_limit_inputs = (limit_in_bytes / (outputs * COVENANT_FIELD_BYTES)) + 1;
+            assert!(bytes_hashed(over_limit_inputs) > limit_in_bytes);
+            for inputs in [max_inputs + 1, over_limit_inputs] {
+                let err = validate_covenants(&hashing_body(inputs, outputs, 1, &key_manager), 0).unwrap_err();
+                assert!(
+                    matches!(err, AggregatedBodyValidationError::CovenantWorkLimitExceeded { limit } if limit == MAX_COVENANT_WORK_PER_BODY),
+                    "{err}"
+                );
+            }
+        }
+
+        /// Worst case covenant evaluation time per body, under the old (per field) and the new (per 64 bytes) charge.
+        /// Run with `cargo test --release -p tari_transaction_components --lib worst_case_covenant_evaluation_time --
+        /// --ignored --nocapture`.
+        #[test]
+        #[ignore]
+        #[allow(clippy::arithmetic_side_effects)]
+        fn worst_case_covenant_evaluation_time() {
+            let key_manager = KeyManager::new_random().unwrap();
+            // A 4096 byte covenant field makes an output weigh 53 + 4096 / 16 = 309 grams, so a block holds about 400
+            let outputs = 400;
+            let time = |body: &AggregateBody, limit: u64| {
+                let start = Instant::now();
+                let result = validate_covenants_with_limit(body, 0, limit);
+                (start.elapsed(), result)
+            };
+
+            // Old charge: fields_hashed_eq cost one unit per field per output, so ten copies of the largest field
+            // cost 10 units per output, plus the initial set, the tokens and the filter
+            let old_per_input = 3 + outputs + 1 + 10 * outputs;
+            let old_inputs = usize::try_from(MAX_COVENANT_WORK_PER_BODY).unwrap() / old_per_input;
+            let old_worst = hashing_body(old_inputs, outputs, 10, &key_manager);
+            let (elapsed, result) = time(&old_worst, u64::MAX);
+            result.unwrap();
+            println!(
+                "old charge, worst case that fit the budget: {old_inputs} inputs x {outputs} outputs, {} MB hashed in \
+                 {elapsed:?}",
+                old_inputs * outputs * 10 * COVENANT_FIELD_BYTES / 1_000_000
+            );
+            let (elapsed, result) = time(&old_worst, MAX_COVENANT_WORK_PER_BODY);
+            assert!(result.is_err());
+            println!("new charge, the same body is rejected in {elapsed:?}");
+
+            // New charge: one copy of the largest field costs 64 units per output, plus the initial set
+            let new_per_input = 3 + outputs + 1 + 64 * outputs;
+            let new_inputs = usize::try_from(MAX_COVENANT_WORK_PER_BODY).unwrap() / new_per_input;
+            let new_worst = hashing_body(new_inputs, outputs, 1, &key_manager);
+            let (elapsed, result) = time(&new_worst, MAX_COVENANT_WORK_PER_BODY);
+            result.unwrap();
+            println!(
+                "new charge, worst case that fits the budget: {new_inputs} inputs x {outputs} outputs, {} MB hashed \
+                 in {elapsed:?}",
+                new_inputs * outputs * COVENANT_FIELD_BYTES / 1_000_000
+            );
+        }
+    }
+
+    mod sidechain_id {
+        use tari_common_types::{
+            epoch::VnEpoch,
+            types::{CompressedSignature, UncompressedSignature},
+        };
+
+        use super::*;
+        use crate::transaction_components::{
+            BuildInfo,
+            CodeTemplateRegistration,
+            OutputType,
+            SideChainId,
+            TemplateType,
+            ValidatorNodeSignature,
+        };
+
+        const NETWORK: Network = Network::LocalNet;
+
+        fn template_registration() -> CodeTemplateRegistration {
+            let (author_key, author_public_key) = CompressedPublicKey::random_keypair(&mut rand::rng());
+            let (nonce, public_nonce) = CompressedPublicKey::random_keypair(&mut rand::rng());
+            let mut registration = CodeTemplateRegistration {
+                author_public_key,
+                author_signature: CompressedSignature::default(),
+                template_name: "t".try_into().unwrap(),
+                template_version: 0,
+                template_type: TemplateType::Wasm { abi_version: 0 },
+                build_info: BuildInfo {
+                    repo_url: "u".try_into().unwrap(),
+                    commit_hash: Default::default(),
+                },
+                binary_sha: Default::default(),
+                binary_url: "u".try_into().unwrap(),
+            };
+            let message = registration.create_signature_message(&public_nonce);
+            let signature = UncompressedSignature::sign_raw_uniform(&author_key, nonce, &message).unwrap();
+            registration.author_signature = CompressedSignature::new_from_schnorr(signature);
+            registration
+        }
+
+        /// Features from each of the four sidechain id signing sites, with a sidechain id for `sidechain_key`
+        fn features_from_every_signing_site(sidechain_key: &PrivateKey) -> Vec<OutputFeatures> {
+            let network = NETWORK.as_byte();
+            let sidechain_pk = CompressedPublicKey::from_secret_key(sidechain_key);
+            let vn_key = PrivateKey::random(&mut rand::rng());
+            let claim = CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng()));
+            let registration = ValidatorNodeSignature::sign_for_registration(
+                &vn_key,
+                network,
+                Some(&sidechain_pk),
+                &claim,
+                VnEpoch(0),
+                VnEpoch(10),
+            );
+            let exit =
+                ValidatorNodeSignature::sign_for_exit(&vn_key, network, Some(&sidechain_pk), VnEpoch(0), VnEpoch(10));
+            let template = SideChainFeatureData::CodeTemplateRegistration(template_registration());
+            vec![
+                OutputFeatures::create_burn_confidential_output(claim.clone(), Some(sidechain_key)),
+                OutputFeatures::for_validator_node_registration(
+                    registration,
+                    claim,
+                    Some(sidechain_key),
+                    network,
+                    VnEpoch(0),
+                    VnEpoch(10),
+                ),
+                OutputFeatures::for_validator_node_exit(exit, Some(sidechain_key), network, VnEpoch(0), VnEpoch(10)),
+                OutputFeatures {
+                    output_type: OutputType::CodeTemplateRegistration,
+                    sidechain_feature: Some(SideChainFeature {
+                        sidechain_id: Some(SideChainId::sign(sidechain_key, network, &template)),
+                        data: template,
+                    }),
+                    ..Default::default()
+                },
+            ]
+        }
+
+        fn output(features: &OutputFeatures, key_manager: &KeyManager) -> TransactionOutput {
+            let promise = MicroMinotari(1000);
+            test_helpers::create_utxo(
+                promise,
+                key_manager,
+                features,
+                &script!(Nop).unwrap(),
+                &Covenant::default(),
+                promise,
+            )
+            .0
+        }
+
+        fn validate(
+            features: &OutputFeatures,
+            network: Network,
+            key_manager: &KeyManager,
+        ) -> Result<(), AggregatedBodyValidationError> {
+            let constants = test_helpers::create_consensus_constants(0);
+            let output = output(features, key_manager);
+            // No network permits code template registration outputs, so only their sidechain features can be checked
+            if features.output_type == OutputType::CodeTemplateRegistration {
+                check_sidechain_features(&constants, &output, network)
+            } else {
+                validate_individual_output(&output, &constants, network)
+            }
+        }
+
+        #[test]
+        fn every_signing_site_produces_a_valid_sidechain_id() {
+            let key_manager = KeyManager::new_random().unwrap();
+            let sidechain_key = PrivateKey::random(&mut rand::rng());
+            for features in features_from_every_signing_site(&sidechain_key) {
+                validate(&features, NETWORK, &key_manager)
+                    .unwrap_or_else(|e| panic!("{:?}: {e}", features.output_type));
+                // Burns are created with the legacy proof, which is not bound to a network
+                if features.output_type == OutputType::Burn {
+                    validate(&features, Network::Igor, &key_manager).unwrap();
+                    continue;
+                }
+                let err = validate(&features, Network::Igor, &key_manager).unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        AggregatedBodyValidationError::ValidatorNodeInvalidSidechainIdKnowledgeProof
+                    ),
+                    "{:?}: {err}",
+                    features.output_type
+                );
+            }
+        }
+
+        #[test]
+        fn a_registration_with_its_min_epoch_after_its_max_epoch_is_rejected() {
+            let key_manager = KeyManager::new_random().unwrap();
+            let vn_key = PrivateKey::random(&mut rand::rng());
+            let claim = CompressedPublicKey::from_secret_key(&vn_key);
+            let registration = |min_epoch| {
+                let signature = ValidatorNodeSignature::sign_for_registration(
+                    &vn_key,
+                    NETWORK.as_byte(),
+                    None,
+                    &claim,
+                    min_epoch,
+                    VnEpoch(10),
+                );
+                OutputFeatures::for_validator_node_registration(
+                    signature,
+                    claim.clone(),
+                    None,
+                    NETWORK.as_byte(),
+                    min_epoch,
+                    VnEpoch(10),
+                )
+            };
+            validate(&registration(VnEpoch(10)), NETWORK, &key_manager).unwrap();
+            let err = validate(&registration(VnEpoch(11)), NETWORK, &key_manager).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    AggregatedBodyValidationError::ValidatorNodeRegistrationEpochRange {
+                        min_epoch: VnEpoch(11),
+                        max_epoch: VnEpoch(10)
+                    }
+                ),
+                "{err}"
+            );
+        }
+
+        #[test]
+        fn a_bound_burn_proof_is_rejected() {
+            let key_manager = KeyManager::new_random().unwrap();
+            let (sidechain_key, sidechain_public_key) = CompressedPublicKey::random_keypair(&mut rand::rng());
+            let claim = CompressedPublicKey::from_secret_key(&PrivateKey::random(&mut rand::rng()));
+            let mut features = OutputFeatures::create_burn_confidential_output(claim, None);
+            let sidechain_feature = features.sidechain_feature.as_mut().unwrap();
+            let (nonce, public_nonce) = CompressedPublicKey::random_keypair(&mut rand::rng());
+            let challenge =
+                sidechain_feature
+                    .data
+                    .sidechain_id_challenge(NETWORK.as_byte(), &sidechain_public_key, &public_nonce);
+            let proof = UncompressedSignature::sign_raw_uniform(&sidechain_key, nonce, &challenge).unwrap();
+            sidechain_feature.sidechain_id = Some(SideChainId::new(
+                sidechain_public_key,
+                CompressedSignature::new_from_schnorr(proof),
+            ));
+            let err = validate(&features, NETWORK, &key_manager).unwrap_err();
+            assert!(
+                matches!(err, AggregatedBodyValidationError::BurnInvalidSidechainIdKnowledgeProof),
+                "{err}"
+            );
+        }
+
+        /// Burns keep the old proof
+        #[test]
+        fn an_old_format_sidechain_id_proof_is_rejected_except_for_burns() {
+            let key_manager = KeyManager::new_random().unwrap();
+            let sidechain_key = PrivateKey::random(&mut rand::rng());
+            for mut features in features_from_every_signing_site(&sidechain_key) {
+                let sidechain_feature = features.sidechain_feature.as_mut().unwrap();
+                // The old proof was a plain Schnorr signature over the feature message
+                let message = match &sidechain_feature.data {
+                    SideChainFeatureData::ValidatorNodeRegistration(reg) => reg.sidechain_id_message().to_vec(),
+                    SideChainFeatureData::CodeTemplateRegistration(reg) => reg.sidechain_id_message().to_vec(),
+                    SideChainFeatureData::ConfidentialOutput(output) => output.sidechain_id_message().to_vec(),
+                    SideChainFeatureData::ValidatorNodeExit(exit) => exit.sidechain_id_message().to_vec(),
+                };
+                let proof = UncompressedSignature::sign(&sidechain_key, &message, &mut rand::rng()).unwrap();
+                sidechain_feature.sidechain_id = Some(SideChainId::new(
+                    CompressedPublicKey::from_secret_key(&sidechain_key),
+                    CompressedSignature::new_from_schnorr(proof),
+                ));
+                if features.output_type == OutputType::Burn {
+                    validate(&features, NETWORK, &key_manager).unwrap();
+                    continue;
+                }
+                let err = validate(&features, NETWORK, &key_manager).unwrap_err();
+                assert!(
+                    matches!(
+                        err,
+                        AggregatedBodyValidationError::ValidatorNodeInvalidSidechainIdKnowledgeProof
+                    ),
+                    "{:?}: {err}",
+                    features.output_type
+                );
+            }
         }
     }
 

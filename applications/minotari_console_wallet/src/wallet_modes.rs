@@ -282,6 +282,17 @@ pub fn tui_mode(handle: Handle, config: &WalletConfig, mut wallet: WalletSqlite)
         #[cfg(feature = "grpc")]
         if let Some(address) = config.grpc_address.clone() {
             warn_if_payload_key_without_grpc_auth(&config.grpc_authentication, &wallet);
+            if let Some(warning) = minotari_app_grpc::tls::validate_grpc_auth_transport(
+                &address,
+                config.grpc_tls_enabled,
+                &config.grpc_authentication,
+                config.grpc_require_secure_auth,
+            )
+            .map_err(|e| ExitError::new(ExitCode::ConfigError, e))?
+            {
+                warn!(target: LOG_TARGET, "{warning}");
+                eprintln!("WARNING: {warning}");
+            }
             let grpc = WalletGrpcServer::new_with_allow_methods(
                 wallet.clone(),
                 config.grpc_server_allow_methods.as_slice().to_vec(),
@@ -442,6 +453,17 @@ pub fn grpc_mode(
                 config.grpc_server_allow_methods.as_slice().to_vec(),
             );
             let auth = config.grpc_authentication.clone();
+            if let Some(warning) = minotari_app_grpc::tls::validate_grpc_auth_transport(
+                &address,
+                config.grpc_tls_enabled,
+                &auth,
+                config.grpc_require_secure_auth,
+            )
+            .map_err(|e| ExitError::new(ExitCode::ConfigError, e))?
+            {
+                warn!(target: LOG_TARGET, "{warning}");
+                eprintln!("WARNING: {warning}");
+            }
 
             let mut tls_identity = None;
             if config.grpc_tls_enabled {
@@ -517,6 +539,11 @@ async fn run_grpc(
     };
 
     let listener = bind_grpc_listener(address).map_err(|e| format!("Unable to bind gRPC server to {address}: {e}"))?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|e| format!("Unable to determine local gRPC listener address: {e}"))?;
+    info!(target: LOG_TARGET, "GRPC server listening on {local_addr}");
+    println!("Minotari Console Wallet gRPC listening on {local_addr}");
     // Stop serving as soon as shutdown is signalled. `Wallet::wait_until_shutdown` waits for every wallet handle to be
     // dropped, including the gRPC service's own, which are only released once the server's connections are closed.
     let serve_result = serve_with_shutdown_grace(
@@ -687,7 +714,7 @@ mod test {
                 CliCommands::FinaliseShaAtomicSwap(_) => {},
                 CliCommands::ClaimShaAtomicSwapRefund(_) => {},
                 CliCommands::RegisterValidatorNode(_) => {},
-                CliCommands::CreateTlsCerts => {},
+                CliCommands::CreateTlsCerts(_) => {},
                 CliCommands::PreMineSpendBackupUtxo(_) => {},
                 CliCommands::Sync(_) => {},
                 CliCommands::ExportViewKeyAndSpendKey(_) => {},

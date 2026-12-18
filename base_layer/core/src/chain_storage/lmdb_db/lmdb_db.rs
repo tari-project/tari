@@ -4594,9 +4594,9 @@ impl BlockchainBackend for LMDBDatabase {
         Ok(())
     }
 
-    fn fetch_monero_seed_first_seen_height(&self, seed: &[u8]) -> Result<u64, ChainStorageError> {
+    fn fetch_monero_seed_height(&self, seed: &[u8]) -> Result<Option<u64>, ChainStorageError> {
         let txn = self.read_transaction()?;
-        Ok(lmdb_get(&txn, &self.monero_seed_height_db, seed)?.unwrap_or(0))
+        lmdb_get(&txn, &self.monero_seed_height_db, seed)
     }
 
     fn fetch_horizon_data(&self) -> Result<Option<HorizonData>, ChainStorageError> {

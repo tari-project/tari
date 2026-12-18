@@ -22,6 +22,8 @@
 
 pub(crate) mod chain_strength_comparer;
 
+pub mod checkpoints;
+
 mod base_node_consensus_manager;
 
 pub use base_node_consensus_manager::{

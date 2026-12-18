@@ -25,7 +25,7 @@
 #![allow(dead_code, unused)]
 use std::{
     fs,
-    io,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
@@ -71,7 +71,7 @@ use tari_transaction_key_manager::legacy_key_manager::wallet_types::{LegacyWalle
 use tari_utilities::{ByteArray, SafePassword, encoding::MBase58, hex::Hex};
 use zxcvbn::zxcvbn;
 
-use crate::{ApplicationConfig, cli::Cli, wallet_modes::WalletMode};
+use crate::{ApplicationConfig, cli::Cli, utils::secret_file::create_owner_only, wallet_modes::WalletMode};
 
 pub const LOG_TARGET: &str = "wallet::console_wallet::init";
 const TARI_WALLET_PASSWORD: &str = "MINOTARI_WALLET_PASSWORD";
@@ -353,12 +353,14 @@ pub async fn init_wallet(
             ));
         }
         let seed_words = wallet.get_seed_words(&MnemonicLanguage::English)?.join(" ");
-        let _result = fs::write(file_name, seed_words.reveal()).map_err(|e| {
-            ExitError::new(
-                ExitCode::WalletError,
-                format!("Problem writing seed words to file: {e}"),
-            )
-        });
+        create_owner_only(&file_name)
+            .and_then(|mut file| file.write_all(seed_words.reveal().as_bytes()))
+            .map_err(|e| {
+                ExitError::new(
+                    ExitCode::WalletError,
+                    format!("Problem writing seed words to file: {e}"),
+                )
+            })?;
     };
 
     Ok(wallet)

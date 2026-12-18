@@ -19,6 +19,7 @@
 //  SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
 //  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 //  USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+mod bounded_decode;
 mod error;
 pub use error::MergeMineError;
 
@@ -32,7 +33,7 @@ pub use helpers::{
     extract_aux_merkle_root_from_block,
     insert_aux_chain_mr_and_info_into_block,
     monero_randomx_difficulty,
-    monero_randomx_difficulty_at_rules_height,
+    monero_randomx_difficulty_with_vm,
     serialize_monero_block_to_hex,
     tari_randomx_difficulty,
     verify_header,
