@@ -1760,11 +1760,13 @@ impl TransactionBackend for TransactionServiceSqliteDatabase {
                     )
                     .set(completed_transactions::status.eq(confirmed_locked as i32))
                     .execute(conn)?;
-                // A NULL lock_height means no lock.
+                // A NULL lock_height means no lock. Rows whose mined data was cleared for revalidation wait for the
+                // validation protocols to set their status.
                 let to_unlock = || {
                     completed_transactions::status
                         .eq(confirmed_locked as i32)
                         .and(completed_transactions::cancelled.is_null())
+                        .and(completed_transactions::mined_height.is_not_null())
                         .and(
                             completed_transactions::lock_height
                                 .is_null()
@@ -5135,7 +5137,7 @@ mod test {
     }
 
     #[test]
-    fn check_lock_height_status_skips_cancelled_and_keeps_negative_lock_height_locked() {
+    fn check_lock_height_status_skips_cancelled_and_unmined_and_keeps_negative_lock_height_locked() {
         let temp_dir = tempdir().unwrap();
         let connection = single_connection_wallet_db(temp_dir.path());
         let cipher = random_cipher();
@@ -5161,6 +5163,12 @@ mod test {
         cancelled_confirmed.cancelled = Some(TxCancellationReason::UserCancelled);
         commit_completed(&connection, &cipher, cancelled_confirmed);
 
+        let mut unverified = mined_tx(5, 10);
+        unverified.status = LegacyTransactionStatus::OneSidedConfirmedLocked;
+        unverified.mined_height = None;
+        unverified.mined_in_block = None;
+        commit_completed(&connection, &cipher, unverified);
+
         let db = TransactionServiceSqliteDatabase::new(connection, cipher);
         // A NULL lock_height counts as no lock, so the first pass confirms it.
         assert_eq!(db.check_lock_height_status(0).unwrap(), (1, vec![2u64.into()]));
@@ -5175,6 +5183,10 @@ mod test {
                 LegacyTransactionStatus::MinedConfirmedLocked
             );
             assert_eq!(fetch_completed(&db, 4).status, LegacyTransactionStatus::MinedConfirmed);
+            assert_eq!(
+                fetch_completed(&db, 5).status,
+                LegacyTransactionStatus::OneSidedConfirmedLocked
+            );
             assert_eq!(
                 fetch_completed(&db, 2).status,
                 LegacyTransactionStatus::CoinbaseConfirmed

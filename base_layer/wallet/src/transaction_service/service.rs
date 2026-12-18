@@ -339,11 +339,15 @@ where
 
         debug!(target: LOG_TARGET, "Transaction Service started");
 
-        // On startup, lock or unlock confirmed transactions against the last known tip
-        let last_tip = self.db.get_last_scanned_height().unwrap_or(None).unwrap_or(0);
-        match self.db.check_lock_height_status(last_tip) {
-            Ok(_) => self.last_lock_height_check_tip = Some(last_tip),
-            Err(e) => warn!(target: LOG_TARGET, "Failed to check lock height status on startup: {e}"),
+        // On startup, lock or unlock confirmed transactions against the last scanned height. Without one there is no
+        // tip to compare against, so wait for the base node.
+        match self.db.get_last_scanned_height() {
+            Ok(Some(last_tip)) => match self.db.check_lock_height_status(last_tip) {
+                Ok(_) => self.last_lock_height_check_tip = Some(last_tip),
+                Err(e) => warn!(target: LOG_TARGET, "Failed to check lock height status on startup: {e}"),
+            },
+            Ok(None) => debug!(target: LOG_TARGET, "No scanned height, skipping the startup lock height check"),
+            Err(e) => warn!(target: LOG_TARGET, "Failed to read the last scanned height on startup: {e}"),
         }
 
         loop {

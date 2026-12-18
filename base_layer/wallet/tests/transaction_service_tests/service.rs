@@ -2514,6 +2514,40 @@ async fn test_htlc_send_uses_cached_chain_metadata_and_clears_on_outage() {
 }
 
 #[tokio::test]
+async fn startup_without_a_scanned_height_does_not_relock_confirmed_transactions() {
+    let connection = make_wallet_database_memory_connection();
+    // Same passphrase as the test setup, so the setup reuses this wallet's cipher
+    let wallet =
+        WalletSqliteDatabase::new(connection.clone(), SafePassword::from("My lovely secret passphrase")).unwrap();
+    let mut tx = create_mock_completed_transaction(
+        TariAddress::default(),
+        TariAddress::default(),
+        MicroMinotari::from(100),
+        TransactionDirection::Inbound,
+        "confirmed",
+    );
+    let tx_id = tx.tx_id;
+    tx.status = LegacyTransactionStatus::MinedConfirmed;
+    tx.mined_height = Some(10);
+    tx.lock_height = 100;
+    TransactionServiceSqliteDatabase::new(connection.clone(), wallet.cipher())
+        .write(WriteOperation::Insert(DbKeyValuePair::CompletedTransaction(
+            tx_id,
+            Box::new(tx),
+        )))
+        .unwrap();
+
+    let mut ts_interface = setup_transaction_service_no_comms(CryptoFactories::default(), connection, None).await;
+    // The startup check runs before the service handles requests
+    let tx = ts_interface
+        .transaction_service_handle
+        .get_completed_transaction(tx_id)
+        .await
+        .unwrap();
+    assert_eq!(tx.status, LegacyTransactionStatus::MinedConfirmed);
+}
+
+#[tokio::test]
 async fn new_base_node_tip_moves_locked_transactions_to_confirmed() {
     let mut ts_interface = setup_transaction_service_no_comms(
         CryptoFactories::default(),
