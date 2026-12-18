@@ -225,6 +225,7 @@ pub struct TransactionService<TBackend, TWalletConnectivity, TKeyManagerInterfac
     base_node_chain_metadata: Option<ChainMetadata>,
     base_node_is_synced: Option<bool>,
     last_lock_height_check_tip: Option<u64>,
+    max_lock_height_check_tip: Option<u64>,
     validation_in_progress: Arc<Mutex<()>>,
     in_flight_burn_proofs: Arc<std::sync::Mutex<HashSet<FixedHash>>>,
 }
@@ -299,6 +300,7 @@ where
             base_node_chain_metadata: None,
             base_node_is_synced: None,
             last_lock_height_check_tip: None,
+            max_lock_height_check_tip: None,
             validation_in_progress: Arc::new(Mutex::new(())),
             in_flight_burn_proofs: Arc::new(std::sync::Mutex::new(HashSet::new())),
         })
@@ -343,7 +345,10 @@ where
         // tip to compare against, so wait for the base node.
         match self.db.get_last_scanned_height() {
             Ok(Some(last_tip)) => match self.db.check_lock_height_status(last_tip) {
-                Ok(_) => self.last_lock_height_check_tip = Some(last_tip),
+                Ok(_) => {
+                    self.last_lock_height_check_tip = Some(last_tip);
+                    self.max_lock_height_check_tip = Some(last_tip);
+                },
                 Err(e) => warn!(target: LOG_TARGET, "Failed to check lock height status on startup: {e}"),
             },
             Ok(None) => debug!(target: LOG_TARGET, "No scanned height, skipping the startup lock height check"),
@@ -2020,9 +2025,14 @@ where
         match self.db.check_lock_height_status(tip) {
             Ok((changed, unlocked_detected)) => {
                 self.last_lock_height_check_tip = Some(tip);
+                // A row whose lock height is at or below an earlier pass's tip was announced by that pass and
+                // relocked by a lower tip since; don't announce it again.
+                let announced_up_to = self.max_lock_height_check_tip;
+                self.max_lock_height_check_tip = announced_up_to.max(Some(tip));
                 let events = unlocked_detected
                     .into_iter()
-                    .map(|tx_id| TransactionEvent::DetectedTransactionConfirmed { tx_id, is_valid: true })
+                    .filter(|(_, lock_height)| announced_up_to.is_none_or(|max| *lock_height > max))
+                    .map(|(tx_id, _)| TransactionEvent::DetectedTransactionConfirmed { tx_id, is_valid: true })
                     .chain(
                         (changed > 0).then(|| TransactionEvent::TransactionValidationStateChanged {
                             faux: false,

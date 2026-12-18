@@ -2597,10 +2597,10 @@ async fn new_base_node_tip_moves_locked_transactions_to_confirmed() {
     assert_eq!(statuses().await, locked);
 
     let mut event_stream = ts_interface.transaction_service_handle.get_event_stream();
-    let new_tip = |is_synced| {
+    let new_tip = |height, is_synced| {
         Arc::new(BaseNodeEvent::BaseNodeStateChanged(BaseNodeState {
             chain_metadata: Some(
-                ChainMetadata::new(100, HashOutput::zero(), 0, 0, 1.into(), EpochTime::now().as_u64()).unwrap(),
+                ChainMetadata::new(height, HashOutput::zero(), 0, 0, 1.into(), EpochTime::now().as_u64()).unwrap(),
             ),
             is_synced,
             updated: None,
@@ -2612,35 +2612,36 @@ async fn new_base_node_tip_moves_locked_transactions_to_confirmed() {
     for is_synced in [Some(false), None] {
         ts_interface
             .base_node_service_event_publisher
-            .send(new_tip(is_synced))
+            .send(new_tip(100, is_synced))
             .unwrap();
     }
     sleep(Duration::from_millis(50)).await;
     assert_eq!(statuses().await, locked);
 
-    ts_interface
-        .base_node_service_event_publisher
-        .send(new_tip(Some(true)))
-        .unwrap();
+    // 100 unlocks, 99 relocks and 101 unlocks again; the coinbase is announced once.
+    for height in [100, 99, 101] {
+        ts_interface
+            .base_node_service_event_publisher
+            .send(new_tip(height, Some(true)))
+            .unwrap();
+    }
     let delay = sleep(Duration::from_secs(30));
     tokio::pin!(delay);
-    let mut coinbase_confirmed = false;
-    loop {
+    let mut confirmed = Vec::new();
+    let mut state_changes = Vec::new();
+    while state_changes.len() < 3 {
         tokio::select! {
             event = event_stream.recv() => {
                 match *event.unwrap() {
-                    TransactionEvent::DetectedTransactionConfirmed { tx_id, is_valid: true } => {
-                        assert_eq!(tx_id, coinbase_id);
-                        coinbase_confirmed = true;
-                    },
-                    TransactionEvent::TransactionValidationStateChanged { faux: false, .. } => break,
+                    TransactionEvent::DetectedTransactionConfirmed { tx_id, is_valid: true } => confirmed.push(tx_id),
+                    TransactionEvent::TransactionValidationStateChanged { faux: false, id } => state_changes.push(id),
                     _ => {},
                 }
             },
-            () = &mut delay => panic!("no state change event after the new tip"),
+            () = &mut delay => panic!("missing state change events after the new tips"),
         }
     }
-    assert!(coinbase_confirmed);
+    assert_eq!(confirmed, vec![coinbase_id]);
     assert_eq!(statuses().await, vec![
         LegacyTransactionStatus::MinedConfirmed,
         LegacyTransactionStatus::CoinbaseConfirmed

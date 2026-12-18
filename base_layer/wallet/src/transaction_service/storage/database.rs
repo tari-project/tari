@@ -231,9 +231,9 @@ pub trait TransactionBackend: Send + Sync + Clone {
     fn process_reorg(&self, reorg_height: u64) -> Result<(), TransactionStorageError>;
 
     /// Move confirmed transactions whose lock_height is above the tip to the locked variant, and locked ones whose
-    /// lock_height has been reached back to confirmed. Returns the number of transactions changed and the ids of the
-    /// one-sided and coinbase transactions that were confirmed.
-    fn check_lock_height_status(&self, tip_height: u64) -> Result<(usize, Vec<TxId>), TransactionStorageError>;
+    /// lock_height has been reached back to confirmed. Returns the number of transactions changed and the ids and lock
+    /// heights (NULL as 0) of the one-sided and coinbase transactions that were confirmed.
+    fn check_lock_height_status(&self, tip_height: u64) -> Result<(usize, Vec<(TxId, u64)>), TransactionStorageError>;
 }
 
 #[derive(Clone, PartialEq)]
@@ -1004,7 +1004,10 @@ where T: TransactionBackend + 'static
         self.db.process_reorg(reorg_height)
     }
 
-    pub fn check_lock_height_status(&self, tip_height: u64) -> Result<(usize, Vec<TxId>), TransactionStorageError> {
+    pub fn check_lock_height_status(
+        &self,
+        tip_height: u64,
+    ) -> Result<(usize, Vec<(TxId, u64)>), TransactionStorageError> {
         self.db.check_lock_height_status(tip_height)
     }
 }

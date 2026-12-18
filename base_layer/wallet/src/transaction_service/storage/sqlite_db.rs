@@ -1734,7 +1734,7 @@ impl TransactionBackend for TransactionServiceSqliteDatabase {
         Ok(())
     }
 
-    fn check_lock_height_status(&self, tip_height: u64) -> Result<(usize, Vec<TxId>), TransactionStorageError> {
+    fn check_lock_height_status(&self, tip_height: u64) -> Result<(usize, Vec<(TxId, u64)>), TransactionStorageError> {
         let start = Instant::now();
         let mut conn = self.database_connection.get_pooled_connection()?;
         let acquire_lock = start.elapsed();
@@ -1776,11 +1776,14 @@ impl TransactionBackend for TransactionServiceSqliteDatabase {
                         )
                 };
                 if confirmed != LegacyTransactionStatus::MinedConfirmed {
-                    let ids: Vec<i64> = completed_transactions::table
-                        .select(completed_transactions::tx_id)
+                    let rows: Vec<(i64, Option<i64>)> = completed_transactions::table
+                        .select((completed_transactions::tx_id, completed_transactions::lock_height))
                         .filter(to_unlock())
                         .load(conn)?;
-                    unlocked_detected.extend(ids.into_iter().map(|id| TxId::from(id as u64)));
+                    unlocked_detected.extend(
+                        rows.into_iter()
+                            .map(|(id, lock_height)| (TxId::from(id as u64), lock_height.unwrap_or(0) as u64)),
+                    );
                 }
                 // Filtered like the select rather than by id, as the id list can exceed SQLite's bind limit.
                 let newly_unlocked = diesel::update(completed_transactions::table)
@@ -5096,7 +5099,7 @@ mod test {
         assert_statuses(true);
         assert_eq!(
             db.check_lock_height_status(100).unwrap(),
-            (3, vec![2u64.into(), 3u64.into()])
+            (3, vec![(2u64.into(), 100), (3u64.into(), 100)])
         );
         assert_statuses(false);
         assert_eq!(db.check_lock_height_status(100).unwrap(), (0, vec![]));
@@ -5131,8 +5134,11 @@ mod test {
         }
         let db = TransactionServiceSqliteDatabase::new(connection, cipher);
         let (changed, mut unlocked_detected) = db.check_lock_height_status(100).unwrap();
-        unlocked_detected.sort_by_key(|id| id.as_u64());
-        assert_eq!(unlocked_detected, (1..=ROWS).map(TxId::from).collect::<Vec<_>>());
+        unlocked_detected.sort_by_key(|(id, _)| id.as_u64());
+        assert_eq!(
+            unlocked_detected,
+            (1..=ROWS).map(|id| (TxId::from(id), 100)).collect::<Vec<_>>()
+        );
         assert_eq!(changed, unlocked_detected.len());
     }
 
@@ -5171,7 +5177,7 @@ mod test {
 
         let db = TransactionServiceSqliteDatabase::new(connection, cipher);
         // A NULL lock_height counts as no lock, so the first pass confirms it.
-        assert_eq!(db.check_lock_height_status(0).unwrap(), (1, vec![2u64.into()]));
+        assert_eq!(db.check_lock_height_status(0).unwrap(), (1, vec![(2u64.into(), 0)]));
         for tip in [0, 50, 1_000_000] {
             assert_eq!(db.check_lock_height_status(tip).unwrap(), (0, vec![]), "tip {tip}");
             assert_eq!(
