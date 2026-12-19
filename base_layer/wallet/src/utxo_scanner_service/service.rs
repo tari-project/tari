@@ -62,7 +62,7 @@ pub struct UtxoScannerService<
     pub(crate) shutdown_signal: ShutdownSignal,
     pub(crate) event_sender: broadcast::Sender<UtxoScannerEvent>,
     pub(crate) key_manager: TKeyManagerInterface,
-    scanning_interval: u64,
+    pub(crate) scanning_interval: u64,
 }
 
 impl<TBackend, TKeyManagerInterface: Clone, TWalletClientFactory>
@@ -106,6 +106,7 @@ where
             shutdown_signal,
             birthday_offset: self.resources.birthday_offset,
             key_manager: self.key_manager.clone(),
+            retry_backoff: std::time::Duration::from_secs(5),
         }
     }
 
