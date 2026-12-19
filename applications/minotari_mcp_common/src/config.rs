@@ -111,9 +111,9 @@ impl Default for AutoLaunchConfig {
 impl Default for InputSanitizationConfig {
     fn default() -> Self {
         Self {
-            max_string_length: 1024 * 1024, // 1MB
-            max_array_length: 10000,
-            max_object_depth: 20,
+            max_string_length: 65_536, // 64 KiB
+            max_array_length: 1_000,
+            max_object_depth: 32,
             clean_html_entities: true,
             validate_paths: true,
             unicode_normalization: true,

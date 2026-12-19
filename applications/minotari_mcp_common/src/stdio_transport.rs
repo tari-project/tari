@@ -26,18 +26,42 @@
 //! which uses standard input/output streams for communication. All messages
 //! are JSON-RPC 2.0 formatted and line-delimited. Logs go to stderr only.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    iter::Peekable,
+    str::Chars,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use serde_json::Value;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter},
     sync::mpsc,
 };
 
 use crate::{
     error::{McpError, McpResult},
-    transport::{McpMessage, McpResponse, MessageHandler, check_duplicate_keys},
+    transport::{
+        BoundedLine,
+        BoundedLineReader,
+        MAX_MCP_LINE_BYTES,
+        McpMessage,
+        McpResponse,
+        MessageHandler,
+        check_duplicate_keys,
+        extract_top_level_request_id,
+    },
 };
+
+/// Upper bound on malformed JSON inputs eligible for heuristic repair. Larger payloads (such as 8 MiB hex-encoded
+/// blocks) are machine-serialized JSON that parse on the first `serde_json` pass without multi-pass repair allocations.
+const MAX_JSON_REPAIR_BYTES: usize = 64 * 1024;
+
+static UNQUOTED_KEY_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r#"([{,]\s*)([A-Za-z_]\w*)(\s*:)"#).expect("valid unquoted key regex"));
+
+static TRAILING_COMMA_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r#",\s*([}\]])"#).expect("valid trailing comma regex"));
 
 /// Stdio transport implementation for MCP
 pub struct StdioTransport {
@@ -109,10 +133,21 @@ impl StdioTransport {
         shutdown_rx: &mut mpsc::UnboundedReceiver<()>,
         heartbeat: Duration,
     ) {
-        // `next_line` is cancellation-safe, so a heartbeat tick mid-line keeps the bytes read so far.
-        // shortcut: lines are unbounded here and the input sanitizer limits strings only after parsing; bound the
-        // line length if the transport is ever exposed beyond the local client process.
-        let mut lines = BufReader::new(reader).lines();
+        self.run_with_max_line_bytes(reader, writer, shutdown_rx, heartbeat, MAX_MCP_LINE_BYTES)
+            .await;
+    }
+
+    async fn run_with_max_line_bytes<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+        &self,
+        reader: R,
+        writer: W,
+        shutdown_rx: &mut mpsc::UnboundedReceiver<()>,
+        heartbeat: Duration,
+        max_line_bytes: usize,
+    ) {
+        // `BoundedLineReader::next_line` only awaits `BufReader::fill_buf`, so a heartbeat tick mid-line preserves
+        // every byte read so far while capping per-line memory to `max_line_bytes` before JSON parsing.
+        let mut lines = BoundedLineReader::new(reader, max_line_bytes);
         let mut writer = BufWriter::new(writer);
 
         log::info!("MCP stdio transport started");
@@ -123,130 +158,108 @@ impl StdioTransport {
 
         loop {
             tokio::select! {
-                // Handle shutdown signal
                 _ = shutdown_rx.recv() => {
                     log::info!("Shutdown signal received, terminating");
                     break;
                 }
-
-                // Heartbeat tick - just log to keep connection alive
                 _ = heartbeat_interval.tick() => {
                     log::debug!("Heartbeat tick - connection alive");
                     continue;
                 }
-
-                // Read from stdin
                 result = lines.next_line() => {
-                    match result {
-                        Ok(None) => {
-                            // EOF - client disconnected
-                            log::info!("Client disconnected (EOF)");
-                            break;
-                        }
-                        Ok(Some(line)) => {
-                            let line_content = line.trim();
-                            if line_content.is_empty() {
-                                continue;
-                            }
-
-                            log::debug!("Received message: {line_content}");
-
-                            // Parse and handle the message
-                            let response = self.handle_json_message(line_content).await;
-
-                            // Send response if there is one
-                            if let Some(response_json) = response {
-                                if let Err(e) = writer.write_all(response_json.as_bytes()).await {
-                                    log::error!("Failed to write response: {e}");
-                                    break;
-                                }
-                                if let Err(e) = writer.write_all(b"\n").await {
-                                    log::error!("Failed to write newline: {e}");
-                                    break;
-                                }
-                                if let Err(e) = writer.flush().await {
-                                    log::error!("Failed to flush output: {e}");
-                                    break;
-                                }
-
-                                log::debug!("Sent response: {response_json}");
-                                log::info!("Response sent successfully to client");
-                            }
-                        }
-                        Err(e) => {
-                            log::error!("Failed to read from stdin: {e}");
-                            break;
-                        }
+                    if !self.process_read_result(result, max_line_bytes, &mut writer).await {
+                        break;
                     }
                 }
             }
         }
     }
 
-    /// Extract request ID from JSON line, even if malformed
-    fn extract_request_id(&self, line: &str) -> Option<Value> {
-        // Simple string-based extraction of ID field
-        if let Some((_, after_id)) = line.split_once(r#""id""#) &&
-            let Some((_, after_colon)) = after_id.split_once(':')
-        {
-            let after_colon = after_colon.trim_start();
-
-            // Find end of value (comma, closing brace, or end of line)
-            let mut end_pos = 0;
-            let mut in_string = false;
-            let mut escaped = false;
-
-            for (i, ch) in after_colon.char_indices() {
-                if escaped {
-                    escaped = false;
-                    continue;
+    async fn process_read_result<W: AsyncWrite + Unpin>(
+        &self,
+        result: std::io::Result<BoundedLine>,
+        max_line_bytes: usize,
+        writer: &mut BufWriter<W>,
+    ) -> bool {
+        let response = match result {
+            Ok(BoundedLine::Eof) => {
+                log::info!("Client disconnected (EOF)");
+                return false;
+            },
+            Ok(BoundedLine::TooLong { max_bytes }) => {
+                log::warn!("Rejected oversized MCP stdio line (> {max_bytes} bytes)");
+                Some(self.serialize_mcp_error(
+                    &McpError::invalid_request(format!("Request line exceeds maximum length of {max_bytes} bytes")),
+                    None,
+                ))
+            },
+            Ok(BoundedLine::InvalidUtf8) => {
+                log::warn!("Rejected invalid UTF-8 MCP stdio line");
+                Some(self.serialize_mcp_error(&McpError::invalid_request("Request line is not valid UTF-8"), None))
+            },
+            Ok(BoundedLine::Line(line)) => {
+                let line_content = line.trim();
+                if line_content.is_empty() {
+                    return true;
                 }
+                log::debug!("Received message: {line_content}");
+                self.handle_json_message_with_limit(line_content, max_line_bytes).await
+            },
+            Err(e) => {
+                log::error!("Failed to read from stdin: {e}");
+                return false;
+            },
+        };
 
-                match ch {
-                    '"' => in_string = !in_string,
-                    '\\' if in_string => escaped = true,
-                    ',' | '}' | ']' if !in_string => {
-                        end_pos = i;
-                        break;
-                    },
-                    _ => {},
-                }
-            }
-
-            if end_pos == 0 {
-                end_pos = after_colon.len();
-            }
-
-            let id_text = after_colon[..end_pos].trim();
-
-            // Try to parse as number, string, or null
-            if id_text == "null" {
-                return Some(Value::Null);
-            } else if let Ok(num) = id_text.parse::<i64>() {
-                return Some(Value::Number(serde_json::Number::from(num)));
-            } else if let Some(quoted) = id_text.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-                return Some(Value::String(quoted.to_string()));
-            } else {
-                // Could not parse as valid JSON value
-            }
+        if let Some(response_json) = response {
+            Self::write_response_frame(writer, &response_json).await
+        } else {
+            true
         }
-        None
+    }
+
+    async fn write_response_frame<W: AsyncWrite + Unpin>(writer: &mut BufWriter<W>, response_json: &str) -> bool {
+        if let Err(e) = writer.write_all(response_json.as_bytes()).await {
+            log::error!("Failed to write response: {e}");
+            return false;
+        }
+        if let Err(e) = writer.write_all(b"\n").await {
+            log::error!("Failed to write newline: {e}");
+            return false;
+        }
+        if let Err(e) = writer.flush().await {
+            log::error!("Failed to flush output: {e}");
+            return false;
+        }
+        log::debug!("Sent response: {response_json}");
+        log::info!("Response sent successfully to client");
+        true
     }
 
     /// Handle a JSON message with robust parsing and error recovery
+    #[cfg(test)]
     async fn handle_json_message(&self, line: &str) -> Option<String> {
-        // Try to extract ID from JSON even if parsing fails
-        let request_id = self.extract_request_id(line);
-        // First try to parse the JSON as-is
+        self.handle_json_message_with_limit(line, MAX_MCP_LINE_BYTES).await
+    }
+
+    async fn handle_json_message_with_limit(&self, line: &str, max_line_bytes: usize) -> Option<String> {
+        if line.len() > max_line_bytes {
+            let err =
+                McpError::invalid_request(format!("Request line exceeds maximum length of {max_line_bytes} bytes"));
+            return Some(self.serialize_mcp_error(&err, None));
+        }
+
+        // Extract top-level ID as fallback when parsing fails, without matching nested argument keys
+        let mut request_id = extract_top_level_request_id(line);
         let message_result = match check_duplicate_keys(line).map(|()| serde_json::from_str::<McpMessage>(line)) {
             Err(duplicate_key) => Err(duplicate_key),
             Ok(Ok(message)) => Ok(message),
             Ok(Err(_)) => {
-                // If parsing fails, try to repair the JSON
                 log::debug!("Initial JSON parse failed, attempting repair");
                 match self.repair_and_parse_json(line) {
                     Some(repaired) => {
                         log::debug!("JSON repair successful: {repaired}");
+                        request_id = extract_top_level_request_id(&repaired).or(request_id);
                         check_duplicate_keys(&repaired).and_then(|()| {
                             serde_json::from_str::<McpMessage>(&repaired)
                                 .map_err(|e| McpError::invalid_request(format!("JSON repair failed: {e}")))
@@ -257,16 +270,17 @@ impl StdioTransport {
             },
         };
 
-        // Handle the message
         let response = match message_result {
-            Ok(message) => self.message_handler.handle_message(message).await,
+            Ok(message) => {
+                request_id = Some(message.id().clone());
+                self.message_handler.handle_message(message).await
+            },
             Err(e) => {
                 log::warn!("Message parsing failed: {e}");
                 Err(e)
             },
         };
 
-        // Convert response to JSON
         let response_json = match response {
             Ok(resp) => match serde_json::to_string(&resp) {
                 Ok(json) => json,
@@ -277,63 +291,51 @@ impl StdioTransport {
             },
             Err(e) => {
                 log::warn!("Request failed: {} ({})", e, e.error_type_name());
-                match serde_json::to_string(&e.to_json_rpc_error(request_id.clone())) {
-                    Ok(json) => json,
-                    Err(ser_err) => {
-                        log::error!("Failed to serialize error response: {ser_err}");
-                        self.create_error_response(
-                            request_id.unwrap_or(Value::Null),
-                            -32603,
-                            "Internal error: error serialization failed",
-                        )
-                    },
-                }
+                self.serialize_mcp_error(&e, request_id)
             },
         };
 
         Some(response_json)
     }
 
-    /// Attempt to repair common JSON malformations from AI agents
+    fn serialize_mcp_error(&self, err: &McpError, request_id: Option<Value>) -> String {
+        match serde_json::to_string(&err.to_json_rpc_error(request_id.clone())) {
+            Ok(json) => json,
+            Err(ser_err) => {
+                log::error!("Failed to serialize error response: {ser_err}");
+                self.create_error_response(
+                    request_id.unwrap_or(Value::Null),
+                    -32603,
+                    "Internal error: error serialization failed",
+                )
+            },
+        }
+    }
+
+    /// Attempt to repair common JSON malformations from AI agents without mutating URLs, fractional numbers, booleans,
+    /// `null`, or leading zeros inside quoted string literals.
     fn repair_and_parse_json(&self, input: &str) -> Option<String> {
-        let mut repaired = input.to_string();
+        if input.len() > MAX_JSON_REPAIR_BYTES {
+            return None;
+        }
 
-        // 1. Fix unquoted property names
-        // Pattern: {word: or ,word: -> {"word": or ,"word":
-        let unquoted_keys = regex::Regex::new(r#"([{,]\s*)(\w+)(\s*:)"#).ok()?;
-        repaired = unquoted_keys.replace_all(&repaired, r#"$1"$2"$3"#).to_string();
+        let stripped = strip_comments_and_normalize_single_quotes(input);
+        let segments = split_into_segments_with_html_quotes(&stripped);
 
-        // 2. Remove trailing commas
-        // Pattern: , followed by } or ]
-        let trailing_commas = regex::Regex::new(r#",\s*([}\]])"#).ok()?;
-        repaired = trailing_commas.replace_all(&repaired, "$1").to_string();
+        let mut repaired = String::with_capacity(stripped.len());
+        let mut iter = segments.into_iter().peekable();
+        while let Some(segment) = iter.next() {
+            match segment {
+                JsonSegment::Quoted(quoted) => {
+                    repaired.push_str(&decode_quoted_html_entities(&quoted));
+                },
+                JsonSegment::Plain(plain) => {
+                    let followed_by_quoted = matches!(iter.peek(), Some(JsonSegment::Quoted(_)));
+                    repaired.push_str(&repair_plain_segment(&plain, followed_by_quoted));
+                },
+            }
+        }
 
-        // 3. Fix unquoted string values (but not numbers, booleans, null)
-        // This is tricky - look for values that should be quoted
-        let unquoted_values = regex::Regex::new(r#":\s*([^{"\[\d\s][\w\s]*[^,}\]]*)"#).ok()?;
-        repaired = unquoted_values.replace_all(&repaired, r#": "$1""#).to_string();
-
-        // 4. Fix HTML entities (decode &amp; last to avoid double-decoding &amp;lt; into <)
-        repaired = repaired
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
-            .replace("&amp;", "&");
-
-        // 5. Replace single quotes with double quotes for strings
-        let single_quotes = regex::Regex::new(r#"'([^']*)'"#).ok()?;
-        repaired = single_quotes.replace_all(&repaired, r#""$1""#).to_string();
-
-        // 6. Remove comments (// or /* */)
-        let comments = regex::Regex::new(r#"(//.*|/\*[\s\S]*?\*/)"#).ok()?;
-        repaired = comments.replace_all(&repaired, "").to_string();
-
-        // 7. Fix leading zeros in numbers (simple pattern without lookbehind)
-        let leading_zeros = regex::Regex::new(r#"\b0+(\d+)\b"#).ok()?;
-        repaired = leading_zeros.replace_all(&repaired, "$1").to_string();
-
-        // Return the repaired JSON if it's different from input
         if repaired == input { None } else { Some(repaired) }
     }
 
@@ -355,9 +357,296 @@ impl StdioTransport {
     }
 }
 
+enum JsonSegment {
+    Plain(String),
+    Quoted(String),
+}
+
+fn strip_comments_and_normalize_single_quotes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => copy_double_quoted_literal(&mut chars, &mut out),
+            '/' if chars.peek() == Some(&'/') => skip_line_comment(&mut chars, &mut out),
+            '/' if chars.peek() == Some(&'*') => skip_block_comment(&mut chars),
+            '\'' => convert_or_keep_single_quoted(&mut chars, &mut out),
+            other => out.push(other),
+        }
+    }
+
+    out
+}
+
+fn copy_double_quoted_literal(chars: &mut Peekable<Chars<'_>>, out: &mut String) {
+    out.push('"');
+    let mut escaped = false;
+    for inner in chars.by_ref() {
+        out.push(inner);
+        if escaped {
+            escaped = false;
+        } else if inner == '\\' {
+            escaped = true;
+        } else if inner == '"' {
+            break;
+        } else {
+            // Normal character inside double-quoted literal
+        }
+    }
+}
+
+fn skip_line_comment(chars: &mut Peekable<Chars<'_>>, out: &mut String) {
+    let _ = chars.next();
+    for ch in chars.by_ref() {
+        if ch == '\n' {
+            out.push('\n');
+            break;
+        }
+    }
+}
+
+fn skip_block_comment(chars: &mut Peekable<Chars<'_>>) {
+    let _ = chars.next();
+    while let Some(ch) = chars.next() {
+        if ch == '*' && chars.peek() == Some(&'/') {
+            let _ = chars.next();
+            break;
+        }
+    }
+}
+
+fn convert_or_keep_single_quoted(chars: &mut Peekable<Chars<'_>>, out: &mut String) {
+    let mut probe = chars.clone();
+    let mut converted = String::new();
+    let mut escaped = false;
+    let mut closed = false;
+
+    for inner in probe.by_ref() {
+        if escaped {
+            escaped = false;
+            if inner == '\'' {
+                converted.push('\'');
+            } else {
+                converted.push('\\');
+                converted.push(inner);
+            }
+        } else if inner == '\\' {
+            escaped = true;
+        } else if inner == '\'' {
+            closed = true;
+            break;
+        } else if inner == '"' {
+            converted.push('\\');
+            converted.push('"');
+        } else {
+            converted.push(inner);
+        }
+    }
+
+    if closed {
+        *chars = probe;
+        out.push('"');
+        out.push_str(&converted);
+        out.push('"');
+    } else {
+        out.push('\'');
+    }
+}
+
+fn split_into_segments_with_html_quotes(input: &str) -> Vec<JsonSegment> {
+    let initial = split_double_quoted_segments(input);
+    let has_plain_html_quote = initial
+        .iter()
+        .any(|seg| matches!(seg, JsonSegment::Plain(p) if p.contains("&quot;")));
+    if has_plain_html_quote {
+        let mut expanded = String::with_capacity(input.len());
+        for seg in initial {
+            match seg {
+                JsonSegment::Plain(p) => expanded.push_str(&p.replace("&quot;", "\"")),
+                JsonSegment::Quoted(q) => expanded.push_str(&q),
+            }
+        }
+        split_double_quoted_segments(&expanded)
+    } else {
+        initial
+    }
+}
+
+fn split_double_quoted_segments(input: &str) -> Vec<JsonSegment> {
+    let mut segments = Vec::new();
+    let mut plain = String::new();
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            if !plain.is_empty() {
+                segments.push(JsonSegment::Plain(std::mem::take(&mut plain)));
+            }
+            let mut quoted = String::new();
+            copy_double_quoted_literal(&mut chars, &mut quoted);
+            segments.push(JsonSegment::Quoted(quoted));
+        } else {
+            plain.push(ch);
+        }
+    }
+
+    if !plain.is_empty() {
+        segments.push(JsonSegment::Plain(plain));
+    }
+
+    segments
+}
+
+fn decode_quoted_html_entities(quoted: &str) -> String {
+    if let Some(inner) = quoted.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        // Decode `&quot;` to an escaped `\"` inside JSON strings and decode `&amp;` last so `&amp;lt;` stays `&lt;`.
+        let decoded = inner
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\\\"")
+            .replace("&#39;", "'")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&");
+        format!("\"{decoded}\"")
+    } else {
+        quoted.to_string()
+    }
+}
+
+fn repair_plain_segment(plain: &str, followed_by_quoted: bool) -> String {
+    let decoded = plain
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
+    let numbers_fixed = normalize_leading_zero_integers(&decoded);
+    let keys_quoted = UNQUOTED_KEY_RE.replace_all(&numbers_fixed, r#"$1"$2"$3"#);
+    let commas_removed = TRAILING_COMMA_RE.replace_all(&keys_quoted, "$1");
+    quote_unquoted_values(&commas_removed, followed_by_quoted)
+}
+
+fn normalize_leading_zero_integers(plain: &str) -> String {
+    let mut out = String::with_capacity(plain.len());
+    let mut chars = plain.chars().peekable();
+    let mut prev: Option<char> = None;
+
+    while let Some(ch) = chars.next() {
+        let starts_padded_int = ch == '0' &&
+            chars.peek().is_some_and(char::is_ascii_digit) &&
+            !prev.is_some_and(|p| p == '.' || p.is_ascii_alphanumeric() || p == '_');
+        if starts_padded_int {
+            let mut digits = String::from('0');
+            while let Some(&d) = chars.peek() {
+                if d.is_ascii_digit() {
+                    digits.push(d);
+                    let _ = chars.next();
+                } else {
+                    break;
+                }
+            }
+            let normalized = digits.trim_start_matches('0');
+            let emit = if normalized.is_empty() { "0" } else { normalized };
+            out.push_str(emit);
+            prev = emit.chars().last();
+        } else {
+            out.push(ch);
+            prev = Some(ch);
+        }
+    }
+
+    out
+}
+
+fn quote_unquoted_values(plain: &str, followed_by_quoted: bool) -> String {
+    let mut out = String::with_capacity(plain.len());
+    let mut chars = plain.char_indices().peekable();
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    while let Some((_, ch)) = chars.next() {
+        out.push(ch);
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            } else {
+                // Inside quoted key
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = true;
+            continue;
+        }
+        if ch == ':' {
+            rewrite_value_after_colon(plain, &mut chars, followed_by_quoted, &mut out);
+        }
+    }
+
+    out
+}
+
+fn rewrite_value_after_colon(
+    plain: &str,
+    chars: &mut Peekable<std::str::CharIndices<'_>>,
+    followed_by_quoted: bool,
+    out: &mut String,
+) {
+    while let Some(&(_, ws)) = chars.peek() {
+        if ws.is_whitespace() {
+            out.push(ws);
+            let _ = chars.next();
+        } else {
+            break;
+        }
+    }
+    let Some(&(val_start, first_ch)) = chars.peek() else {
+        return;
+    };
+    if matches!(first_ch, '{' | '[' | '"' | ',' | '}' | ']') {
+        return;
+    }
+
+    let mut val_end = plain.len();
+    while let Some(&(i, ch)) = chars.peek() {
+        if matches!(ch, ',' | '}' | ']') {
+            val_end = i;
+            break;
+        }
+        let _ = chars.next();
+    }
+
+    let raw_span = plain.get(val_start..val_end).unwrap_or_default();
+    if val_end == plain.len() && followed_by_quoted {
+        out.push_str(raw_span);
+        return;
+    }
+
+    let trimmed = raw_span.trim_end();
+    let trailing_ws = raw_span.get(trimmed.len()..).unwrap_or_default();
+    let is_json_primitive = matches!(trimmed, "" | "true" | "false" | "null") ||
+        serde_json::from_str::<serde_json::Number>(trimmed).is_ok();
+    if is_json_primitive {
+        out.push_str(raw_span);
+    } else {
+        let escaped = trimmed.replace('\\', "\\\\").replace('"', "\\\"");
+        out.push('"');
+        out.push_str(&escaped);
+        out.push('"');
+        out.push_str(trailing_ws);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::indexing_slicing)]
+
     use async_trait::async_trait;
+    use tokio::io::AsyncBufReadExt;
 
     use super::*;
     use crate::transport::{McpMessage, MessageHandler};
@@ -366,9 +655,9 @@ mod tests {
 
     #[async_trait]
     impl MessageHandler for TestMessageHandler {
-        async fn handle_message(&self, _message: McpMessage) -> McpResult<McpResponse> {
+        async fn handle_message(&self, message: McpMessage) -> McpResult<McpResponse> {
             Ok(McpResponse {
-                id: serde_json::Value::Number(serde_json::Number::from(1)),
+                id: message.id().clone(),
                 result: Some(serde_json::json!({"test": "response"})),
                 error: None,
             })
@@ -384,6 +673,7 @@ mod tests {
     #[async_trait]
     impl MessageHandler for RecordingHandler {
         async fn handle_message(&self, message: McpMessage) -> McpResult<McpResponse> {
+            let id = message.id().clone();
             if let McpMessage::CallTool { params, .. } = message {
                 let len = params
                     .arguments
@@ -393,9 +683,7 @@ mod tests {
                     .map_or(0, str::len);
                 self.block_hex_lens.lock().unwrap().push(len);
             }
-            TestMessageHandler
-                .handle_message(McpMessage::ListTools { id: Value::Null })
-                .await
+            TestMessageHandler.handle_message(McpMessage::ListTools { id }).await
         }
     }
 
@@ -444,6 +732,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_line_across_heartbeats_is_rejected_and_next_line_still_succeeds() {
+        let handler = Arc::new(RecordingHandler::default());
+        let transport = StdioTransport::new(handler.clone());
+        let (client_in, server_in) = tokio::io::duplex(128);
+        let (server_out, client_out) = tokio::io::duplex(4096);
+        let (_shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
+
+        let writer = async move {
+            let mut client_in = client_in;
+            let oversized = format!(
+                "{}\n",
+                format_args!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"SubmitBlock","arguments":{{"block_hex":"{}"}}}}}}"#,
+                    "ab".repeat(600)
+                )
+            );
+            for chunk in oversized.as_bytes().chunks(90) {
+                client_in.write_all(chunk).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(6)).await;
+            }
+            let valid = format!(
+                "{}\n",
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"SubmitBlock","arguments":{"block_hex":"abcd"}}}"#
+            );
+            client_in.write_all(valid.as_bytes()).await.unwrap();
+        };
+
+        let (_, responses) = tokio::join!(
+            transport.run_with_max_line_bytes(server_in, server_out, &mut shutdown_rx, Duration::from_millis(3), 512,),
+            async move {
+                writer.await;
+                let mut reader = tokio::io::BufReader::new(client_out).lines();
+                let first: Value = serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+                let second: Value = serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+                (first, second)
+            }
+        );
+
+        assert_eq!(responses.0["error"]["code"], -32600);
+        assert!(
+            responses.0["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("exceeds maximum length of 512 bytes")
+        );
+        assert_eq!(responses.1["id"], 2);
+        assert_eq!(responses.1["result"]["test"], "response");
+        assert_eq!(*handler.block_hex_lens.lock().unwrap(), vec![4]);
+    }
+
+    #[tokio::test]
     async fn test_json_repair_unquoted_keys() {
         let transport = StdioTransport::new(Arc::new(TestMessageHandler));
 
@@ -477,5 +816,43 @@ mod tests {
         let valid = r#"{"jsonrpc": "2.0", "id": 1, "method": "test"}"#;
         let result = transport.repair_and_parse_json(valid);
         assert!(result.is_none()); // Valid JSON should not be "repaired"
+    }
+
+    #[test]
+    fn json_repair_preserves_urls_decimals_booleans_null_and_zero_prefixed_strings() {
+        let transport = StdioTransport::new(Arc::new(TestMessageHandler));
+
+        let malformed = r#"{
+            uri: "http://127.0.0.1:18142/status", // trailing comment
+            resource: "tari://node/chain_metadata",
+            block_comment_in_str: "keep /* this */ intact",
+            amount: 0.05,
+            padded_int: 007,
+            enabled: true,
+            disabled: false,
+            optional: null,
+            hex_id: "001234",
+            status: active,
+        }"#;
+        let repaired = transport.repair_and_parse_json(malformed).unwrap();
+        let parsed: Value = serde_json::from_str(&repaired).unwrap();
+
+        assert_eq!(parsed["uri"], "http://127.0.0.1:18142/status");
+        assert_eq!(parsed["resource"], "tari://node/chain_metadata");
+        assert_eq!(parsed["block_comment_in_str"], "keep /* this */ intact");
+        assert_eq!(parsed["amount"], 0.05);
+        assert_eq!(parsed["padded_int"], 7);
+        assert_eq!(parsed["enabled"], true);
+        assert_eq!(parsed["disabled"], false);
+        assert!(parsed["optional"].is_null());
+        assert_eq!(parsed["hex_id"], "001234");
+        assert_eq!(parsed["status"], "active");
+    }
+
+    #[test]
+    fn json_repair_skips_inputs_above_repair_byte_cap() {
+        let transport = StdioTransport::new(Arc::new(TestMessageHandler));
+        let huge_malformed = format!(r#"{{"data": "{}",}}"#, "a".repeat(MAX_JSON_REPAIR_BYTES));
+        assert!(transport.repair_and_parse_json(&huge_malformed).is_none());
     }
 }
