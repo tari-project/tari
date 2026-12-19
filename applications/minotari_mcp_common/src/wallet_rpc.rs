@@ -83,15 +83,16 @@ impl SpendLimits {
                 *remaining
             )));
         }
+        // Deduct before awaiting `call` so future cancellation (such as a request timeout) fails closed.
+        *remaining = remaining.saturating_sub(charge);
         match call.await {
-            Ok(result) => {
-                *remaining = remaining.saturating_sub(charge);
-                Ok(result)
+            Ok(result) => Ok(result),
+            Err(status) if failed_before_sending(&status) => {
+                *remaining = remaining.saturating_add(charge);
+                Err(status.into())
             },
-            Err(status) if failed_before_sending(&status) => Err(status.into()),
             Err(status) => {
-                // The wallet may have sent before failing, so fail safe
-                *remaining = remaining.saturating_sub(charge);
+                // The wallet may have sent before failing, so keep the deduction
                 Err(McpError::tool_execution_failed(format!(
                     "{}; {charge} µT was counted against the spend budget because funds may have left the wallet",
                     McpError::from(status)
@@ -1128,6 +1129,22 @@ pub(crate) mod tests {
         };
         let (first, second) = tokio::join!(limits.spend(70, slow_call()), limits.spend(70, slow_call()));
         assert!(first.is_ok() != second.is_ok(), "exactly one spend fits the budget");
+    }
+
+    #[tokio::test]
+    async fn cancelled_spend_call_remains_charged_against_budget() {
+        let limits = SpendLimits::new(100, DEFAULT_MAX_FEE_PER_GRAM);
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(10),
+            limits.spend(60, std::future::pending::<Result<(), Status>>()),
+        )
+        .await;
+        assert!(timed_out.is_err(), "pending call must time out");
+
+        // Cancelling an in-flight call fails closed so funds that may have left cannot be spent twice.
+        let over = limits.spend(50, async { Ok(()) }).await;
+        assert!(over.is_err(), "60 µT must stay reserved after cancellation");
+        limits.spend(40, async { Ok(()) }).await.unwrap();
     }
 
     #[tokio::test]
