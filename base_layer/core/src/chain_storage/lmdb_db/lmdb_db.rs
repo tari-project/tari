@@ -181,6 +181,7 @@ use crate::{
         ValidatorNodeEntry,
         ValidatorNodeRegistrationInfo,
         blockchain_database::orphan_subtree_hashes,
+        consts::BLOCKCHAIN_DATABASE_ORPHAN_TIP_WINDOW,
         db_transaction::{
             DbKey,
             DbTransaction,
@@ -4553,22 +4554,41 @@ impl BlockchainBackend for LMDBDatabase {
             "Orphan block storage limit of {orphan_storage_capacity} reached, performing cleanup of {num_over_limit} entries."
         );
 
-        let mut orphans;
+        let mut orphans = Vec::with_capacity(orphan_count);
 
-        {
+        let (best_block_height, header_tip_height) = {
             let read_txn = self.read_transaction()?;
+            let best_block_height = fetch_chain_height(&read_txn, &self.metadata_db)?;
+            let header_tip_height = max(
+                best_block_height,
+                self.fetch_last_header_in_txn(&read_txn)?
+                    .map_or(best_block_height, |header| header.height),
+            );
 
-            orphans = lmdb_filter_map_values(&read_txn, &self.orphans_db, |block: Block| {
+            for (height, block_hash) in lmdb_filter_map_values(&read_txn, &self.orphans_db, |block: Block| {
                 Some((block.header.height, block.hash()))
-            })?;
-        }
+            })? {
+                let is_linked = lmdb_exists_typed(
+                    &read_txn,
+                    &self.orphan_header_accumulated_data_db,
+                    block_hash.as_slice(),
+                )? || lmdb_exists_typed(
+                    &read_txn,
+                    &self.orphan_header_accumulated_data_v2_db,
+                    block_hash.as_slice(),
+                )?;
+                orphans.push((height, is_linked, block_hash));
+            }
+            (best_block_height, header_tip_height)
+        };
 
-        // Sort the orphans by age, oldest first
-        orphans.sort_by_key(|a| a.0);
+        orphans.sort_by_key(|&(height, is_linked, _)| {
+            orphan_eviction_rank(height, is_linked, horizon_height, best_block_height, header_tip_height)
+        });
         // Each orphan goes with everything built on it, children first, so no chain is left without its parent
         let mut evicted = HashSet::new();
         let mut txn = DbTransaction::new();
-        for (height, block_hash) in orphans {
+        for (height, _is_linked, block_hash) in orphans {
             if evicted.contains(&block_hash) {
                 continue;
             }
@@ -5127,6 +5147,63 @@ fn update_blockchain_check_status_inner(
     )?;
     write_txn.commit()?;
     Ok(status)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum OrphanEvictionRank {
+    AtOrBelowHorizon {
+        height: u64,
+    },
+    FarUnlinked {
+        rev_tip_distance: Reverse<u64>,
+        height: u64,
+    },
+    StaleLinked {
+        height: u64,
+    },
+    NearTipUnlinked {
+        rev_tip_distance: Reverse<u64>,
+        height: u64,
+    },
+    NearTipLinked {
+        height: u64,
+    },
+}
+
+fn orphan_eviction_rank(
+    height: u64,
+    is_linked: bool,
+    horizon_height: u64,
+    best_block_height: u64,
+    header_tip_height: u64,
+) -> OrphanEvictionRank {
+    if height <= horizon_height {
+        return OrphanEvictionRank::AtOrBelowHorizon { height };
+    }
+    let next_height = best_block_height.saturating_add(1);
+    let upper_tip = max(next_height, header_tip_height);
+    let tip_distance = if height < next_height {
+        next_height.saturating_sub(height)
+    } else {
+        height.saturating_sub(upper_tip)
+    };
+    if is_linked {
+        if height.saturating_add(BLOCKCHAIN_DATABASE_ORPHAN_TIP_WINDOW) < best_block_height {
+            OrphanEvictionRank::StaleLinked { height }
+        } else {
+            OrphanEvictionRank::NearTipLinked { height }
+        }
+    } else if tip_distance > BLOCKCHAIN_DATABASE_ORPHAN_TIP_WINDOW {
+        OrphanEvictionRank::FarUnlinked {
+            rev_tip_distance: Reverse(tip_distance),
+            height,
+        }
+    } else {
+        OrphanEvictionRank::NearTipUnlinked {
+            rev_tip_distance: Reverse(tip_distance),
+            height,
+        }
+    }
 }
 
 // Fetch the chain metadata
@@ -7081,5 +7158,281 @@ mod recovery_path_test {
             assert_eq!(fs::read(db_dir.path().join("data.mdb")).unwrap(), b"partial store");
             assert!(!recovery.join("data.mdb").exists());
         }
+    }
+}
+
+#[cfg(test)]
+mod orphan_eviction_rank_test {
+    #![allow(clippy::arithmetic_side_effects)]
+
+    use super::*;
+
+    fn assert_strictly_increasing_ranks(
+        horizon_height: u64,
+        best_block_height: u64,
+        header_tip_height: u64,
+        cases: &[(&str, u64, bool, OrphanEvictionRank)],
+    ) {
+        let mut prev: Option<(&str, OrphanEvictionRank)> = None;
+        for &(label, height, is_linked, expected) in cases {
+            let actual = orphan_eviction_rank(height, is_linked, horizon_height, best_block_height, header_tip_height);
+            assert_eq!(actual, expected, "unexpected rank for case `{label}`");
+            if let Some((prev_label, prev_rank)) = prev {
+                assert!(
+                    prev_rank < actual,
+                    "expected `{prev_label}` ({prev_rank:?}) to be evicted before `{label}` ({actual:?})"
+                );
+            }
+            prev = Some((label, actual));
+        }
+    }
+
+    #[test]
+    fn orphan_eviction_rank_orders_tiers() {
+        let horizon = 50;
+        let best = 500;
+        let next = best + 1;
+
+        // Normal synced tier order (`header_tip_height == best_block_height`):
+        // - `AtOrBelowHorizon` < `FarUnlinked` < `StaleLinked` < `NearTipUnlinked` < `NearTipLinked`.
+        // - Unlinked `height == best` gets distance 1 from `best + 1`, so both `best + 1` (distance 0) and `best + 2`
+        //   (distance 1, greater height) stay ahead of it.
+        let tier_cases = [
+            ("horizon_older_linked", 10, true, OrphanEvictionRank::AtOrBelowHorizon {
+                height: 10,
+            }),
+            (
+                "far_unlinked_extreme_future",
+                10_000,
+                false,
+                OrphanEvictionRank::FarUnlinked {
+                    rev_tip_distance: Reverse(10_000 - next),
+                    height: 10_000,
+                },
+            ),
+            (
+                "stale_linked_older",
+                horizon + 1,
+                true,
+                OrphanEvictionRank::StaleLinked { height: horizon + 1 },
+            ),
+            (
+                "near_unlinked_at_best_minus_one",
+                best - 1,
+                false,
+                OrphanEvictionRank::NearTipUnlinked {
+                    rev_tip_distance: Reverse(2),
+                    height: best - 1,
+                },
+            ),
+            (
+                "near_unlinked_at_best_plus_three",
+                best + 3,
+                false,
+                OrphanEvictionRank::NearTipUnlinked {
+                    rev_tip_distance: Reverse(2),
+                    height: best + 3,
+                },
+            ),
+            (
+                "near_unlinked_at_best",
+                best,
+                false,
+                OrphanEvictionRank::NearTipUnlinked {
+                    rev_tip_distance: Reverse(1),
+                    height: best,
+                },
+            ),
+            (
+                "near_unlinked_at_best_plus_two",
+                best + 2,
+                false,
+                OrphanEvictionRank::NearTipUnlinked {
+                    rev_tip_distance: Reverse(1),
+                    height: best + 2,
+                },
+            ),
+            (
+                "near_unlinked_at_best_plus_one",
+                best + 1,
+                false,
+                OrphanEvictionRank::NearTipUnlinked {
+                    rev_tip_distance: Reverse(0),
+                    height: best + 1,
+                },
+            ),
+            (
+                "near_linked_at_tip",
+                best + 1,
+                true,
+                OrphanEvictionRank::NearTipLinked { height: best + 1 },
+            ),
+        ];
+        assert_strictly_increasing_ranks(horizon, best, best, &tier_cases);
+    }
+
+    #[test]
+    fn orphan_eviction_rank_orders_window_boundaries() {
+        let w = BLOCKCHAIN_DATABASE_ORPHAN_TIP_WINDOW;
+        let horizon = 50;
+        let best = 500;
+        let next = best + 1;
+
+        // Exact `horizon` and `BLOCKCHAIN_DATABASE_ORPHAN_TIP_WINDOW` (`w`) boundary transitions:
+        // - `FarUnlinked` (`tip_distance == w + 1`) is evicted before `StaleLinked` (`height == best - w - 1`).
+        // - Linked `height == best - w` sits on the inside edge of `NearTipLinked`, above `NearTipUnlinked`.
+        let boundary_cases = [
+            (
+                "horizon_boundary_unlinked",
+                horizon,
+                false,
+                OrphanEvictionRank::AtOrBelowHorizon { height: horizon },
+            ),
+            (
+                "far_unlinked_below_window_boundary",
+                next - (w + 1),
+                false,
+                OrphanEvictionRank::FarUnlinked {
+                    rev_tip_distance: Reverse(w + 1),
+                    height: next - (w + 1),
+                },
+            ),
+            (
+                "far_unlinked_above_window_boundary",
+                next + w + 1,
+                false,
+                OrphanEvictionRank::FarUnlinked {
+                    rev_tip_distance: Reverse(w + 1),
+                    height: next + w + 1,
+                },
+            ),
+            (
+                "stale_linked_older",
+                horizon + 1,
+                true,
+                OrphanEvictionRank::StaleLinked { height: horizon + 1 },
+            ),
+            (
+                "stale_linked_just_outside_window",
+                best - w - 1,
+                true,
+                OrphanEvictionRank::StaleLinked { height: best - w - 1 },
+            ),
+            (
+                "near_unlinked_lower_window_boundary",
+                next - w,
+                false,
+                OrphanEvictionRank::NearTipUnlinked {
+                    rev_tip_distance: Reverse(w),
+                    height: next - w,
+                },
+            ),
+            (
+                "near_unlinked_upper_window_boundary",
+                next + w,
+                false,
+                OrphanEvictionRank::NearTipUnlinked {
+                    rev_tip_distance: Reverse(w),
+                    height: next + w,
+                },
+            ),
+            (
+                "near_unlinked_at_best_plus_one",
+                best + 1,
+                false,
+                OrphanEvictionRank::NearTipUnlinked {
+                    rev_tip_distance: Reverse(0),
+                    height: best + 1,
+                },
+            ),
+            (
+                "near_linked_at_exact_window_boundary",
+                best - w,
+                true,
+                OrphanEvictionRank::NearTipLinked { height: best - w },
+            ),
+        ];
+        assert_strictly_increasing_ranks(horizon, best, best, &boundary_cases);
+    }
+
+    #[test]
+    fn orphan_eviction_rank_handles_synced_ahead_header_tip() {
+        let w = BLOCKCHAIN_DATABASE_ORPHAN_TIP_WINDOW;
+        let horizon = 50;
+        let best = 500;
+        let header_tip = 550;
+
+        // Synced-ahead headers case (`header_tip_height > best_block_height`):
+        // Unlinked block bodies within `(best + 1)..=header_tip` all get distance 0, while `claimed_height == best`
+        // still gets distance 1 and the upper `tip_distance == w` boundary shifts to `header_tip + w`.
+        let synced_ahead_cases = [
+            (
+                "synced_ahead_far_above_header_tip",
+                header_tip + w + 1,
+                false,
+                OrphanEvictionRank::FarUnlinked {
+                    rev_tip_distance: Reverse(w + 1),
+                    height: header_tip + w + 1,
+                },
+            ),
+            (
+                "synced_ahead_stale_linked",
+                best - w - 1,
+                true,
+                OrphanEvictionRank::StaleLinked { height: best - w - 1 },
+            ),
+            (
+                "synced_ahead_upper_window_boundary",
+                header_tip + w,
+                false,
+                OrphanEvictionRank::NearTipUnlinked {
+                    rev_tip_distance: Reverse(w),
+                    height: header_tip + w,
+                },
+            ),
+            (
+                "synced_ahead_claiming_best",
+                best,
+                false,
+                OrphanEvictionRank::NearTipUnlinked {
+                    rev_tip_distance: Reverse(1),
+                    height: best,
+                },
+            ),
+            (
+                "synced_ahead_header_tip_plus_one",
+                header_tip + 1,
+                false,
+                OrphanEvictionRank::NearTipUnlinked {
+                    rev_tip_distance: Reverse(1),
+                    height: header_tip + 1,
+                },
+            ),
+            (
+                "synced_ahead_span_start_best_plus_one",
+                best + 1,
+                false,
+                OrphanEvictionRank::NearTipUnlinked {
+                    rev_tip_distance: Reverse(0),
+                    height: best + 1,
+                },
+            ),
+            (
+                "synced_ahead_span_end_header_tip",
+                header_tip,
+                false,
+                OrphanEvictionRank::NearTipUnlinked {
+                    rev_tip_distance: Reverse(0),
+                    height: header_tip,
+                },
+            ),
+            (
+                "synced_ahead_near_linked_boundary",
+                best - w,
+                true,
+                OrphanEvictionRank::NearTipLinked { height: best - w },
+            ),
+        ];
+        assert_strictly_increasing_ranks(horizon, best, header_tip, &synced_ahead_cases);
     }
 }
