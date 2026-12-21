@@ -80,6 +80,8 @@ struct FeePerGramStatsResponse;
 
 struct InboundTransaction;
 
+struct LegacyTransactionStatus;
+
 struct OutboundTransaction;
 
 /**
@@ -256,6 +258,8 @@ struct TariPaymentRecord {
   unsigned long long mined_timestamp;
   unsigned int direction;
 };
+
+
 
 
 

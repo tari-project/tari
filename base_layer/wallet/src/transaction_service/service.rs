@@ -224,6 +224,8 @@ pub struct TransactionService<TBackend, TWalletConnectivity, TKeyManagerInterfac
     base_node_service: BaseNodeServiceHandle,
     base_node_chain_metadata: Option<ChainMetadata>,
     base_node_is_synced: Option<bool>,
+    last_lock_height_check_tip: Option<u64>,
+    max_lock_height_check_tip: Option<u64>,
     validation_in_progress: Arc<Mutex<()>>,
     in_flight_burn_proofs: Arc<std::sync::Mutex<HashSet<FixedHash>>>,
 }
@@ -297,6 +299,8 @@ where
             base_node_service,
             base_node_chain_metadata: None,
             base_node_is_synced: None,
+            last_lock_height_check_tip: None,
+            max_lock_height_check_tip: None,
             validation_in_progress: Arc::new(Mutex::new(())),
             in_flight_burn_proofs: Arc::new(std::sync::Mutex::new(HashSet::new())),
         })
@@ -337,10 +341,18 @@ where
 
         debug!(target: LOG_TARGET, "Transaction Service started");
 
-        // On startup, check if any confirmed transactions should be locked based on the last known tip
-        let last_tip = self.db.get_last_scanned_height().unwrap_or(None).unwrap_or(0);
-        if let Err(e) = self.db.check_lock_height_status(last_tip) {
-            warn!(target: LOG_TARGET, "Failed to check lock height status on startup: {e}");
+        // On startup, lock or unlock confirmed transactions against the last scanned height. Without one there is no
+        // tip to compare against, so wait for the base node.
+        match self.db.get_last_scanned_height() {
+            Ok(Some(last_tip)) => match self.db.check_lock_height_status(last_tip) {
+                Ok(_) => {
+                    self.last_lock_height_check_tip = Some(last_tip);
+                    self.max_lock_height_check_tip = Some(last_tip);
+                },
+                Err(e) => warn!(target: LOG_TARGET, "Failed to check lock height status on startup: {e}"),
+            },
+            Ok(None) => debug!(target: LOG_TARGET, "No scanned height, skipping the startup lock height check"),
+            Err(e) => warn!(target: LOG_TARGET, "Failed to read the last scanned height on startup: {e}"),
         }
 
         loop {
@@ -1989,15 +2001,54 @@ where
     async fn handle_base_node_service_event(&mut self, event: Arc<BaseNodeEvent>) {
         match (*event).clone() {
             BaseNodeEvent::BaseNodeStateChanged(state) => {
+                let tip = state.chain_metadata.as_ref().map(|m| m.best_block_height());
                 trace!(
                     target: LOG_TARGET,
                     "Received BaseNodeStateChanged event (tip height: {:?}, is_synced: {:?})",
-                    state.chain_metadata.as_ref().map(|m| m.best_block_height()),
+                    tip,
                     state.is_synced,
                 );
                 self.base_node_chain_metadata = state.chain_metadata;
                 self.base_node_is_synced = state.is_synced;
+                // A syncing node reports a stale tip, which would relock confirmed transactions.
+                if let (Some(tip), Some(true)) = (tip, state.is_synced) {
+                    self.check_lock_height_status(tip);
+                }
             },
+        }
+    }
+
+    fn check_lock_height_status(&mut self, tip: u64) {
+        if self.last_lock_height_check_tip == Some(tip) {
+            return;
+        }
+        match self.db.check_lock_height_status(tip) {
+            Ok((changed, unlocked_detected)) => {
+                self.last_lock_height_check_tip = Some(tip);
+                // A row whose lock height is at or below an earlier pass's tip was announced by that pass and
+                // relocked by a lower tip since; don't announce it again.
+                let announced_up_to = self.max_lock_height_check_tip;
+                self.max_lock_height_check_tip = announced_up_to.max(Some(tip));
+                let events = unlocked_detected
+                    .into_iter()
+                    .filter(|(_, lock_height)| announced_up_to.is_none_or(|max| *lock_height > max))
+                    .map(|(tx_id, _)| TransactionEvent::DetectedTransactionConfirmed { tx_id, is_valid: true })
+                    .chain(
+                        (changed > 0).then(|| TransactionEvent::TransactionValidationStateChanged {
+                            faux: false,
+                            id: OperationId::new_random(),
+                        }),
+                    );
+                for event in events {
+                    let _size = self.event_publisher.send(Arc::new(event)).inspect_err(|e| {
+                        trace!(
+                            target: LOG_TARGET,
+                            "Error sending event, usually because there are no subscribers: {e:?}"
+                        );
+                    });
+                }
+            },
+            Err(e) => warn!(target: LOG_TARGET, "Failed to check lock height status at tip {tip}: {e}"),
         }
     }
 

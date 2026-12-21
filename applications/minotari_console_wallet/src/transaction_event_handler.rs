@@ -37,7 +37,7 @@ use tari_common_types::types::HashOutput;
 use tari_sidechain::{BurnClaimProof, CompleteClaimBurnProof};
 use tari_transaction_components::consensus::ConsensusManager;
 use tari_utilities::hex::Hex;
-use tokio::fs;
+use tokio::{fs, sync::broadcast};
 
 const LOG_TARGET: &str = "wallet::app::transaction_event_handler";
 
@@ -66,7 +66,15 @@ struct TransactionEventHandler {
 impl TransactionEventHandler {
     pub(self) async fn run(mut self) {
         let mut events = self.transaction_service.get_event_stream();
-        while let Ok(event) = events.recv().await {
+        loop {
+            let event = match events.recv().await {
+                Ok(event) => event,
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    warn!(target: LOG_TARGET, "Missed {n} from Transaction events");
+                    continue;
+                },
+                Err(broadcast::error::RecvError::Closed) => break,
+            };
             #[allow(clippy::single_match)]
             match &*event {
                 TransactionEvent::TransactionBurnConfirmed { output_hash, .. } => {
