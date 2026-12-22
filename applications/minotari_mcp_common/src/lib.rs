@@ -150,6 +150,7 @@ pub use tools::{
     get_required_string_param,
     get_required_u64_param,
 };
+pub use transport::MAX_MCP_LINE_BYTES;
 // Export all macros for public use
 // pub use protobuf_integration::{ReflectiveAutoDiscovery, EnhancedToolMetadata, ToolDocumentation, OpenApiSpec}; //
 // Disabled pending API compatibility fixes

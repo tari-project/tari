@@ -54,26 +54,12 @@ pub struct InputSanitizer {
     max_array_length: usize,
     max_object_depth: usize,
     allowed_html_entities: HashMap<String, String>,
+    unicode_normalization: bool,
 }
 
 impl Default for InputSanitizer {
     fn default() -> Self {
-        let mut html_entities = HashMap::new();
-        html_entities.insert("&lt;".to_string(), "<".to_string());
-        html_entities.insert("&gt;".to_string(), ">".to_string());
-        html_entities.insert("&quot;".to_string(), "\"".to_string());
-        html_entities.insert("&#39;".to_string(), "'".to_string());
-        html_entities.insert("&apos;".to_string(), "'".to_string());
-        html_entities.insert("&#x27;".to_string(), "'".to_string());
-        html_entities.insert("&#x2F;".to_string(), "/".to_string());
-        html_entities.insert("&#47;".to_string(), "/".to_string());
-
-        Self {
-            max_string_length: 65536, // 64KB max string
-            max_array_length: 1000,   // Max 1000 array elements
-            max_object_depth: 32,     // Max 32 levels of nesting
-            allowed_html_entities: html_entities,
-        }
+        Self::from_config(&InputSanitizationConfig::default())
     }
 }
 
@@ -108,6 +94,7 @@ impl InputSanitizer {
             max_array_length: config.max_array_length,
             max_object_depth: config.max_object_depth,
             allowed_html_entities: html_entities,
+            unicode_normalization: config.unicode_normalization,
         }
     }
 
@@ -149,7 +136,7 @@ impl InputSanitizer {
                 self.max_string_length
             )));
         }
-        if s.chars().any(char::is_control) || !s.nfc().eq(s.chars()) {
+        if s.chars().any(char::is_control) || (self.unicode_normalization && !s.nfc().eq(s.chars())) {
             return Err(McpError::invalid_request(format!(
                 "{key} must not contain control characters and must be NFC-normalized Unicode"
             )));
@@ -182,8 +169,12 @@ impl InputSanitizer {
             .filter(|&c| c == '\n' || c == '\t' || c == '\r' || (c >= ' ' && c != '\u{007F}') || c >= '\u{0080}')
             .collect();
 
-        // Normalize Unicode (NFC normalization)
-        let normalized = sanitized.as_str().nfc().collect::<String>();
+        // Normalize Unicode (NFC normalization) when configured
+        let normalized = if self.unicode_normalization {
+            sanitized.as_str().nfc().collect::<String>()
+        } else {
+            sanitized
+        };
 
         Ok(Value::String(normalized))
     }
@@ -550,6 +541,35 @@ mod tests {
             sanitizer
                 .validate_string_pattern("not_hex", &hex_pattern, "hex")
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn from_config_honors_unicode_normalization_and_html_entity_flags() {
+        let decomposed = "e\u{301}";
+        let raw_cfg = InputSanitizationConfig {
+            clean_html_entities: false,
+            unicode_normalization: false,
+            ..Default::default()
+        };
+        let raw_sanitizer = InputSanitizer::from_config(&raw_cfg);
+        assert_eq!(
+            raw_sanitizer.sanitize_input(&json!(decomposed)).unwrap(),
+            json!(decomposed)
+        );
+        assert_eq!(
+            raw_sanitizer.sanitize_input(&json!("&lt;ok&gt;")).unwrap(),
+            json!("&lt;ok&gt;")
+        );
+
+        let norm_sanitizer = InputSanitizer::from_config(&InputSanitizationConfig::default());
+        assert_eq!(
+            norm_sanitizer.sanitize_input(&json!(decomposed)).unwrap(),
+            json!("\u{e9}")
+        );
+        assert_eq!(
+            norm_sanitizer.sanitize_input(&json!("&lt;ok&gt;")).unwrap(),
+            json!("<ok>")
         );
     }
 }
