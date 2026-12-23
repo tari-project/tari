@@ -25,7 +25,7 @@ pub mod error;
 pub mod identity;
 
 #[cfg(feature = "base_node")]
-use tari_common_types::grpc_authentication::GrpcAuthentication;
+use tari_common_types::grpc_authentication::{GrpcAuthentication, GrpcCredential};
 #[cfg(feature = "base_node")]
 use tari_comms::multiaddr::{Multiaddr, Protocol};
 
@@ -44,13 +44,13 @@ pub(crate) fn is_grpc_loopback(address: &Multiaddr) -> bool {
 }
 
 #[cfg(feature = "base_node")]
-pub fn validate_grpc_auth_transport(
+pub fn validate_grpc_credentials_transport(
     address: &Multiaddr,
     tls_enabled: bool,
-    authentication: &GrpcAuthentication,
+    credentials: &[GrpcCredential],
     require_secure_auth: bool,
 ) -> Result<Option<String>, String> {
-    if tls_enabled || !matches!(authentication, GrpcAuthentication::Basic { .. }) || is_grpc_loopback(address) {
+    if tls_enabled || credentials.is_empty() || is_grpc_loopback(address) {
         return Ok(None);
     }
     if require_secure_auth {
@@ -68,9 +68,24 @@ pub fn validate_grpc_auth_transport(
     }
 }
 
+#[cfg(feature = "base_node")]
+pub fn validate_grpc_auth_transport(
+    address: &Multiaddr,
+    tls_enabled: bool,
+    authentication: &GrpcAuthentication,
+    require_secure_auth: bool,
+) -> Result<Option<String>, String> {
+    validate_grpc_credentials_transport(
+        address,
+        tls_enabled,
+        &authentication.to_credentials(),
+        require_secure_auth,
+    )
+}
+
 #[cfg(all(test, feature = "base_node"))]
 mod tests {
-    use tari_common_types::grpc_authentication::GrpcAuthentication;
+    use tari_common_types::grpc_authentication::{GrpcAuthentication, GrpcCredential};
     use tari_comms::multiaddr::Multiaddr;
 
     use super::*;
@@ -90,12 +105,21 @@ mod tests {
         assert!(err.contains("loopback"));
         assert!(err.contains("grpc_require_secure_auth=false"));
 
+        let creds = vec![GrpcCredential::new("alice", "pw1"), GrpcCredential::new("bob", "pw2")];
+        let list_err = validate_grpc_credentials_transport(&remote, false, &creds, true).unwrap_err();
+        assert_eq!(list_err, err);
+        assert_eq!(validate_grpc_credentials_transport(&remote, false, &[], true), Ok(None));
+
         let warn = validate_grpc_auth_transport(&remote, false, &basic(), false)
             .unwrap()
             .expect("expected warning");
         assert!(warn.contains("cleartext"));
         assert!(warn.contains("grpc_require_secure_auth=true"));
         assert!(!warn.contains("grpc_require_secure_auth=false"));
+        assert_eq!(
+            validate_grpc_credentials_transport(&remote, false, &creds, false),
+            Ok(Some(warn))
+        );
 
         let local_addrs = [
             "/ip4/127.0.0.1/tcp/18142",
@@ -106,9 +130,30 @@ mod tests {
         for local in local_addrs {
             let addr: Multiaddr = local.parse().unwrap();
             assert_eq!(validate_grpc_auth_transport(&addr, false, &basic(), true), Ok(None));
+            assert_eq!(
+                validate_grpc_credentials_transport(&addr, false, &creds, true),
+                Ok(None)
+            );
         }
         assert_eq!(validate_grpc_auth_transport(&remote, true, &basic(), true), Ok(None));
+        assert_eq!(
+            validate_grpc_credentials_transport(&remote, true, &creds, true),
+            Ok(None)
+        );
         let crafted: Multiaddr = "/ip4/10.0.0.1/tcp/18142/ip4/127.0.0.1".parse().unwrap();
         assert!(!is_grpc_loopback(&crafted));
+
+        // `grpc_credentials` configured alone (`grpc_authentication = None`) on `0.0.0.0` without TLS must warn by
+        // default and refuse startup when `grpc_require_secure_auth = true`.
+        let wildcard: Multiaddr = "/ip4/0.0.0.0/tcp/18142".parse().unwrap();
+        let (resolved_only_list, _) =
+            tari_common_types::grpc_authentication::resolve_grpc_credentials(&creds, &GrpcAuthentication::None);
+        let wildcard_warn = validate_grpc_credentials_transport(&wildcard, false, &resolved_only_list, false)
+            .unwrap()
+            .expect("expected cleartext warning on 0.0.0.0 with grpc_credentials alone");
+        assert!(wildcard_warn.contains("cleartext"));
+        let wildcard_err =
+            validate_grpc_credentials_transport(&wildcard, false, &resolved_only_list, true).unwrap_err();
+        assert!(wildcard_err.contains("grpc_require_secure_auth=false"));
     }
 }

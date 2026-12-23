@@ -31,7 +31,7 @@ use minotari_mcp_common::{
     wallet_rpc::{DEFAULT_MAX_FEE_PER_GRAM, DEFAULT_SPEND_BUDGET},
 };
 use serde::{Deserialize, Serialize};
-use tari_common_types::grpc_authentication::GrpcAuthentication;
+use tari_common_types::grpc_authentication::{GrpcAuthentication, GrpcCredential, validate_grpc_credentials};
 use tari_utilities::SafePassword;
 
 use crate::cli::Cli;
@@ -139,23 +139,7 @@ impl WalletMcpConfig {
             )?,
         };
 
-        let grpc_authentication = match (&cli.wallet_grpc_username, grpc_password) {
-            (Some(username), Some(password)) => GrpcAuthentication::Basic {
-                username: username.clone(),
-                password,
-            },
-            (None, None) => GrpcAuthentication::None,
-            (Some(_), None) => {
-                return Err(McpError::config_error(
-                    "Wallet gRPC username and password must be set together",
-                ));
-            },
-            (None, Some(_)) => {
-                return Err(McpError::config_error(
-                    "Wallet gRPC username and password must be set together",
-                ));
-            },
-        };
+        let grpc_authentication = build_grpc_authentication(cli.wallet_grpc_username.as_deref(), grpc_password)?;
 
         let wallet_grpc_config = WalletGrpcConfig {
             address: cli.wallet_grpc_address.clone(),
@@ -229,6 +213,36 @@ impl WalletMcpConfig {
         } else {
             format!("http://{}", self.wallet_grpc.address)
         }
+    }
+}
+
+fn build_grpc_authentication(username: Option<&str>, password: Option<SafePassword>) -> McpResult<GrpcAuthentication> {
+    match (username, password) {
+        (Some(user), Some(pass)) => {
+            if user.is_empty() {
+                return Err(McpError::config_error("Wallet gRPC username must not be empty"));
+            }
+            if pass.reveal().is_empty() {
+                return Err(McpError::config_error(
+                    "Wallet gRPC password must not be empty; provide a non-empty MINOTARI_WALLET_GRPC_PASSWORD or \
+                     --wallet-grpc-password-file",
+                ));
+            }
+            if pass.reveal() == b"<redacted>" {
+                return Err(McpError::config_error(
+                    "Wallet gRPC password cannot be the '<redacted>' placeholder",
+                ));
+            }
+            validate_grpc_credentials(&[GrpcCredential::new(user, pass.clone())]).map_err(McpError::config_error)?;
+            Ok(GrpcAuthentication::Basic {
+                username: user.to_string(),
+                password: pass,
+            })
+        },
+        (None, None) => Ok(GrpcAuthentication::None),
+        (Some(_), None) | (None, Some(_)) => Err(McpError::config_error(
+            "Wallet gRPC username and password must be set together",
+        )),
     }
 }
 
@@ -391,5 +405,36 @@ mod tests {
         let env_fn = |key: &str| (key == GRPC_PASSWORD_ENV).then(|| "secret".to_string());
         assert!(WalletMcpConfig::load_with_env(&cli(&["--wallet-grpc-username", "admin"]), |_| None).is_err());
         assert!(WalletMcpConfig::load_with_env(&cli(&[]), env_fn).is_err());
+    }
+
+    #[test]
+    fn empty_grpc_password_from_env_or_file_is_rejected() {
+        let empty_env = |key: &str| (key == GRPC_PASSWORD_ENV).then(String::new);
+        let err = WalletMcpConfig::load_with_env(&cli(&["--wallet-grpc-username", "admin"]), empty_env)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Wallet gRPC password must not be empty"), "{err}");
+
+        let dir = std::env::temp_dir().join(format!("tari_mcp_wallet_empty_pw_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty_pass_path = dir.join("empty_grpc_pass");
+        std::fs::write(&empty_pass_path, "\r\n").unwrap();
+
+        let file_err = WalletMcpConfig::load_with_env(
+            &cli(&[
+                "--wallet-grpc-username",
+                "admin",
+                "--wallet-grpc-password-file",
+                empty_pass_path.to_str().unwrap(),
+            ]),
+            |_| None,
+        )
+        .unwrap_err()
+        .to_string();
+        drop(std::fs::remove_dir_all(&dir));
+        assert!(
+            file_err.contains("Wallet gRPC password must not be empty"),
+            "{file_err}"
+        );
     }
 }

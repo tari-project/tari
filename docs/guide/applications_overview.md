@@ -99,7 +99,8 @@ These rules apply to every application that uses a log4rs YAML file (`--log-conf
 - `base_node.grpc_enabled=<bool>` - Enable gRPC server
 - `base_node.grpc_address=<address>` - gRPC server address
 - `base_node.grpc_server_allow_methods=<methods>` - Allowed gRPC methods (comma-separated)
-- `base_node.grpc_authentication=<auth>` - gRPC authentication mode
+- `base_node.grpc_credentials=<json-array>` - gRPC Basic credentials list (`[{"username":"...","password":"..."}]` or `none`)
+- `base_node.grpc_authentication=<auth>` - gRPC authentication mode (deprecated; use `base_node.grpc_credentials`)
 - `base_node.grpc_tls_enabled=<bool>` - Enable gRPC TLS
 
 **LMDB Configuration**:
@@ -384,7 +385,8 @@ The wallet supports extensive subcommands for various operations:
 
 - `wallet.grpc_enabled=<bool>` - Enable gRPC server
 - `wallet.grpc_address=<address>` - gRPC bind address (default: "127.0.0.1:18143")
-- `wallet.grpc_authentication=<auth>` - gRPC authentication (username/password)
+- `wallet.grpc_credentials=<json-array>` - gRPC Basic credentials list (`[{"username":"...","password":"..."}]` or `none`)
+- `wallet.grpc_authentication=<auth>` - gRPC authentication (deprecated; use `wallet.grpc_credentials`)
 - `wallet.grpc_tls_enabled=<bool>` - Enable gRPC TLS
 
 **Transaction Service Configuration**:
