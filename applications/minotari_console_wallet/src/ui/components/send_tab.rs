@@ -265,12 +265,12 @@ impl SendTab {
                                             return KeyHandled::Handled;
                                         }
                                     },
-                                    _ => {
-                                        self.error_message = Some(
-                                            "Could not connect to Ledger. Please ensure your Ledger is connected and \
-                                             unlocked.\nPress Enter to continue."
-                                                .to_string(),
-                                        );
+                                    Err(e) => {
+                                        self.error_message = Some(format!(
+                                            "Could not connect to Ledger ({e}). Please ensure your Ledger is \
+                                             connected, unlocked, and running the Minotari Wallet app.\nPress Enter \
+                                             to continue."
+                                        ));
                                         return KeyHandled::Handled;
                                     },
                                 }
