@@ -624,7 +624,8 @@ pub fn serialize_to_json<T: Serialize>(object: &T) -> Result<Zeroizing<String>, 
 /// ## Returns
 /// Result to check if successful or not, string will indicate reason on error
 pub fn save_as_json<P: AsRef<Path>, T: Serialize>(path: P, object: &T) -> Result<(), IdentityError> {
-    // Writers in this process (e.g. the node's Tor callback and bootstrap) share the fixed temp name, so take turns.
+    // Writers in this process (e.g. the node's Tor callback and bootstrap) share the per-process temp name, so take
+    // turns.
     // Serializing inside the lock means a stale snapshot can never overwrite a newer one.
     // No cross-process lock: other processes (minotari_peer_sync) load without persisting.
     static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -713,11 +714,18 @@ fn identity_dir(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-/// Writes the identity file by writing and syncing `<name>.tmp` and renaming it over `path`, so a crash at any point
-/// leaves either the old or the new file, never a partial one. `save_as_json` has already resolved a symlink at
-/// `path`, so the rename never replaces the link. Only mode 0600 carries over to the new inode: SELinux/AppArmor
-/// labels, POSIX ACLs and other xattrs on the old file are lost, and an immutable (`chattr +i`) file makes the rename
-/// fail.
+#[cfg(target_family = "unix")]
+fn identity_temp_path(path: &Path, pid: u32) -> PathBuf {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{pid}.tmp"));
+    PathBuf::from(tmp)
+}
+
+/// Writes the identity file by writing and syncing `<name>.<pid>.tmp` and renaming it over `path`, so a crash at any
+/// point leaves either the old or the new file, never a partial one, and concurrent processes never clobber each
+/// other's temporary file. `save_as_json` has already resolved a symlink at `path`, so the rename never replaces the
+/// link. Only mode 0600 carries over to the new inode: SELinux/AppArmor labels, POSIX ACLs and other xattrs on the old
+/// file are lost, and an immutable (`chattr +i`) file makes the rename fail.
 #[cfg(target_family = "unix")]
 fn write_identity_file(path: &Path, header: &[u8], contents: &[u8]) -> io::Result<()> {
     let tmp = write_identity_temp_file(path, header, contents)?;
@@ -733,17 +741,15 @@ fn write_identity_file(path: &Path, header: &[u8], contents: &[u8]) -> io::Resul
     Ok(())
 }
 
-/// Writes and syncs `<path>.tmp` with 0600 permissions and returns its path. The permissions are applied before any
-/// contents are written, so the secret is never readable by other users.
+/// Writes and syncs `<path>.<pid>.tmp` with 0600 permissions and returns its path. The permissions are applied before
+/// any contents are written, so the secret is never readable by other users.
 #[cfg(target_family = "unix")]
 fn write_identity_temp_file(path: &Path, header: &[u8], contents: &[u8]) -> io::Result<PathBuf> {
     use std::{
         io::Write,
         os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     };
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
+    let tmp = identity_temp_path(path, std::process::id());
     // A temp file left by a crashed write would make `create_new` fail forever; it is never the live identity.
     match fs::remove_file(&tmp) {
         Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
@@ -1021,7 +1027,7 @@ fn is_dir_read_only(dir: &Path) -> bool {
     let Ok(c_dir) = CString::new(dir.as_os_str().as_bytes()) else {
         return false;
     };
-    // W_OK | X_OK: saving writes `<name>.tmp` in `dir` and renames it over the identity file.
+    // W_OK | X_OK: saving writes `<name>.<pid>.tmp` in `dir` and renames it over the identity file.
     // SAFETY: `c_dir` is a valid NUL-terminated C string that outlives the `access` call.
     if unsafe { libc::access(c_dir.as_ptr(), libc::W_OK | libc::X_OK) } != 0 {
         return matches!(
@@ -1704,9 +1710,7 @@ mod test {
     }
 
     fn tmp_path(path: &Path) -> PathBuf {
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        PathBuf::from(tmp)
+        identity_temp_path(path, std::process::id())
     }
 
     #[test]
@@ -1743,13 +1747,15 @@ mod test {
         let original = fs::read(&path).unwrap();
 
         // Simulates dying after the temp file is written and synced, before the rename.
-        write_identity_temp_file(&path, b"", b"partial").unwrap();
+        let stale_tmp = write_identity_temp_file(&path, b"", b"partial").unwrap();
+        assert_eq!(stale_tmp, identity_temp_path(&path, std::process::id()));
         assert_eq!(fs::read(&path).unwrap(), original);
-        assert!(tmp_path(&path).exists());
+        assert!(stale_tmp.exists());
+        assert_eq!(mode(&stale_tmp), 0o600);
 
         // The next write must not be blocked by the stale temp file.
         load_node_identity(&path, TransportType::Tcp, true).unwrap();
-        assert!(!tmp_path(&path).exists());
+        assert!(!stale_tmp.exists());
         assert_ne!(fs::read(&path).unwrap(), original);
     }
 
@@ -2798,6 +2804,34 @@ mod test {
             .unwrap()
             .verify(loaded.public_key(), loaded.features(), &loaded.public_addresses())
             .unwrap();
+    }
+
+    #[test]
+    fn failed_rename_cleans_up_unique_temp_file() {
+        let dir = owner_only_tempdir();
+        let target_dir = dir.path().join("identity.json");
+        fs::create_dir_all(&target_dir).unwrap();
+
+        // `target_dir` is a directory, so `write_identity_temp_file` succeeds and `fs::rename` fails (`EISDIR`),
+        // exercising the post-write cleanup path.
+        let err = write_identity_file(&target_dir, b"// hdr\n", b"{}").unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            !tmp_path(&target_dir).exists(),
+            "failed rename must remove its temporary file"
+        );
+    }
+
+    #[test]
+    fn save_does_not_touch_another_process_temp_file() {
+        let (_dir, path, _id) = fresh_identity_file(false);
+        let other_tmp = identity_temp_path(&path, std::process::id().wrapping_add(1));
+        fs::write(&other_tmp, b"other process").unwrap();
+
+        load_node_identity(&path, TransportType::Tcp, true).unwrap();
+
+        assert_eq!(fs::read(&other_tmp).unwrap(), b"other process");
+        assert!(!tmp_path(&path).exists());
     }
 }
 
