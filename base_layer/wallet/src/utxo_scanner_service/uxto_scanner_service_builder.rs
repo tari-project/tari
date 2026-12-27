@@ -59,12 +59,14 @@ impl Debug for UtxoScannerMode {
     }
 }
 
+const DEFAULT_SCANNING_INTERVAL_SECS: u64 = 60;
+
 #[derive(Debug, Clone)]
 pub struct UtxoScannerServiceBuilder<TWalletClientFactory> {
     retry_limit: usize,
     mode: Option<UtxoScannerMode>,
     client_factory: Option<TWalletClientFactory>,
-    scanning_interval: u64,
+    scanning_interval: Option<u64>,
 }
 
 impl<T> Default for UtxoScannerServiceBuilder<T> {
@@ -73,7 +75,7 @@ impl<T> Default for UtxoScannerServiceBuilder<T> {
             retry_limit: 0,
             mode: None,
             client_factory: None,
-            scanning_interval: 60, // Default scanning interval in seconds
+            scanning_interval: None,
         }
     }
 }
@@ -97,7 +99,7 @@ impl<T: HttpClientFactory + Clone + Send + Sync + 'static> UtxoScannerServiceBui
     }
 
     pub fn with_scanning_interval(&mut self, interval: u64) -> &mut Self {
-        self.scanning_interval = interval;
+        self.scanning_interval = Some(interval);
         self
     }
 
@@ -131,7 +133,7 @@ impl<T: HttpClientFactory + Clone + Send + Sync + 'static> UtxoScannerServiceBui
             self.mode.clone().unwrap_or_default(),
             resources,
             shutdown_signal,
-            wallet.config.scanning_interval,
+            self.scanning_interval.unwrap_or(wallet.config.scanning_interval),
             event_sender,
             wallet.key_manager_service.clone(),
         ))
@@ -174,9 +176,97 @@ impl<T: HttpClientFactory + Clone + Send + Sync + 'static> UtxoScannerServiceBui
             self.mode.clone().unwrap_or_default(),
             resources,
             shutdown_signal,
-            self.scanning_interval,
+            self.scanning_interval.unwrap_or(DEFAULT_SCANNING_INTERVAL_SECS),
             event_sender,
             key_manager,
         ))
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use std::sync::Arc;
+
+    use tari_common::configuration::Network;
+    use tari_common_types::seeds::cipher_seed::CipherSeed;
+    use tari_comms::{peer_manager::PeerFeatures, test_utils::node_identity::build_node_identity};
+    use tari_p2p::auto_update::AutoUpdateConfig;
+    use tari_shutdown::Shutdown;
+    use tari_transaction_components::{consensus::ConsensusManager, crypto_factories::CryptoFactories};
+    use tari_transaction_key_manager::storage::sqlite_db::TransactionKeyManagerSqliteDatabase;
+    use tari_utilities::SafePassword;
+    use url::Url;
+
+    use super::UtxoScannerServiceBuilder;
+    use crate::{
+        WalletSqlite,
+        client::http_client_factory::{DefaultHttpClientFactory, HttpClientFactory},
+        config::WalletConfig,
+        output_manager_service::storage::{database::OutputManagerDatabase, sqlite_db::OutputManagerSqliteDatabase},
+        storage::{database::WalletDatabase, sqlite_db::wallet::WalletSqliteDatabase},
+        test_utils::make_wallet_database_memory_connection,
+        transaction_service::storage::sqlite_db::TransactionServiceSqliteDatabase,
+    };
+
+    #[tokio::test]
+    async fn build_with_wallet_honors_explicit_scanning_interval_and_falls_back_to_wallet_config() {
+        let conn = make_wallet_database_memory_connection();
+        let passphrase = SafePassword::from("builder-test-passphrase");
+        let wallet_backend = WalletSqliteDatabase::new(conn.clone(), passphrase).unwrap();
+        let cipher = wallet_backend.cipher();
+        let wallet_db = WalletDatabase::new(wallet_backend);
+        let oms_backend = OutputManagerSqliteDatabase::new(conn.clone());
+        let oms_db = OutputManagerDatabase::new(oms_backend.clone());
+        let tx_backend = TransactionServiceSqliteDatabase::new(conn.clone(), cipher.clone());
+        let km_backend = TransactionKeyManagerSqliteDatabase::init(conn, cipher);
+
+        let config = WalletConfig {
+            network: Network::LocalNet,
+            scanning_interval: 120,
+            http_server_url: "http://127.0.0.1:18142".to_string(),
+            fallback_http_server_url: "http://127.0.0.1:18143".to_string(),
+            ..Default::default()
+        };
+        let shutdown = Shutdown::new();
+        let wallet: WalletSqlite = WalletSqlite::start(
+            config,
+            AutoUpdateConfig::default(),
+            build_node_identity(PeerFeatures::COMMUNICATION_CLIENT),
+            ConsensusManager::builder(Network::LocalNet).build(),
+            CryptoFactories::default(),
+            wallet_db,
+            oms_db,
+            tx_backend,
+            oms_backend,
+            km_backend,
+            shutdown.to_signal(),
+            CipherSeed::random(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let factory = DefaultHttpClientFactory::new(
+            Url::parse("http://127.0.0.1:18142").unwrap(),
+            Url::parse("http://127.0.0.1:18143").unwrap(),
+        );
+
+        let default_scanner = UtxoScannerServiceBuilder::default()
+            .with_client_factory(factory.clone())
+            .build_with_wallet(&wallet, shutdown.to_signal())
+            .await
+            .unwrap();
+        assert_eq!(default_scanner.scanning_interval, 120);
+
+        let custom_scanner = UtxoScannerServiceBuilder::default()
+            .with_client_factory(factory)
+            .with_scanning_interval(15)
+            .build_with_wallet(&wallet, shutdown.to_signal())
+            .await
+            .unwrap();
+        assert_eq!(custom_scanner.scanning_interval, 15);
+
+        shutdown.trigger();
+        let _ignore = Arc::strong_count(&wallet.node_identity);
     }
 }
