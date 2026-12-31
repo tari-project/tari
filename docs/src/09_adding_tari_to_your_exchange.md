@@ -85,7 +85,7 @@ Example Convention:
 - 4.2.0-rc.0 → Nextnet
 - 4.2.0-pre.0 → Esmeralda 
 
-Official binary releases can be found on the GitHub project release page at [github.com/tari-project/tari/releases](github.com/tari-project/tari/releases)
+Official binary releases can be found on the GitHub project release page at [github.com/tari-project/tari/releases](https://github.com/tari-project/tari/releases)
 
 # Setting up Minotari
 You will require the following CLI tools from the release to set up MinoTari:
