@@ -410,24 +410,47 @@ impl DhtActor {
         }
     }
 
-    // Helper function to check if all peer addresses are excluded
-    async fn check_if_addresses_excluded(
-        excluded_dial_addresses: Vec<MultiaddrRange>,
-        peer_manager: &PeerManager,
-        node_id: NodeId,
+    fn check_own_addresses_excluded(
+        excluded_dial_addresses: &[MultiaddrRange],
+        node_identity: &NodeIdentity,
     ) -> Result<(), DhtActorError> {
-        if !excluded_dial_addresses.is_empty() {
-            let addresses = peer_manager.get_peer_multi_addresses(&node_id).await?;
-            if addresses
+        if excluded_dial_addresses.is_empty() {
+            return Ok(());
+        }
+        let own_addresses = node_identity.public_addresses();
+        if !own_addresses.is_empty() &&
+            own_addresses
+                .iter()
+                .all(|addr| excluded_dial_addresses.iter().any(|v| v.contains(addr)))
+        {
+            warn!(
+                target: LOG_TARGET,
+                "All local node public addresses are excluded. Not broadcasting join or initiating discovery."
+            );
+            return Err(DhtActorError::AllPeerAddressesAreExcluded);
+        }
+        Ok(())
+    }
+
+    async fn check_peer_addresses_excluded(
+        excluded_dial_addresses: &[MultiaddrRange],
+        peer_manager: &PeerManager,
+        node_id: &NodeId,
+    ) -> Result<(), DhtActorError> {
+        if excluded_dial_addresses.is_empty() {
+            return Ok(());
+        }
+        let addresses = peer_manager.get_peer_multi_addresses(node_id).await?;
+        if !addresses.is_empty() &&
+            addresses
                 .iter()
                 .all(|addr| excluded_dial_addresses.iter().any(|v| v.contains(addr.address())))
-            {
-                warn!(
-                    target: LOG_TARGET,
-                    "All peer addresses are excluded. Not broadcasting join message."
-                );
-                return Err(DhtActorError::AllPeerAddressesAreExcluded);
-            }
+        {
+            warn!(
+                target: LOG_TARGET,
+                "All addresses for peer '{node_id}' are excluded."
+            );
+            return Err(DhtActorError::AllPeerAddressesAreExcluded);
         }
         Ok(())
     }
@@ -439,12 +462,10 @@ impl DhtActor {
         match request {
             SendJoin => {
                 let node_identity = Arc::clone(&self.node_identity);
-                let peer_manager = Arc::clone(&self.peer_manager);
                 let outbound_requester = self.outbound_requester.clone();
                 let excluded_dial_addresses = self.config.excluded_dial_addresses.clone();
                 Box::pin(Self::broadcast_join(
                     node_identity,
-                    peer_manager,
                     excluded_dial_addresses.into_vec(),
                     outbound_requester,
                 ))
@@ -554,17 +575,18 @@ impl DhtActor {
                 let discovery = self.discovery.clone();
                 let peer_manager = self.peer_manager.clone();
                 let node_identity = self.node_identity.clone();
-                let excluded_dial_addresses = self.config.excluded_dial_addresses.clone();
+                let excluded_dial_addresses = self.config.excluded_dial_addresses.clone().into_vec();
 
                 Box::pin(async move {
-                    DhtActor::check_if_addresses_excluded(
-                        excluded_dial_addresses.into_vec(),
-                        &peer_manager,
-                        node_identity.node_id().clone(),
-                    )
-                    .await?;
-                    let mut task = DiscoveryDialTask::new(connectivity, peer_manager, discovery);
-                    let result = task.run(public_key).await;
+                    let result = match DhtActor::check_own_addresses_excluded(&excluded_dial_addresses, &node_identity)
+                    {
+                        Ok(()) => {
+                            let mut task =
+                                DiscoveryDialTask::new(connectivity, peer_manager, discovery, excluded_dial_addresses);
+                            task.run(public_key).await
+                        },
+                        Err(err) => Err(err),
+                    };
                     let _result = reply.send(result);
                     Ok(())
                 })
@@ -588,16 +610,10 @@ impl DhtActor {
 
     async fn broadcast_join(
         node_identity: Arc<NodeIdentity>,
-        peer_manager: Arc<PeerManager>,
         excluded_dial_addresses: Vec<MultiaddrRange>,
         mut outbound_requester: OutboundMessageRequester,
     ) -> Result<(), DhtActorError> {
-        DhtActor::check_if_addresses_excluded(
-            excluded_dial_addresses,
-            peer_manager.as_ref(),
-            node_identity.node_id().clone(),
-        )
-        .await?;
+        DhtActor::check_own_addresses_excluded(&excluded_dial_addresses, &node_identity)?;
         let message = JoinMessage::from(&node_identity);
 
         debug!(target: LOG_TARGET, "Sending Join message to peers");
@@ -772,19 +788,25 @@ impl DhtActor {
                 (candidates, true)
             },
         };
-        if config.excluded_dial_addresses.is_empty() || only_connected_nodes {
+        if config.excluded_dial_addresses.is_empty() || only_connected_nodes || peers.is_empty() {
             return Ok(peers);
         };
 
         let mut filtered_peers = Vec::with_capacity(peers.len());
-        let peer_addresses = peer_manager.get_peers_multi_addresses(&peers).await?;
+        let peer_addresses = match peer_manager.get_peers_multi_addresses(&peers).await {
+            Ok(peer_addresses) => peer_addresses,
+            Err(PeerManagerError::PeerNotFound(_)) => return Ok(Vec::new()),
+            Err(err) => return Err(err.into()),
+        };
         for (id, addresses) in &peer_addresses {
-            if addresses.iter().all(|addr| {
-                config
-                    .excluded_dial_addresses
-                    .iter()
-                    .any(|v| v.contains(addr.address()))
-            }) {
+            if addresses.is_empty() ||
+                addresses.iter().all(|addr| {
+                    config
+                        .excluded_dial_addresses
+                        .iter()
+                        .any(|v| v.contains(addr.address()))
+                })
+            {
                 trace!(target: LOG_TARGET, "Peer '{id}' has only excluded addresses. Skipping.");
             } else {
                 filtered_peers.push(id.clone());
@@ -807,6 +829,7 @@ struct DiscoveryDialTask {
     connectivity: ConnectivityRequester,
     peer_manager: Arc<PeerManager>,
     discovery: DhtDiscoveryRequester,
+    excluded_dial_addresses: Vec<MultiaddrRange>,
 }
 
 impl DiscoveryDialTask {
@@ -814,22 +837,40 @@ impl DiscoveryDialTask {
         connectivity: ConnectivityRequester,
         peer_manager: Arc<PeerManager>,
         discovery: DhtDiscoveryRequester,
+        excluded_dial_addresses: Vec<MultiaddrRange>,
     ) -> Self {
         Self {
             connectivity,
             peer_manager,
             discovery,
+            excluded_dial_addresses,
         }
+    }
+
+    async fn active_connection(&mut self, node_id: &NodeId) -> Result<Option<PeerConnection>, DhtActorError> {
+        Ok(self
+            .connectivity
+            .get_connection(node_id.clone(), RefKind::Weak)
+            .await?
+            .filter(PeerConnection::is_connected))
     }
 
     pub async fn run(&mut self, public_key: CommsPublicKey) -> Result<PeerConnection, DhtActorError> {
         if self.peer_manager.exists(&public_key).await? {
             let node_id = NodeId::from_public_key(&public_key);
+            if let Some(conn) = self.active_connection(&node_id).await? {
+                return Ok(conn);
+            }
+            DhtActor::check_peer_addresses_excluded(&self.excluded_dial_addresses, &self.peer_manager, &node_id)
+                .await?;
             // DHT discovery dials are weak — they exist to surface a working route to the
             // public key, not to hold the connection open beyond the lookup. Callers wanting
             // persistence upgrade via `clone_strong`.
             match self.connectivity.dial_peer(node_id, RefKind::Weak).await {
                 Ok(conn) => Ok(conn),
+                Err(ConnectivityError::ConnectionFailed(ConnectionManagerError::AllPeerAddressesAreExcluded(_))) => {
+                    Err(DhtActorError::AllPeerAddressesAreExcluded)
+                },
                 Err(ConnectivityError::ConnectionFailed(err)) => match err {
                     ConnectionManagerError::ConnectFailedMaximumAttemptsReached |
                     ConnectionManagerError::DialConnectFailedAllAddresses => {
@@ -857,7 +898,7 @@ impl DiscoveryDialTask {
         let timer = Instant::now();
         let _result = self
             .discovery
-            .discover_peer(public_key.clone(), public_key.into())
+            .discover_peer(public_key.clone(), public_key.clone().into())
             .await?;
         debug!(
             target: LOG_TARGET,
@@ -865,8 +906,20 @@ impl DiscoveryDialTask {
             node_id,
             timer.elapsed()
         );
-        let conn = self.connectivity.dial_peer(node_id, RefKind::Weak).await?;
-        Ok(conn)
+        if let Some(conn) = self.active_connection(&node_id).await? {
+            return Ok(conn);
+        }
+        if self.peer_manager.exists(&public_key).await? {
+            DhtActor::check_peer_addresses_excluded(&self.excluded_dial_addresses, &self.peer_manager, &node_id)
+                .await?;
+        }
+        match self.connectivity.dial_peer(node_id, RefKind::Weak).await {
+            Ok(conn) => Ok(conn),
+            Err(ConnectivityError::ConnectionFailed(ConnectionManagerError::AllPeerAddressesAreExcluded(_))) => {
+                Err(DhtActorError::AllPeerAddressesAreExcluded)
+            },
+            Err(err) => Err(err.into()),
+        }
     }
 }
 
@@ -1433,6 +1486,212 @@ mod test {
             .unwrap()
             .unwrap();
         assert_eq!(got_ts, ts);
+
+        shutdown.trigger();
+    }
+
+    #[tokio::test]
+    async fn excluded_dial_addresses_allow_own_join_and_handle_empty_or_excluded_targets() {
+        let node_identity = Arc::new(NodeIdentity::random(
+            &mut rand::rng(),
+            "/ip4/127.0.0.1/tcp/18189".parse().unwrap(),
+            tari_comms::peer_manager::PeerFeatures::COMMUNICATION_NODE,
+        ));
+        let peer_manager = build_peer_manager_with_node_identity(&node_identity);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (connectivity_manager, mock) = create_connectivity_mock();
+        let connectivity_mock = mock.spawn();
+        let (actor_tx, actor_rx) = mpsc::unbounded_channel();
+        let mut requester = DhtRequester::new(actor_tx);
+        let (discovery, discovery_mock) = create_dht_discovery_mock(Duration::from_secs(10));
+        let discovery_state = discovery_mock.get_shared_state();
+        discovery_mock.spawn();
+        let shutdown = Shutdown::new();
+
+        let config = Arc::new(DhtConfig {
+            excluded_dial_addresses: vec!["/ip4/127.0.0.1/tcp/9999".parse().unwrap()].into(),
+            ..DhtConfig::default_local_test()
+        });
+        DhtActor::new(
+            config.clone(),
+            db_connection(),
+            node_identity.clone(),
+            peer_manager.clone(),
+            connectivity_manager.clone(),
+            OutboundMessageRequester::new(out_tx),
+            actor_rx,
+            discovery,
+            shutdown.to_signal(),
+        )
+        .spawn();
+
+        requester.send_join().await.unwrap();
+        let (params, _) = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("Join message should be broadcast when own address is not excluded")
+            .map(|req| unwrap_oms_send_msg!(req))
+            .unwrap();
+        assert_eq!(params.dht_message_type, DhtMessageType::Join);
+
+        let unknown = make_node_identity();
+        let empty = DhtActor::select_peers(
+            &config,
+            node_identity.clone(),
+            peer_manager.clone(),
+            connectivity_manager.clone(),
+            BroadcastStrategy::DirectPublicKey(Box::new(unknown.public_key().clone())),
+        )
+        .await
+        .unwrap();
+        assert!(empty.is_empty());
+
+        let peer_at = |addr: &str| {
+            NodeIdentity::random(
+                &mut rand::rng(),
+                addr.parse().unwrap(),
+                tari_comms::peer_manager::PeerFeatures::COMMUNICATION_NODE,
+            )
+            .to_peer()
+        };
+        let reachable = peer_at("/ip4/127.0.0.1/tcp/18190");
+        peer_manager.add_or_update_peer(reachable.clone()).await.unwrap();
+        let (conn, _, _, _) = create_peer_connection_mock_pair(node_identity.to_peer(), reachable.clone()).await;
+        connectivity_mock.add_active_connection(conn).await;
+        let dialled = requester
+            .dial_or_discover_peer(reachable.public_key.clone())
+            .await
+            .unwrap();
+        assert_eq!(*dialled.peer_node_id(), reachable.node_id);
+
+        let excluded = peer_at("/ip4/127.0.0.1/tcp/9999");
+        peer_manager.add_or_update_peer(excluded.clone()).await.unwrap();
+        let err = requester.dial_or_discover_peer(excluded.public_key).await.unwrap_err();
+        assert!(matches!(err, DhtActorError::AllPeerAddressesAreExcluded), "got {err:?}");
+        assert_eq!(discovery_state.call_count(), 0);
+
+        // When our own public address is excluded, `broadcast_join` and `dial_or_discover_peer` return
+        // `AllPeerAddressesAreExcluded` cleanly instead of `PeerNotFound` or `ReplyCanceled`.
+        let self_excluded = vec!["/ip4/127.0.0.1/tcp/18189".parse::<MultiaddrRange>().unwrap()];
+        let (self_out_tx, mut self_out_rx) = mpsc::unbounded_channel();
+        let err = DhtActor::broadcast_join(
+            node_identity.clone(),
+            self_excluded.clone(),
+            OutboundMessageRequester::new(self_out_tx),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, DhtActorError::AllPeerAddressesAreExcluded));
+        assert!(self_out_rx.try_recv().is_err());
+        assert!(matches!(
+            DhtActor::check_own_addresses_excluded(&self_excluded, &node_identity),
+            Err(DhtActorError::AllPeerAddressesAreExcluded)
+        ));
+
+        shutdown.trigger();
+    }
+
+    #[tokio::test]
+    async fn excluded_dial_addresses_reuse_open_connection_before_and_after_discovery() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::discovery::DhtDiscoveryRequest;
+
+        let node_identity = Arc::new(NodeIdentity::random(
+            &mut rand::rng(),
+            "/ip4/127.0.0.1/tcp/18189".parse().unwrap(),
+            tari_comms::peer_manager::PeerFeatures::COMMUNICATION_NODE,
+        ));
+        let peer_manager = build_peer_manager_with_node_identity(&node_identity);
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let (connectivity_manager, mock) = create_connectivity_mock();
+        let connectivity_mock = mock.spawn();
+        let (actor_tx, actor_rx) = mpsc::unbounded_channel();
+        let mut requester = DhtRequester::new(actor_tx);
+        let (discovery_tx, mut discovery_rx) = mpsc::channel(4);
+        let discovery = DhtDiscoveryRequester::new(discovery_tx, Duration::from_secs(10));
+        let shutdown = Shutdown::new();
+
+        let peer_with_excluded_addr = || {
+            NodeIdentity::random(
+                &mut rand::rng(),
+                "/ip4/127.0.0.1/tcp/9999".parse().unwrap(),
+                tari_comms::peer_manager::PeerFeatures::COMMUNICATION_NODE,
+            )
+            .to_peer()
+        };
+
+        let inbound_discovered = peer_with_excluded_addr();
+        let discovery_calls = Arc::new(AtomicUsize::new(0));
+        let discovery_calls_task = discovery_calls.clone();
+        let peer_manager_task = peer_manager.clone();
+        let connectivity_mock_task = connectivity_mock.clone();
+        let node_identity_task = node_identity.clone();
+        let inbound_discovered_task = inbound_discovered.clone();
+        task::spawn(async move {
+            while let Some(req) = discovery_rx.recv().await {
+                if let DhtDiscoveryRequest::DiscoverPeer(_, _, reply_tx) = req {
+                    discovery_calls_task.fetch_add(1, Ordering::SeqCst);
+                    peer_manager_task
+                        .add_or_update_peer(inbound_discovered_task.clone())
+                        .await
+                        .unwrap();
+                    let (conn, _, _, _) =
+                        create_peer_connection_mock_pair(node_identity_task.to_peer(), inbound_discovered_task.clone())
+                            .await;
+                    connectivity_mock_task.add_active_connection(conn).await;
+                    let _result = reply_tx.send(Ok(inbound_discovered_task.clone()));
+                }
+            }
+        });
+
+        let config = Arc::new(DhtConfig {
+            excluded_dial_addresses: vec!["/ip4/127.0.0.1/tcp/9999".parse().unwrap()].into(),
+            ..DhtConfig::default_local_test()
+        });
+        DhtActor::new(
+            config,
+            db_connection(),
+            node_identity.clone(),
+            peer_manager.clone(),
+            connectivity_manager,
+            OutboundMessageRequester::new(out_tx),
+            actor_rx,
+            discovery,
+            shutdown.to_signal(),
+        )
+        .spawn();
+
+        // 1. Already-known peer advertising only excluded addresses reuses its open connection without discovery.
+        let inbound_known = peer_with_excluded_addr();
+        peer_manager.add_or_update_peer(inbound_known.clone()).await.unwrap();
+        let (conn_known, _, _, _) =
+            create_peer_connection_mock_pair(node_identity.to_peer(), inbound_known.clone()).await;
+        connectivity_mock.add_active_connection(conn_known).await;
+
+        let reused = requester
+            .dial_or_discover_peer(inbound_known.public_key.clone())
+            .await
+            .unwrap();
+        assert_eq!(*reused.peer_node_id(), inbound_known.node_id);
+        assert_eq!(discovery_calls.load(Ordering::SeqCst), 0);
+
+        // Once that connection closes, dialing the excluded address is still rejected.
+        connectivity_mock.remove_active_connection(&inbound_known.node_id).await;
+        let err = requester
+            .dial_or_discover_peer(inbound_known.public_key)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DhtActorError::AllPeerAddressesAreExcluded), "got {err:?}");
+        assert_eq!(discovery_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Unknown peer that connects inbound during discovery while advertising only excluded addresses also reuses
+        //    the open connection after discovery completes.
+        let reused_after_discovery = requester
+            .dial_or_discover_peer(inbound_discovered.public_key)
+            .await
+            .unwrap();
+        assert_eq!(*reused_after_discovery.peer_node_id(), inbound_discovered.node_id);
+        assert_eq!(discovery_calls.load(Ordering::SeqCst), 1);
 
         shutdown.trigger();
     }

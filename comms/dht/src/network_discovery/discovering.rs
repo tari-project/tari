@@ -37,6 +37,7 @@ use tari_utilities::hex::Hex;
 
 use super::{
     NetworkDiscoveryError,
+    SourceBudget,
     state_machine::{
         DhtNetworkDiscoveryRoundInfo,
         DiscoveryParams,
@@ -484,17 +485,27 @@ impl Discovering {
 
         let peer_validator = PeerValidator::new(self.config());
         let valid_peer = peer_validator.validate_peer(new_peer, maybe_existing_peer)?;
-        if is_new_peer {
-            if !self.context.source_budget.lock().is_ok_and(|mut budget| {
-                budget.try_charge(sync_peer, &valid_peer.node_id, Instant::now(), discovery_config)
-            }) {
+        let budget_lease = if is_new_peer {
+            let Some(lease) = SourceBudget::try_reserve(
+                &self.context.source_budget,
+                sync_peer,
+                &valid_peer.node_id,
+                Instant::now(),
+                discovery_config,
+            ) else {
                 return Ok(None);
-            }
+            };
+            Some(lease)
+        } else {
+            None
+        };
+        self.add_peer(valid_peer).await?;
+        if let Some(lease) = budget_lease {
+            lease.commit();
             self.stats.num_new_peers = self.stats.num_new_peers.saturating_add(1);
         } else {
             self.stats.num_duplicate_peers = self.stats.num_duplicate_peers.saturating_add(1);
         }
-        self.add_peer(valid_peer).await?;
         Ok(Some(()))
     }
 

@@ -173,6 +173,16 @@ impl<T: Clone + Eq + std::hash::Hash> BoundedSet<T> {
         }
         true
     }
+
+    pub fn remove(&mut self, entry: &T) -> bool {
+        if !self.entries.remove(entry) {
+            return false;
+        }
+        if let Some(pos) = self.order.iter().position(|item| item == entry) {
+            self.order.remove(pos);
+        }
+        true
+    }
 }
 
 /// The dedup hashes of the Joins the DHT handler handled, other than those it dropped for want of their source's
@@ -241,11 +251,12 @@ where
             // handler, whose join gate propagates the Join once.
             // A Join that failed to decrypt is only forwarded, never handled, so it is deduped by the cache
             if message.dht_header.message_type.is_dht_join() && !message.decryption_failed() {
-                let key = (message.dedup_hash.clone(), message.source_peer.public_key.clone());
-                let is_repeat = !seen_joins.lock().map_or(true, |mut seen| seen.insert(key));
+                let dedup_hash = message.dedup_hash.clone();
+                let key = (dedup_hash.clone(), message.source_peer.public_key.clone());
+                let is_repeat = !seen_joins.lock().map_or(true, |mut seen| seen.insert(key.clone()));
                 let is_accepted = accepted_joins
                     .lock()
-                    .is_ok_and(|accepted| accepted.contains(&message.dedup_hash));
+                    .is_ok_and(|accepted| accepted.contains(&dedup_hash));
                 if is_repeat || is_accepted {
                     debug!(
                         target: LOG_TARGET,
@@ -259,7 +270,16 @@ where
                     }
                     return Ok(());
                 }
-                return next_service.oneshot(message).await;
+                let result = next_service.oneshot(message).await;
+                if result.is_err() &&
+                    !accepted_joins
+                        .lock()
+                        .is_ok_and(|accepted| accepted.contains(&dedup_hash)) &&
+                    let Ok(mut seen) = seen_joins.lock()
+                {
+                    seen.remove(&key);
+                }
+                return result;
             }
             trace!(
                 target: LOG_TARGET,
@@ -409,6 +429,55 @@ mod test {
         assert_eq!(mock_state.call_count(), 2);
     }
 
+    /// When a Join fails downstream on a local error (so `accepted_joins` does not record it), `seen_joins` must
+    /// release the source's entry so a subsequent retry from the same source is processed.
+    #[tokio::test]
+    async fn a_join_that_fails_without_being_accepted_can_be_retried_by_the_same_source() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use tower::service_fn;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let accepted_joins = SharedAcceptedJoins::default();
+        let accepted_for_svc = accepted_joins.clone();
+        let attempts_for_svc = attempts.clone();
+        let (dht_requester, mock) = create_dht_actor_mock();
+        tokio::spawn(mock.run());
+
+        let dedup = DedupLayer::new(dht_requester, 1)
+            .with_accepted_joins(accepted_joins)
+            .layer(service_fn(move |msg: DecryptedDhtMessage| {
+                let n = attempts_for_svc.fetch_add(1, Ordering::SeqCst);
+                let accepted_for_svc = accepted_for_svc.clone();
+                async move {
+                    if n == 0 {
+                        Err::<(), PipelineError>(anyhow::anyhow!("transient local peer db failure"))
+                    } else {
+                        accepted_for_svc.lock().unwrap().insert(msg.dedup_hash);
+                        Ok(())
+                    }
+                }
+            }));
+
+        let source = make_node_identity();
+        let inbound_message =
+            make_dht_inbound_message(&source, &vec![], DhtMessageFlags::empty(), false, false).unwrap();
+        let mut join = DecryptedDhtMessage::succeeded(wrap_in_envelope_body!(vec![]), None, inbound_message);
+        join.dht_header.message_type = DhtMessageType::Join;
+
+        // First attempt fails transiently without adding to `accepted_joins`
+        assert!(dedup.clone().call(join.clone()).await.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        // Retry from the same source must go through and succeed
+        dedup.clone().call(join.clone()).await.unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        // Once accepted, a third copy is dropped by dedup
+        dedup.clone().call(join).await.unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
     /// A copy of an accepted Join delivered by another peer does not count against that peer, while a source's own
     /// repeat of a Join does
     #[tokio::test]
@@ -430,7 +499,7 @@ mod test {
             .with_accepted_joins(accepted_joins.clone())
             .layer(service_spy().to_service::<PipelineError>());
         let mut collector = MetricsCollector::spawn(11, Duration::from_secs(60));
-        let mut deliver = |message: DecryptedDhtMessage| {
+        let deliver = |message: DecryptedDhtMessage| {
             let source = message.source_peer.node_id.clone();
             let dedup = dedup.clone();
             MetricsLayer::new(collector.clone())

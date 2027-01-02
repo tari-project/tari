@@ -37,6 +37,7 @@ use tokio::task::JoinSet;
 use crate::{
     DhtConfig,
     network_discovery::{
+        discovering::is_connected,
         error::NetworkDiscoveryError,
         state_machine::{DhtNetworkDiscoveryRoundInfo, DiscoveryPhase, NetworkDiscoveryContext, StateEvent},
     },
@@ -235,6 +236,7 @@ impl SeedStrap {
                 // Add a new task to the stream if the previous one failed
                 if let Some(seed_peer_candidate) = seed_peers_iter.next().cloned() {
                     attempted_seed_contacts = attempted_seed_contacts.saturating_add(1);
+                    round_info.sync_peers.push(seed_peer_candidate.node_id.clone());
                     let seed_node_ids_set_clone = seed_node_ids_set.clone();
                     let context_clone = self.context.clone();
                     let dial_timeout = self.config().network_discovery.bootstrap_dial_peer_timeout;
@@ -419,6 +421,7 @@ async fn get_peers(
     const NUM_RETRIES: usize = 3;
     let mut peers_from_seed = vec![];
     for attempt in 1..=NUM_RETRIES {
+        let was_connected = is_connected(&mut context.connectivity.clone(), &seed_peer_candidate.node_id).await;
         let dial_result = tokio::time::timeout(
             dial_peer_timeout,
             context
@@ -475,11 +478,7 @@ async fn get_peers(
                     );
                     continue;
                 }
-                if let Err(e) = conn.disconnect(Minimized::Yes, "SeedStrap disconnect seed on Ok").await {
-                    warn!(target: LOG_TARGET, "SeedStrap: Failed to disconnect from seed peer '{seed_peer_node_id_str}': {e}");
-                } else {
-                    debug!(target: LOG_TARGET, "SeedStrap: Successfully disconnected from seed peer '{seed_peer_node_id_str}'" );
-                }
+                disconnect_seed_if_ours(&context, &mut conn, was_connected, "SeedStrap disconnect seed on Ok").await;
                 peers_from_seed = peers;
                 break;
             },
@@ -492,16 +491,7 @@ async fn get_peers(
                     seed_peer_node_id_str,
                     e
                 );
-                // Attempt to disconnect, log if it fails but continue
-                if let Err(disc_err) = conn
-                    .disconnect(Minimized::Yes, "SeedStrap disconnect seed on Error")
-                    .await
-                {
-                    warn!(
-                        target: LOG_TARGET,
-                        "SeedStrap: Also failed to disconnect from seed peer '{seed_peer_node_id_str}' after fetch failure: {disc_err}"
-                    );
-                }
+                disconnect_seed_if_ours(&context, &mut conn, was_connected, "SeedStrap disconnect seed on Error").await;
                 return (vec![], 0, 0, communicated_with_seed);
             },
         };
@@ -538,6 +528,8 @@ async fn get_peers(
         seed_peer_node_id_str
     );
 
+    #[allow(clippy::mutable_key_type)]
+    let mut seen_public_keys = HashSet::new();
     for (peer_idx_loop, peer_info_proto) in peers_from_seed.iter().enumerate() {
         let new_peer_candidate: UnvalidatedPeerInfo = match peer_info_proto.clone().try_into() {
             Ok(p) => p,
@@ -553,6 +545,17 @@ async fn get_peers(
                 continue; // Skip this invalid entry
             },
         };
+        if !seen_public_keys.insert(new_peer_candidate.public_key.clone()) {
+            debug!(
+                target: LOG_TARGET,
+                "SeedStrap: (From Seed '{}', Peer Candidate {}/{}): Duplicate peer candidate {} in single seed response, skipping.",
+                seed_peer_node_id_str,
+                peer_idx_loop.saturating_add(1),
+                peers_count,
+                new_peer_candidate.public_key
+            );
+            continue;
+        }
 
         let candidate_node_id = NodeId::from_public_key(&new_peer_candidate.public_key);
         trace!(
@@ -670,6 +673,36 @@ async fn get_peers(
         duplicates_this_seed,
         communicated_with_seed,
     )
+}
+
+/// Disconnects a temporary seed connection created by `SeedStrap`, leaving pre-existing connections, DHT pool members,
+/// and strongly held connections intact.
+async fn disconnect_seed_if_ours(
+    context: &NetworkDiscoveryContext,
+    conn: &mut PeerConnection,
+    was_connected: bool,
+    reason: &str,
+) {
+    let is_pool_peer = context
+        .pool_peers
+        .read()
+        .map(|pool| pool.contains(conn.peer_node_id()))
+        .unwrap_or(true);
+    if !was_connected && !is_pool_peer && !conn.is_strongly_held() {
+        if let Err(err) = conn.disconnect(Minimized::Yes, reason).await {
+            warn!(
+                target: LOG_TARGET,
+                "SeedStrap: Failed to disconnect from seed peer '{}': {err}",
+                conn.peer_node_id()
+            );
+        } else {
+            debug!(
+                target: LOG_TARGET,
+                "SeedStrap: Successfully disconnected temporary seed connection '{}'",
+                conn.peer_node_id()
+            );
+        }
+    }
 }
 
 pub(super) async fn fetch_peers_from_connection(
@@ -1022,5 +1055,327 @@ mod test {
         .expect("collect_peer_stream did not terminate for max_peers = 0")
         .unwrap();
         assert_eq!(peers.len(), 1);
+    }
+
+    mod seed_lifecycle {
+        use std::{collections::HashSet, sync::Arc};
+
+        use tari_comms::{
+            PeerConnection,
+            connection_manager::{ConnectionDirection, PeerConnectionRequest},
+            peer_manager::{PeerFeatures, PeerFlags},
+            protocol::{
+                ProtocolId,
+                rpc::{Request, RpcStatus, Streaming, mock::MockRpcServer},
+            },
+            test_utils::{
+                mocks::{
+                    ConnectivityManagerMockState,
+                    create_connectivity_mock,
+                    create_dummy_peer_connection_with_direction,
+                },
+                node_identity::build_many_node_identities,
+            },
+        };
+        use tokio::sync::{RwLock, broadcast, mpsc};
+
+        use super::*;
+        use crate::{
+            BootstrapMethod,
+            DhtConfig,
+            rpc::{DhtRpcService, DhtService, UnvalidatedPeerInfo},
+            test_utils::{build_peer_manager, make_node_identity},
+        };
+
+        struct FixedPeersRpc {
+            peers: Vec<PeerInfo>,
+        }
+
+        #[tari_comms::async_trait]
+        impl DhtRpcService for FixedPeersRpc {
+            async fn get_peers(&self, _: Request<GetPeersRequest>) -> Result<Streaming<GetPeersResponse>, RpcStatus> {
+                let (tx, rx) = mpsc::channel(self.peers.len().max(1));
+                for peer in &self.peers {
+                    tx.send(Ok(GetPeersResponse {
+                        peer: Some(peer.clone()),
+                    }))
+                    .await
+                    .unwrap();
+                }
+                Ok(Streaming::new(rx))
+            }
+        }
+
+        fn make_context(mut config: DhtConfig) -> (NetworkDiscoveryContext, ConnectivityManagerMockState) {
+            config.network_discovery.bootstrap_rpc_connect_timeout = Duration::from_millis(100);
+            config.network_discovery.bootstrap_rpc_get_peers_stream_timeout = Duration::from_millis(200);
+            config.network_discovery.bootstrap_rpc_streaming_timeout = Duration::from_millis(200);
+            let (connectivity, mock) = create_connectivity_mock();
+            let mock_state = mock.spawn();
+            let (event_tx, _) = broadcast::channel(10);
+            let context = NetworkDiscoveryContext {
+                config: Arc::new(config),
+                peer_manager: build_peer_manager(),
+                connectivity,
+                node_identity: make_node_identity(),
+                num_rounds: Default::default(),
+                all_attempted_peers: Default::default(),
+                event_tx,
+                last_round: Default::default(),
+                bootstrap_method: Arc::new(RwLock::new(BootstrapMethod::None)),
+                bootstrap_started_at: Arc::new(RwLock::new(None)),
+                seed_peer_provider: None,
+                inbound_learned: Default::default(),
+                pool_peers: Default::default(),
+                source_budget: Default::default(),
+            };
+            (context, mock_state)
+        }
+
+        /// SeedStrap must leave up seed connections that already existed before the dial, belong to the DHT pool, or
+        /// are strongly held by another subsystem, while still hanging up temporary connections it created itself.
+        #[tokio::test]
+        async fn seed_strap_preserves_existing_pool_and_strong_connections() {
+            for mode in ["pre_existing", "pool_peer", "strongly_held", "temporary"] {
+                let seed_identity = make_node_identity();
+                let mut seed = seed_identity.to_peer();
+                seed.add_flags(PeerFlags::SEED);
+                let seed_id = seed.node_id.clone();
+
+                let (context, mock) = make_context(DhtConfig::default_local_test());
+                if mode == "pool_peer" {
+                    context.pool_peers.write().unwrap().insert(seed_id.clone());
+                }
+
+                let (conn, mut conn_rx) =
+                    create_dummy_peer_connection_with_direction(seed_id.clone(), ConnectionDirection::Outbound);
+                let _strong_guard: Option<PeerConnection> = (mode == "strongly_held").then(|| conn.clone_strong());
+
+                if mode == "pre_existing" {
+                    mock.add_active_connection(conn.clone()).await;
+                } else {
+                    // Simulate a freshly dialled connection (`GetConnection` before `DialPeer` misses, then `DialPeer`
+                    // resolves with `conn`)
+                    mock.set_pending_connection(&seed_id).await;
+                    let mock_clone = mock.clone();
+                    let conn_for_dial = conn.clone();
+                    tokio::spawn(async move {
+                        while mock_clone.count_calls_containing("DialPeer").await == 0 {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        mock_clone.add_active_connection(conn_for_dial).await;
+                    });
+                }
+
+                let recorder = tokio::spawn(async move {
+                    let mut disconnected = false;
+                    while let Some(req) = conn_rx.recv().await {
+                        if let PeerConnectionRequest::Disconnect(_, reply_tx, _, _) = req {
+                            disconnected = true;
+                            let _ignore = reply_tx.send(Ok(()));
+                        }
+                    }
+                    disconnected
+                });
+
+                let seed_set = HashSet::from([seed_id.clone()]);
+                let _res = get_peers(
+                    context,
+                    seed,
+                    1,
+                    0,
+                    &seed_set,
+                    10,
+                    5,
+                    5,
+                    Duration::from_secs(2),
+                    Duration::from_millis(100),
+                    Duration::from_millis(200),
+                    Duration::from_millis(200),
+                )
+                .await;
+
+                mock.remove_active_connection(&seed_id).await;
+                drop(conn);
+                drop(_strong_guard);
+                let disconnected = tokio::time::timeout(Duration::from_secs(5), recorder)
+                    .await
+                    .unwrap()
+                    .unwrap();
+
+                if mode == "temporary" {
+                    assert!(disconnected, "temporary seed connection must be disconnected");
+                } else {
+                    assert!(
+                        !disconnected,
+                        "seed connection in mode '{mode}' must not be disconnected by SeedStrap"
+                    );
+                }
+            }
+        }
+
+        /// Duplicate public keys within a single seed's `get_peers` response are validated and counted once rather
+        /// than inflating `duplicates_this_seed`.
+        #[tokio::test]
+        async fn seed_strap_deduplicates_per_seed_peers() {
+            let seed_identity = make_node_identity();
+            let mut seed = seed_identity.to_peer();
+            seed.add_flags(PeerFlags::SEED);
+            let seed_id = seed.node_id.clone();
+
+            let candidate = build_many_node_identities(1, PeerFeatures::COMMUNICATION_NODE)
+                .remove(0)
+                .to_peer();
+            let peer_info: PeerInfo = UnvalidatedPeerInfo::from_peer_limited_claims(candidate.clone(), 5, 5).into();
+            let mut server = MockRpcServer::new(
+                DhtService::new(FixedPeersRpc {
+                    peers: vec![peer_info; 3],
+                }),
+                seed_identity,
+            );
+            server.serve();
+            let conn = server
+                .create_connection(seed.clone(), ProtocolId::from_static(b"t/dht/1"))
+                .await;
+
+            let (context, mock) = make_context(DhtConfig::default_local_test());
+            mock.add_active_connection(conn).await;
+            let seed_set = HashSet::from([seed_id]);
+
+            let (_raw, new_peers, duplicate_peers, communicated) = get_peers(
+                context.clone(),
+                seed,
+                1,
+                0,
+                &seed_set,
+                10,
+                5,
+                5,
+                Duration::from_secs(2),
+                Duration::from_millis(200),
+                Duration::from_millis(200),
+                Duration::from_millis(200),
+            )
+            .await;
+
+            assert!(communicated);
+            assert_eq!(new_peers, 1);
+            assert_eq!(
+                duplicate_peers, 0,
+                "duplicate public keys in a single seed response must not inflate duplicates_this_seed"
+            );
+            assert!(context.peer_manager.exists(&candidate.public_key).await.unwrap());
+        }
+
+        /// When initial seed candidates fail during `SeedStrap`, fallback seeds spawned from the remaining seed list
+        /// must also be recorded in `round_info.sync_peers`.
+        #[tokio::test]
+        async fn seed_strap_records_fallback_seeds_in_sync_peers() {
+            use tari_common_sqlite::connection::DbConnection;
+            use tari_comms::{
+                CommsBuilder,
+                peer_manager::database::{MIGRATIONS, PeerDatabaseSql},
+                protocol::rpc::RpcServer,
+                transports::MemoryTransport,
+            };
+            use tari_shutdown::Shutdown;
+
+            let spawn_mem_comms = |identity: Arc<tari_comms::peer_manager::NodeIdentity>,
+                                   peers: Option<Vec<PeerInfo>>,
+                                   shutdown: tari_shutdown::ShutdownSignal| async move {
+                let db = DbConnection::connect_temp_file_and_migrate(MIGRATIONS).unwrap();
+                let peers_db = PeerDatabaseSql::new(db, &identity.to_peer()).unwrap();
+                let unspawned = CommsBuilder::new()
+                    .allow_test_addresses()
+                    .with_shutdown_signal(shutdown)
+                    .with_node_identity(identity.clone())
+                    .with_listener_address(identity.first_public_address().unwrap())
+                    .with_peer_storage(peers_db)
+                    .build()
+                    .unwrap();
+                match peers {
+                    Some(peers) => {
+                        let rpc = RpcServer::new().add_service(DhtService::new(FixedPeersRpc { peers }));
+                        unspawned
+                            .add_rpc_server(rpc)
+                            .spawn_with_transport(MemoryTransport)
+                            .await
+                            .unwrap()
+                    },
+                    None => unspawned.spawn_with_transport(MemoryTransport).await.unwrap(),
+                }
+            };
+
+            let candidate = build_many_node_identities(1, PeerFeatures::COMMUNICATION_NODE)
+                .remove(0)
+                .to_peer();
+            let peer_info: PeerInfo = UnvalidatedPeerInfo::from_peer_limited_claims(candidate.clone(), 5, 5).into();
+            let live_seed_shutdown = Shutdown::new();
+            let live_seed_comms = spawn_mem_comms(
+                make_node_identity(),
+                Some(vec![peer_info]),
+                live_seed_shutdown.to_signal(),
+            )
+            .await;
+            let mut live_seed_peer = live_seed_comms.node_identity().to_peer();
+            live_seed_peer.add_flags(PeerFlags::SEED);
+            let live_seed_id = live_seed_peer.node_id.clone();
+
+            let node_shutdown = Shutdown::new();
+            let node_identity = make_node_identity();
+            let node_comms = spawn_mem_comms(node_identity.clone(), None, node_shutdown.to_signal()).await;
+            let pm = node_comms.peer_manager();
+            pm.add_or_update_peer(live_seed_peer).await.unwrap();
+            for _ in 0..15 {
+                let mut dead = tari_comms::peer_manager::NodeIdentity::random(
+                    &mut rand::rng(),
+                    "/memory/65501".parse().unwrap(),
+                    PeerFeatures::COMMUNICATION_NODE,
+                )
+                .to_peer();
+                dead.add_flags(PeerFlags::SEED);
+                pm.add_or_update_peer(dead).await.unwrap();
+            }
+
+            let mut config = DhtConfig::default_local_test();
+            config.network_discovery.max_seed_peer_sync_count = 1;
+            let (event_tx, _) = broadcast::channel(10);
+            let context = NetworkDiscoveryContext {
+                config: Arc::new(config),
+                peer_manager: pm.clone(),
+                connectivity: node_comms.connectivity(),
+                node_identity,
+                num_rounds: Default::default(),
+                all_attempted_peers: Default::default(),
+                event_tx,
+                last_round: Default::default(),
+                bootstrap_method: Arc::new(RwLock::new(BootstrapMethod::None)),
+                bootstrap_started_at: Arc::new(RwLock::new(None)),
+                seed_peer_provider: None,
+                inbound_learned: Default::default(),
+                pool_peers: Default::default(),
+                source_budget: Default::default(),
+            };
+
+            let mut checked_fallback = false;
+            for _ in 0..10 {
+                let StateEvent::DiscoveryComplete(info) = SeedStrap::new(context.clone()).next_event().await else {
+                    panic!("expected DiscoveryComplete");
+                };
+                assert_eq!(info.num_succeeded, 1);
+                if info.sync_peers.first() != Some(&live_seed_id) {
+                    assert!(
+                        info.sync_peers.contains(&live_seed_id),
+                        "sync_peers: {:?}",
+                        info.sync_peers
+                    );
+                    checked_fallback = true;
+                    break;
+                }
+            }
+            assert!(checked_fallback);
+            node_shutdown.trigger();
+            live_seed_shutdown.trigger();
+        }
     }
 }

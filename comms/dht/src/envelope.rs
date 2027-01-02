@@ -345,7 +345,10 @@ impl TryFrom<Destination> for NodeDestination {
         match destination {
             Destination::Unknown(_) => Ok(NodeDestination::Unknown),
             Destination::PublicKey(pk) => {
-                CommsPublicKey::from_canonical_bytes(&pk).map(|pk| NodeDestination::PublicKey(Box::new(pk)))
+                let pk = CommsPublicKey::from_canonical_bytes(&pk)?;
+                // `from_canonical_bytes` only checks the length; reject bytes that are not a curve point on every hop
+                pk.to_public_key()?;
+                Ok(NodeDestination::PublicKey(Box::new(pk)))
             },
         }
     }
@@ -418,6 +421,22 @@ mod tests {
             let (_, pk) = CommsPublicKey::random_keypair(&mut rand::rng());
             let header = DhtMessageHeader::try_from(header_with_ephemeral_key(pk.to_vec())).unwrap();
             assert_eq!(header.ephemeral_public_key, Some(pk));
+        }
+
+        #[test]
+        fn a_destination_public_key_that_is_not_a_point_is_rejected() {
+            let not_a_point = vec![0xffu8; 32];
+            assert!(
+                CommsPublicKey::from_canonical_bytes(&not_a_point)
+                    .unwrap()
+                    .to_public_key()
+                    .is_err()
+            );
+            let (_, ephemeral_pk) = CommsPublicKey::random_keypair(&mut rand::rng());
+            let mut header = header_with_ephemeral_key(ephemeral_pk.to_vec());
+            header.destination = Some(Destination::PublicKey(not_a_point));
+            let err = DhtMessageHeader::try_from(header).unwrap_err();
+            assert!(matches!(err, DhtMessageError::InvalidDestination), "got {err:?}");
         }
     }
 }
