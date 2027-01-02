@@ -34,6 +34,7 @@ use crate::{
         ConsensusConstants,
         emission::{Emission, EmissionSchedule},
     },
+    helpers::borsh::SerializedSize,
     key_manager::{TariKeyId, TransactionKeyManagerInterface, TxoStage, error::KeyManagerError},
     tari_amount::MicroMinotari,
     transaction_components::{
@@ -42,6 +43,7 @@ use crate::{
         KernelBuilder,
         KernelFeatures,
         OutputFeatures,
+        OutputType,
         RangeProofType,
         Transaction,
         TransactionError,
@@ -253,6 +255,55 @@ where TKeyManagerInterface: TransactionKeyManagerInterface
         let script = self.script.ok_or(CoinbaseBuildError::MissingScript)?;
         let range_proof_type = self.range_proof_type.ok_or(CoinbaseBuildError::MissingRangeProofType)?;
 
+        if !constants.permitted_output_types().contains(&OutputType::Coinbase) {
+            return Err(CoinbaseBuildError::BuildError(
+                "Coinbase output type is not permitted by consensus constants".to_string(),
+            ));
+        }
+        let permitted_rp_types = constants
+            .permitted_range_proof_types()
+            .iter()
+            .find(|(t, _)| *t == OutputType::Coinbase)
+            .map(|(_, types)| types.as_slice())
+            .unwrap_or_default();
+        if !permitted_rp_types.contains(&range_proof_type) {
+            return Err(CoinbaseBuildError::BuildError(format!(
+                "Range proof type {range_proof_type} is not permitted for coinbase outputs"
+            )));
+        }
+        let max_extra = constants.coinbase_output_features_extra_max_length() as usize;
+        if let Some(ref extra) = self.extra &&
+            extra.len() > max_extra
+        {
+            return Err(CoinbaseBuildError::InvalidCoinbaseRequest(format!(
+                "the coinbase extra is {} bytes, more than the {max_extra} bytes allowed",
+                extra.len()
+            )));
+        }
+        let script_size = script
+            .get_serialized_size()
+            .map_err(|e| CoinbaseBuildError::BuildError(format!("Failed to measure coinbase script size: {e}")))?;
+        let max_script_size = constants.max_script_byte_size();
+        if script_size > max_script_size {
+            return Err(CoinbaseBuildError::BuildError(format!(
+                "Coinbase script size {script_size} exceeds maximum {max_script_size}"
+            )));
+        }
+        let max_covenant_tokens = constants.max_covenant_length() as usize;
+        if covenant.num_tokens() > max_covenant_tokens {
+            return Err(CoinbaseBuildError::BuildError(format!(
+                "Coinbase covenant length {} exceeds maximum {max_covenant_tokens}",
+                covenant.num_tokens()
+            )));
+        }
+        let max_memo_bytes = constants.max_extra_encrypted_data_byte_size();
+        if payment_id.get_size() > max_memo_bytes {
+            return Err(CoinbaseBuildError::InvalidCoinbaseRequest(format!(
+                "the coinbase memo is {} bytes, more than the {max_memo_bytes} bytes allowed",
+                payment_id.get_size()
+            )));
+        }
+
         let kernel_features = KernelFeatures::create_coinbase();
         // generate kernel signature
         let kernel_version = TransactionKernelVersion::get_current_version();
@@ -408,6 +459,16 @@ pub fn validate_coinbase_request(
             "the coinbase extra is {} bytes, more than the {max_extra} bytes allowed",
             extra.len()
         )));
+    }
+    let embedded_payment_id = wallet_payment_address.get_memo_field_payment_id_bytes();
+    if !embedded_payment_id.is_empty() {
+        let memo_len = embedded_payment_id.len().saturating_add(2);
+        let max_memo_len = consensus_constants.max_extra_encrypted_data_byte_size();
+        if memo_len > max_memo_len {
+            return Err(CoinbaseBuildError::InvalidCoinbaseRequest(format!(
+                "the coinbase memo is {memo_len} bytes, more than the {max_memo_len} bytes allowed"
+            )));
+        }
     }
     Ok(())
 }
@@ -1225,6 +1286,87 @@ mod test {
         assert_eq!(
             coinbase_wallet_output.payment_id().payment_id_as_string(),
             MemoField::stringify_bytes(payment_id_user_data)
+        );
+    }
+
+    #[test]
+    fn validate_coinbase_request_and_builder_enforce_consensus_encrypted_data_and_output_limits() {
+        let (_, rules, _, key_manager) = get_builder();
+        let constants = rules.consensus_constants(1);
+        assert_eq!(constants.max_extra_encrypted_data_byte_size(), 240);
+
+        let view_sk = PrivateKey::random(&mut rand::rng());
+        let spend_sk = PrivateKey::random(&mut rand::rng());
+        // 250-byte embedded payment id => 252-byte Open memo, within 256 decode cap but > 240 LocalNet consensus limit
+        let oversized_addr = TariAddress::new_dual_address_with_default_features(
+            CompressedPublicKey::from_secret_key(&view_sk),
+            CompressedPublicKey::from_secret_key(&spend_sk),
+            Network::LocalNet,
+        )
+        .unwrap()
+        .with_memo_field_payment_id(vec![0xab; 250])
+        .unwrap();
+
+        assert!(
+            validate_coinbase_request(&oversized_addr, &CoinBaseExtra::default(), constants).is_err(),
+            "address memo exceeding consensus max_extra_encrypted_data_byte_size must be rejected"
+        );
+
+        let p = TestParams::new(&key_manager);
+        let enc_key = key_manager.get_random_key(None, None).unwrap().key_id;
+        let base_builder = || {
+            CoinbaseBuilder::new(key_manager.clone())
+                .with_block_height(1)
+                .with_fees(MicroMinotari::zero())
+                .with_commitment_mask_id(p.commitment_mask_key_id.clone())
+                .with_encryption_key_id(enc_key.clone())
+                .with_sender_offset_key_id(p.sender_offset_key_id.clone())
+                .with_script_key_id(p.script_key_id.clone())
+                .with_script(push_pubkey_script(TariAddress::default().public_spend_key()))
+                .with_range_proof_type(RangeProofType::RevealedValue)
+        };
+
+        // 1. Explicit MemoField exceeding consensus max_extra_encrypted_data_byte_size (252 > 240)
+        let oversized_memo = MemoField::new_open(vec![0xcd; 250], TxType::Coinbase).unwrap();
+        assert!(
+            base_builder()
+                .build(constants, rules.emission_schedule(), oversized_memo)
+                .is_err()
+        );
+
+        // 2. CoinBaseExtra exceeding consensus coinbase_output_features_extra_max_length (257 > 256)
+        let oversized_extra = CoinBaseExtra::try_from(vec![1u8; 257]).unwrap();
+        assert!(
+            base_builder()
+                .with_extra(oversized_extra)
+                .build(constants, rules.emission_schedule(), MemoField::new_empty())
+                .is_err()
+        );
+
+        // 3. Script exceeding consensus max_script_byte_size (16 * 33 + 1 = 529 > 512)
+        let oversized_script =
+            tari_script::TariScript::new(vec![tari_script::Opcode::PushPubKey(Box::default()); 16]).unwrap();
+        assert!(oversized_script.get_serialized_size().unwrap() > constants.max_script_byte_size());
+        assert!(
+            base_builder()
+                .with_script(oversized_script)
+                .build(constants, rules.emission_schedule(), MemoField::new_empty())
+                .is_err()
+        );
+
+        // 4. Covenant exceeding consensus max_covenant_length (101 > 100)
+        let oversized_covenant = Covenant::try_from_iter(std::iter::repeat_n(
+            crate::transaction_components::covenants::CovenantToken::identity(),
+            usize::try_from(constants.max_covenant_length())
+                .unwrap()
+                .saturating_add(1),
+        ))
+        .unwrap();
+        assert!(
+            base_builder()
+                .with_covenant(oversized_covenant)
+                .build(constants, rules.emission_schedule(), MemoField::new_empty())
+                .is_err()
         );
     }
 }

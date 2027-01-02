@@ -22,6 +22,7 @@
 
 use std::{
     cmp::max,
+    collections::HashSet,
     fmt::{Display, Error, Formatter},
 };
 
@@ -30,7 +31,7 @@ use log::*;
 use serde::{Deserialize, Deserializer, Serialize};
 use tari_common_types::types::{ComAndPubSignature, CompressedCommitment, PrivateKey, UncompressedCommitment};
 use tari_crypto::commitment::HomomorphicCommitmentFactory;
-use tari_utilities::hex::Hex;
+use tari_utilities::{ByteArray, hex::Hex};
 
 use crate::{
     MicroMinotari,
@@ -208,47 +209,16 @@ impl AggregateBody {
     }
 
     pub fn contains_duplicated_inputs(&self) -> bool {
-        // If the body is sorted, can do a linear check instead of n^2
-        if self.sorted {
-            for i in 1..self.inputs().len() {
-                if self.inputs().get(i).expect("Already checked") ==
-                    self.inputs().get(i.saturating_sub(1)).expect("Already checked")
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-        for i in 0..self.inputs().len() {
-            for j in i.saturating_add(1)..self.inputs().len() {
-                if self.inputs().get(i).expect("Already checked") == self.inputs().get(j).expect("Already checked") {
-                    return true;
-                }
-            }
-        }
-        false
+        let mut seen = HashSet::with_capacity(self.inputs.len());
+        !self.inputs.iter().all(|input| seen.insert(input.output_hash()))
     }
 
     pub fn contains_duplicated_outputs(&self) -> bool {
-        // If the body is sorted, can do a linear check instead of n^2
-        if self.sorted {
-            for i in 1..self.outputs().len() {
-                if self.outputs().get(i).expect("Already checked") ==
-                    self.outputs().get(i.saturating_sub(1)).expect("Already checked")
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-        for i in 0..self.outputs().len() {
-            for j in i.saturating_add(1)..self.outputs().len() {
-                if self.outputs().get(i).expect("Already checked") == self.outputs().get(j).expect("Already checked") {
-                    return true;
-                }
-            }
-        }
-        false
+        let mut seen = HashSet::with_capacity(self.outputs.len());
+        !self
+            .outputs
+            .iter()
+            .all(|output| seen.insert(output.commitment.as_bytes()))
     }
 
     /// Sort the component lists of the aggregate body
@@ -706,5 +676,30 @@ mod test {
 
         body.add_output(output);
         assert!(!body.is_sorted())
+    }
+
+    #[test]
+    fn contains_duplicated_outputs_catches_non_adjacent_sorted_duplicates_and_shared_commitments() {
+        let base = TransactionOutput::default();
+        let mut different_script = base.clone();
+        different_script.script = tari_script::script!(Nop).unwrap();
+        assert_eq!(base.commitment, different_script.commitment);
+        assert_ne!(base, different_script);
+
+        // Three outputs sharing a commitment: [base, different_script, base].
+        // Because Ord compares only `commitment`, `sort()` leaves the two identical `base` outputs non-adjacent.
+        let mut body = AggregateBody::new_unsorted(
+            vec![],
+            vec![base.clone(), different_script.clone(), base.clone()],
+            vec![],
+        );
+        body.sort();
+        assert!(body.contains_duplicated_outputs());
+
+        // Two outputs sharing a commitment are also duplicates in a Mimblewimble body.
+        let mut shared_commitment_body = AggregateBody::new_unsorted(vec![], vec![base, different_script], vec![]);
+        assert!(shared_commitment_body.contains_duplicated_outputs());
+        shared_commitment_body.sort();
+        assert!(shared_commitment_body.contains_duplicated_outputs());
     }
 }

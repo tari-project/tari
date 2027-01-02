@@ -1099,6 +1099,9 @@ impl MemoField {
 
     /// helper function to check padding
     fn check_padding(bytes: &[u8], start_index: usize) -> bool {
+        if bytes.len() < PADDING_SIZE_NO_TAG {
+            return false;
+        }
         if bytes.len() > PADDING_SIZE_NO_TAG {
             // larger than the minimum size, so no padding here
             return start_index == bytes.len();
@@ -3336,6 +3339,46 @@ mod test {
             assert_eq!(amount, MicroMinotari::zero());
             assert_eq!(tx_type, TxType::PaymentToOther);
             assert_eq!(actual_one_sided, one_sided);
+        }
+    }
+
+    #[test]
+    fn from_bytes_rejects_under_padded_address_and_transaction_info_memos() {
+        let single_addr = TariAddress::new_single_address(
+            tari_common_types::types::CompressedPublicKey::from_secret_key(&PrivateKey::from(1u64)),
+            tari_common::configuration::Network::LocalNet,
+            tari_common_types::tari_address::TariAddressFeatures::create_one_sided_only(),
+        )
+        .unwrap()
+        .to_vec();
+        let addr_len = u8::try_from(single_addr.len()).unwrap();
+
+        // Unpadded (< 130 byte) AddressAndData (tag 5) and TransactionInfo (tag 6) payloads
+        let unpadded_addr_and_data = [
+            vec![PTag::AddressAndData as u8],
+            vec![0u8; MemoField::SIZE_META_DATA],
+            vec![addr_len],
+            single_addr.clone(),
+            vec![0u8], // payment_id_len = 0, no zero padding up to PADDING_SIZE
+        ]
+        .concat();
+        assert!(unpadded_addr_and_data.len() < PADDING_SIZE);
+
+        let unpadded_tx_info = [
+            vec![PTag::TransactionInfo as u8],
+            vec![0u8; MemoField::SIZE_VALUE_AND_META_DATA],
+            vec![addr_len],
+            single_addr,
+            vec![0u8], // payment_id_len = 0
+            vec![0u8], // sent_output_hashes_len = 0, no zero padding up to PADDING_SIZE
+        ]
+        .concat();
+        assert!(unpadded_tx_info.len() < PADDING_SIZE);
+
+        for raw in [unpadded_addr_and_data, unpadded_tx_info] {
+            let parsed = MemoField::from_bytes(&raw);
+            assert!(parsed.is_raw(), "under-padded memo must fall back to Raw: {parsed}");
+            assert_eq!(parsed.get_raw_bytes(), Some(raw.as_slice()));
         }
     }
 }

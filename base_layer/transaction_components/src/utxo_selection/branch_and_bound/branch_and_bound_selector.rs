@@ -80,11 +80,11 @@ where T: UtxoValue
     }
 
     pub fn try_search(&self) -> Result<Option<SelectionResult<T>>, String> {
-        let mut initial_state = SelectionState::new_blank(
+        let mut initial_state = SelectionState::blank(
             self.available_utxos.clone(),
             self.search_params.clone(),
             self.params.allow_dust_waste,
-        );
+        )?;
         let mut best_result: Option<SelectionState<T>> = None;
 
         initial_state.start_search(self.params.max_search_iterations, &mut best_result)?;
@@ -198,22 +198,27 @@ struct Outcome {
 impl<T> SelectionState<T>
 where T: UtxoValue
 {
-    fn new_blank(available_utxos: Arc<Vec<T>>, params: UtxoSectionParams, allow_dust_waste: bool) -> Self {
+    fn blank(available_utxos: Arc<Vec<T>>, params: UtxoSectionParams, allow_dust_waste: bool) -> Result<Self, String> {
+        let overflow = || "UTXO selection value overflow".to_string();
+        let final_target = params
+            .target_amount
+            .checked_add(params.output_fee)
+            .ok_or_else(overflow)?;
         // Sort UTXOs by value in descending order (biggest first)
         let mut sorted_utxos = (*available_utxos).clone();
         sorted_utxos.sort_by_key(|b| std::cmp::Reverse(b.value()));
 
-        Self {
+        Ok(Self {
             available_utxos: Arc::new(sorted_utxos),
             selected_utxos: Vec::new(),
             current_value: MicroMinotari::from(0),
             waste: params.output_fee,
             final_fee: params.output_fee,
-            final_target: params.target_amount.saturating_add(params.output_fee),
+            final_target,
             has_change: false,
             params,
             allow_dust_waste,
-        }
+        })
     }
 
     fn new_with_selected_utxos(
@@ -222,7 +227,8 @@ where T: UtxoValue
         params: UtxoSectionParams,
         allow_dust_waste: bool,
     ) -> Result<Self, String> {
-        let mut new_blank = Self::new_blank(available_utxos, params, allow_dust_waste);
+        let overflow = || "UTXO selection value overflow".to_string();
+        let mut new_blank = Self::blank(available_utxos, params, allow_dust_waste)?;
         for utxo in &must_select {
             let index = new_blank
                 .available_utxos
@@ -231,10 +237,19 @@ where T: UtxoValue
                 .ok_or_else(|| format!("UTXO with value {} not found in available UTXOs", utxo.value()))?;
             new_blank.add_utxo_sorted(index)?;
             // Update current_value, waste, and target_amount for each pre-selected UTXO
-            new_blank.current_value = new_blank.current_value.saturating_add(utxo.value());
-            new_blank.waste = new_blank.waste.saturating_add(new_blank.params.fee_per_input);
-            new_blank.final_target = new_blank.final_target.saturating_add(new_blank.params.fee_per_input);
-            new_blank.final_fee = new_blank.final_fee.saturating_add(new_blank.params.fee_per_input);
+            new_blank.current_value = new_blank.current_value.checked_add(utxo.value()).ok_or_else(overflow)?;
+            new_blank.waste = new_blank
+                .waste
+                .checked_add(new_blank.params.fee_per_input)
+                .ok_or_else(overflow)?;
+            new_blank.final_target = new_blank
+                .final_target
+                .checked_add(new_blank.params.fee_per_input)
+                .ok_or_else(overflow)?;
+            new_blank.final_fee = new_blank
+                .final_fee
+                .checked_add(new_blank.params.fee_per_input)
+                .ok_or_else(overflow)?;
         }
 
         Ok(new_blank)
@@ -266,9 +281,11 @@ where T: UtxoValue
         max_iterations: usize,
         best_result: &mut Option<SelectionState<T>>,
     ) -> Result<(), String> {
+        if self.selected_utxos.len() > self.params.input_limit {
+            return Ok(());
+        }
         // Check if the initial state (e.g., with pre-selected UTXOs) already satisfies the target
-        if self.current_value >= self.final_target {
-            self.evaluate_and_compare(best_result);
+        if self.current_value >= self.final_target && self.evaluate_and_compare(best_result) {
             return Ok(());
         }
 
@@ -1342,12 +1359,12 @@ mod tests {
         );
 
         // State A: lower waste
-        let mut state_a = SelectionState::new_blank(utxos.clone(), params.clone(), true);
+        let mut state_a = SelectionState::blank(utxos.clone(), params.clone(), true).unwrap();
         state_a.waste = MicroMinotari::from(10);
         state_a.current_value = MicroMinotari::from(100);
 
         // State B: higher waste
-        let mut state_b = SelectionState::new_blank(utxos.clone(), params.clone(), true);
+        let mut state_b = SelectionState::blank(utxos.clone(), params.clone(), true).unwrap();
         state_b.waste = MicroMinotari::from(20);
         state_b.current_value = MicroMinotari::from(100);
 
@@ -2198,6 +2215,77 @@ mod tests {
         assert_eq!(selector.excluded_dust_summary(), (4, MicroMinotari(22)));
     }
 
+    #[test]
+    fn must_select_in_dust_gap_with_no_dust_continues_search_for_change() {
+        // target = 100, output_fee = 0, change_fee = 10, fee_per_input = 5 => change_cost = 15.
+        // With must_select = [115]: final_target = 105, current_value = 115 <= 105 + 15 = 120.
+        // With allow_dust_waste = false, 115 alone cannot pay for change, so the selector must continue
+        // searching and add 50 (current_value = 165 > 110 + 15 = 125) instead of returning None early.
+        let utxos = vec![MicroMinotari(115), MicroMinotari(50)];
+        let params = section_params(100, 0, 10, 5, 10);
+        let selector = BranchAndBoundUtxoSelector::new(utxos, params, default_params_no_dust());
+
+        let result = selector
+            .search_with_must_select(vec![MicroMinotari(115)])
+            .unwrap()
+            .expect("should continue search to fund change output");
+        assert!(result.has_change);
+        assert_eq!(result.current_value, MicroMinotari(165));
+        assert_eq!(result.final_target, MicroMinotari(110));
+        assert_eq!(result.final_fee, MicroMinotari(20));
+    }
+
+    #[test]
+    fn must_select_exceeding_input_limit_or_overflowing_is_rejected() {
+        let a = TestUtxo {
+            id: 1,
+            value: MicroMinotari(50),
+        };
+        let b = TestUtxo {
+            id: 2,
+            value: MicroMinotari(50),
+        };
+        let c = TestUtxo {
+            id: 3,
+            value: MicroMinotari(50),
+        };
+        let selector = BranchAndBoundUtxoSelector::new(
+            vec![a.clone(), b.clone(), c.clone()],
+            section_params(100, 0, 0, 0, 2),
+            default_params(),
+        );
+        assert!(
+            selector.search_with_must_select(vec![a, b, c]).unwrap().is_none(),
+            "must_select exceeding input_limit must not return a selection above input_limit"
+        );
+
+        let overflow_selector = BranchAndBoundUtxoSelector::new(
+            vec![MicroMinotari(u64::MAX)],
+            section_params(u64::MAX, 100, 0, 0, 10),
+            default_params(),
+        );
+        assert!(overflow_selector.try_search().is_err());
+
+        let max_a = TestUtxo {
+            id: 1,
+            value: MicroMinotari(u64::MAX),
+        };
+        let max_b = TestUtxo {
+            id: 2,
+            value: MicroMinotari(10),
+        };
+        let must_overflow_selector = BranchAndBoundUtxoSelector::new(
+            vec![max_a.clone(), max_b.clone()],
+            section_params(100, 0, 0, 0, 10),
+            default_params(),
+        );
+        assert!(
+            must_overflow_selector
+                .search_with_must_select(vec![max_a, max_b])
+                .is_err()
+        );
+    }
+
     /// The recursive search the iterative one replaced, kept to check that both give the same results.
     mod reference {
         use std::sync::Arc;
@@ -2288,9 +2376,11 @@ mod tests {
 
             // this method starts and iterative search
             fn start_search(&mut self, max_iterations: usize, best_result: &mut Option<RefState<T>>) {
+                if self.selected_utxos.len() > self.params.input_limit {
+                    return;
+                }
                 // Check if the initial state (e.g., with pre-selected UTXOs) already satisfies the target
-                if self.current_value >= self.final_target {
-                    self.check_current_state(best_result);
+                if self.current_value >= self.final_target && self.check_current_state(best_result) {
                     return;
                 }
 
@@ -2299,10 +2389,8 @@ mod tests {
                     if iterations >= max_iterations {
                         break;
                     }
-                    if (self.selected_utxos.len() >= self.params.input_limit) ||
-                        (self.current_value >= self.final_target)
-                    {
-                        // tx is now at the limit, dont search further or we have the target
+                    if self.selected_utxos.len() >= self.params.input_limit {
+                        // tx is now at the limit, dont search further
                         break;
                     }
                     if self.selected_utxos.contains(&i) {
