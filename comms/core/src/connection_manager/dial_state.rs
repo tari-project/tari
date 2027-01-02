@@ -21,38 +21,35 @@
 // USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 use tari_shutdown::ShutdownSignal;
-use tokio::sync::oneshot;
 
-use crate::{
-    connection_manager::{error::ConnectionManagerError, peer_connection::PeerConnection},
-    peer_manager::Peer,
-};
+use crate::peer_manager::Peer;
 
 /// The state of the dial request
 pub struct DialState {
+    /// Monotonic identifier distinguishing this dial attempt from later dials to the same peer
+    dial_id: u64,
     /// Number of dial attempts
     attempts: usize,
     /// This peer being dialed
     peer: Box<Peer>,
     /// Cancel signal
     cancel_signal: ShutdownSignal,
-    /// Reply channel for a connection result
-    reply_tx: Option<oneshot::Sender<Result<PeerConnection, ConnectionManagerError>>>,
 }
 
 impl DialState {
     /// Create a new DialState for the given NodeId
-    pub fn new(
-        peer: Box<Peer>,
-        reply_tx: Option<oneshot::Sender<Result<PeerConnection, ConnectionManagerError>>>,
-        cancel_signal: ShutdownSignal,
-    ) -> Self {
+    pub fn new(dial_id: u64, peer: Box<Peer>, cancel_signal: ShutdownSignal) -> Self {
         Self {
+            dial_id,
             peer,
             attempts: 0,
-            reply_tx,
             cancel_signal,
         }
+    }
+
+    /// The identifier of this dial attempt
+    pub fn id(&self) -> u64 {
+        self.dial_id
     }
 
     /// Take ownership of the cancel receiver if this DialState has ownership of one
@@ -69,18 +66,6 @@ impl DialState {
     /// The number of attempts
     pub fn num_attempts(&self) -> usize {
         self.attempts
-    }
-
-    /// Sends the connection result on the reply channel. If a reply has previously been sent, this is a no-op.
-    pub fn send_reply(
-        &mut self,
-        result: Result<PeerConnection, ConnectionManagerError>,
-    ) -> Result<(), Box<Result<PeerConnection, ConnectionManagerError>>> {
-        if let Some(reply) = self.reply_tx.take() {
-            reply.send(result)?;
-            return Ok(());
-        }
-        Ok(())
     }
 
     /// Returns a reference to the Peer that is currently being dialed.
