@@ -66,6 +66,21 @@ pub enum TransactionBuilderError {
          from the script offset, so the transaction would not validate"
     )]
     SenderOffsetKeyPoolNotDrained { remaining: usize },
+    #[error(
+        "A reserved sender offset key was placed on more than one output; each reserved key is subtracted once from \
+         the script offset, so the transaction would not validate"
+    )]
+    DuplicateSenderOffsetKey,
+    #[error("The transaction fee cannot be modified after the sender offset keys have been reserved")]
+    FeeModifiedAfterReserve,
+    #[error(
+        "The change output weighs {actual_weight} weighted byte(s), exceeding the {declared_weight} weighted byte(s) \
+         the reservation charged for"
+    )]
+    ChangeOutputWeightExceeded {
+        declared_weight: usize,
+        actual_weight: usize,
+    },
     #[error("Recipient specs must all be declared before `reserve_sender_offset_keys` is called")]
     RecipientSpecAfterReserve,
     #[error(
